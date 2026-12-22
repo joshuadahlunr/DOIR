@@ -41,7 +41,7 @@ def relative_to_root(path):
 	try:
 		inside = os.path.commonpath([root, os.path.abspath(path)]) == root
 	except ValueError:
-		# Windows raises this for paths on different drives, which cannot share a root.
+		# Paths on different drives or roots cannot be made relative to each other.
 		inside = False
 	return os.path.relpath(path, root) if inside else path
 

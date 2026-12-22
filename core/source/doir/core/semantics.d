@@ -45,7 +45,7 @@ static import fp.string;
 
 /// The rule tags whose every case the core decides, for `tests/conformance.py --profile core`; a reject case for any other tag that the core passes is pending.
 /// The parser decides `I-Language`, since no frontend is registered; resolution decides the rules of names, aliases and pastes.
-static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "WF-Order", "WF-Term", "B-Tail", "B-Defer", "I-Paste", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "M-Freeze", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core", "M-SymbolName", "TF-Overload", "FP-Address"];
+static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "WF-Order", "WF-Term", "B-Tail", "B-Defer", "I-Paste", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "M-Freeze", "Q-Cycle", "TF-Self", "V-Literal", "V-Move", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core", "M-SymbolName", "TF-Overload", "FP-Address"];
 
 /// Whether `evaluation.program`'s root block is required to end with a terminator (`L-Entry`, `WF-Term`).
 enum EntryTerminator : ubyte {
@@ -151,7 +151,8 @@ private bool checkDeferBlock(ref doir.core.evaluation.Evaluation evaluation, ecr
 	if (call is null) return true;
 	immutable callee = doir.core.types.through(*store, call.callee);
 	char[256] pathBuf;
-	if (doir.core.folding.stdPath(evaluation, callee, pathBuf) != "defer") return true;
+	const deferPath = doir.core.folding.stdPath(evaluation, callee, pathBuf);
+	if (deferPath != "defer" && deferPath != "defer_on_return") return true;
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, declaration);
 	if (inputs is null || fp.dynarray.size(inputs.related) != 1) return true;
 	immutable deferredBlock = doir.core.types.demandThrough(evaluation, inputs.related[0]);
@@ -490,7 +491,8 @@ bool checkBlockTermination(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 		valid = false;
 	}
 	immutable lastStatement = entries[$ - 1];
-	if (isTerminatorStatement(evaluation, lastStatement, log)) return valid && !evaluation.refused;
+	if (isTerminatorStatement(evaluation, lastStatement, log))
+		return checkBlockMoves(evaluation, block) && valid && !evaluation.refused;
 	// Avoid cascading WF-Term when the last statement already failed resolution or is a poisoned error placeholder.
 	if (ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(*store, lastStatement)
 		&& !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, lastStatement))
@@ -503,6 +505,275 @@ bool checkBlockTermination(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 		: "WF-Term: the block's last statement does not say where control goes next";
 	cast(void) doir.core.evaluation.report(evaluation, subject, diagnose.Kind.error, message, terminatorHint);
 	return false;
+}
+
+private struct MovedBinding {
+	ecrs.registry.EntityId target = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId moveSite = ecrs.registry.invalidEntity;
+}
+
+private const(char)[] callStdPath(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ref char[256] buffer) {
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, statement);
+	if (call is null) return null;
+	return doir.core.folding.stdPath(evaluation, doir.core.types.through(*evaluation.store, call.callee), buffer);
+}
+
+// bounded: `2 * doir.core.limits.maxNesting`, checked on entry
+private bool hasMoveCallInTree(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, size_t depth) {
+	if (depth >= 2 * doir.core.limits.maxNesting) return false;
+	auto store = evaluation.store;
+	const blockComp = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, block);
+	if (blockComp is null) return false;
+	immutable blockType = doir.core.resolution.builtinNamed(evaluation, "block");
+	foreach (entry; fp.dynarray.slice(blockComp.related)) {
+		char[256] buffer;
+		const stmtPath = callStdPath(evaluation, entry, buffer);
+		if (stmtPath == "move" || stmtPath == "copy") return true;
+		const typeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entry);
+		if (typeComp !is null && doir.core.types.through(*store, typeComp.type) == blockType
+			&& ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entry)) {
+			if (hasMoveCallInTree(evaluation, entry, depth + 1)) return true;
+		}
+	}
+	return false;
+}
+
+private const(MovedBinding)* findMovedBinding(const(MovedBinding)[] moved, ecrs.registry.EntityId target) {
+	foreach (ref item; moved)
+		if (item.target == target) return &item;
+	return null;
+}
+
+private bool addMovedBinding(ref fp.dynarray.DynamicArray!MovedBinding moved, ecrs.registry.EntityId target, ecrs.registry.EntityId moveSite) {
+	if (findMovedBinding(fp.dynarray.slice(moved), target) !is null) return true;
+	return fp.dynarray.pushBack(moved, MovedBinding(target, moveSite));
+}
+
+private bool unionMovedBindings(ref fp.dynarray.DynamicArray!MovedBinding destination, const(MovedBinding)[] source) {
+	foreach (ref item; source)
+		if (!addMovedBinding(destination, item.target, item.moveSite)) return false;
+	return true;
+}
+
+private bool checkOperandNotMoved(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId operand, const(MovedBinding)[] moved) {
+	immutable resolved = doir.core.types.through(*evaluation.store, operand);
+	const prior = findMovedBinding(moved, resolved);
+	if (prior is null) return true;
+	const doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([prior.moveSite], "value was moved here")];
+	cast(void) doir.core.evaluation.report(evaluation, statement, diagnose.Kind.error,
+		"V-Move: value was already moved by an earlier `std.move`",
+		"use `std.copy` if the original binding is still needed on a reachable path", related[]);
+	return false;
+}
+
+private void removeMovedBinding(ref fp.dynarray.DynamicArray!MovedBinding moved, ecrs.registry.EntityId target) {
+	size_t writeIndex = 0;
+	foreach (readIndex; 0 .. fp.dynarray.size(moved))
+		if (moved[readIndex].target != target) moved[writeIndex++] = moved[readIndex];
+	cast(void) fp.dynarray.resize(moved, writeIndex);
+}
+
+private ecrs.registry.EntityId loadedStackSlotOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId valueEntity) {
+	auto store = evaluation.store;
+	immutable target = doir.core.types.through(*store, valueEntity);
+	char[256] buffer;
+	if (callStdPath(evaluation, target, buffer) != "pointers.load") return ecrs.registry.invalidEntity;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, target);
+	if (inputs is null || fp.dynarray.size(inputs.related) != 1) return ecrs.registry.invalidEntity;
+	immutable slot = doir.core.types.through(*store, inputs.related[0]);
+	if (callStdPath(evaluation, slot, buffer) != "stack.allocate") return ecrs.registry.invalidEntity;
+	return slot;
+}
+
+private bool checkNotCopyMoveOnly(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId operand) {
+	auto store = evaluation.store;
+	immutable resolved = doir.core.types.through(*store, operand);
+	const typeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, resolved);
+	if (typeComp is null) return true;
+	immutable operandType = doir.core.types.through(*store, typeComp.type);
+	immutable flags = doir.core.types.flagsAt(evaluation, operandType, doir.core.positions.end);
+	if ((flags & doir.core.components.ast.Flags.MoveOnly) == 0) return true;
+	cast(void) doir.core.evaluation.report(evaluation, statement, diagnose.Kind.error,
+		"V-Move: cannot copy a `std.types.move_only` value",
+		"transfer ownership with `std.move` instead of `std.copy`");
+	return false;
+}
+
+private bool checkStatementOperandsNotMoved(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(MovedBinding)[] moved) {
+	auto store = evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+	if (call !is null) {
+		if (!checkOperandNotMoved(evaluation, statement, call.callee, moved)) return false;
+		if (isEntityOfCall(evaluation, call.callee)) return true;
+		if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement))
+			foreach (argument; fp.dynarray.slice(inputs.related))
+				if (!checkOperandNotMoved(evaluation, statement, argument, moved)) return false;
+	}
+	return true;
+}
+
+private bool isDescendantOfBlock(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, ecrs.registry.EntityId ancestor) {
+	ecrs.registry.EntityId cursor = entity;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxNesting + 2) {
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, cursor);
+		if (parent is null) return false;
+		if (parent.parent == ancestor) return true;
+		cursor = parent.parent;
+	}
+	return false;
+}
+
+private void removeMovesInside(ref const ecrs.context.Context store, ref fp.dynarray.DynamicArray!MovedBinding moved, ecrs.registry.EntityId ancestor) {
+	size_t writeIndex = 0;
+	foreach (readIndex; 0 .. fp.dynarray.size(moved)) {
+		if (!isDescendantOfBlock(store, moved[readIndex].target, ancestor))
+			moved[writeIndex++] = moved[readIndex];
+	}
+	cast(void) fp.dynarray.resize(moved, writeIndex);
+}
+
+private bool isFlowExitPath(const(char)[] path) {
+	return path == "return" || path == "halt" || path == "unreachable" || path == "jump_to" || path == "jump_table";
+}
+
+private bool recordSimpleStatementMove(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entry, const(char)[] path, const(ecrs.registry.EntityId)[] arguments, ref fp.dynarray.DynamicArray!MovedBinding moved) {
+	auto store = evaluation.store;
+	if (path == "pointers.store" && arguments.length == 2) {
+		if (!checkOperandNotMoved(evaluation, entry, arguments[1], fp.dynarray.slice(moved))) return false;
+		removeMovedBinding(moved, doir.core.types.through(*store, arguments[0]));
+		return true;
+	}
+	if (!checkStatementOperandsNotMoved(evaluation, entry, fp.dynarray.slice(moved))) return false;
+	if (path == "copy" && arguments.length == 1)
+		return checkNotCopyMoveOnly(evaluation, entry, arguments[0]);
+	if (path == "move" && arguments.length == 1) {
+		immutable movedTarget = doir.core.types.through(*store, arguments[0]);
+		if (!addMovedBinding(moved, movedTarget, entry)) {
+			evaluation.refused = true;
+			return false;
+		}
+		immutable loadedSlot = loadedStackSlotOf(evaluation, movedTarget);
+		if (loadedSlot != ecrs.registry.invalidEntity && !addMovedBinding(moved, loadedSlot, entry)) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+// bounded: `2 * doir.core.limits.maxNesting`, checked on entry
+private bool checkBlockMovesRec(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, ref fp.dynarray.DynamicArray!MovedBinding moved, ref bool terminated, size_t depth) {
+	if (depth >= 2 * doir.core.limits.maxNesting) return true;
+	auto store = evaluation.store;
+	const blockComp = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, block);
+	if (blockComp is null) return true;
+	immutable blockType = doir.core.resolution.builtinNamed(evaluation, "block");
+	foreach (entry; fp.dynarray.slice(blockComp.related)) {
+		const typeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entry);
+		if (typeComp !is null && doir.core.types.through(*store, typeComp.type) == blockType
+			&& ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entry))
+			continue;
+		char[256] buffer;
+		const path = callStdPath(evaluation, entry, buffer);
+		if (path == "place_label") {
+			terminated = false;
+			continue;
+		}
+		if (terminated) continue;
+		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entry);
+		const arguments = inputs !is null ? fp.dynarray.slice(inputs.related) : null;
+		if (path == "if" && arguments.length == 3) {
+			if (!checkIfMoves(evaluation, entry, arguments, moved, terminated, depth)) return false;
+			continue;
+		}
+		if ((path == "while" || path == "collect_while") && arguments.length == 2) {
+			if (!checkLoopMoves(evaluation, ecrs.registry.invalidEntity, arguments[0], ecrs.registry.invalidEntity, arguments[1], moved, depth)) return false;
+			continue;
+		}
+		if ((path == "for" || path == "collect_for") && arguments.length == 4) {
+			if (!checkLoopMoves(evaluation, arguments[0], arguments[1], arguments[2], arguments[3], moved, depth)) return false;
+			continue;
+		}
+		if (path == "run_block" && arguments.length == 1) {
+			if (!checkBlockMovesRec(evaluation, doir.core.types.through(*store, arguments[0]), moved, terminated, depth + 1)) return false;
+			continue;
+		}
+		if (!recordSimpleStatementMove(evaluation, entry, path, arguments, moved)) return false;
+		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, entry);
+		if (isFlowExitPath(path) || (flags !is null && (flags.flags & doir.core.components.ast.Flags.Tail) != 0))
+			terminated = true;
+	}
+	return true;
+}
+
+// bounded: `2 * doir.core.limits.maxNesting`, through `checkBlockMovesRec`
+private bool checkIfMoves(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] arguments, ref fp.dynarray.DynamicArray!MovedBinding moved, ref bool terminated, size_t depth) {
+	if (!checkOperandNotMoved(evaluation, statement, arguments[0], fp.dynarray.slice(moved))) return false;
+	auto store = evaluation.store;
+	fp.dynarray.DynamicArray!MovedBinding thenMoved, elseMoved;
+	scope(exit) {
+		fp.dynarray.free(thenMoved);
+		fp.dynarray.free(elseMoved);
+	}
+	if (!unionMovedBindings(thenMoved, fp.dynarray.slice(moved)) || !unionMovedBindings(elseMoved, fp.dynarray.slice(moved))) {
+		evaluation.refused = true;
+		return false;
+	}
+	bool thenTerm, elseTerm;
+	thenTerm = false;
+	elseTerm = false;
+	if (!checkBlockMovesRec(evaluation, doir.core.types.through(*store, arguments[1]), thenMoved, thenTerm, depth + 1)) return false;
+	if (!checkBlockMovesRec(evaluation, doir.core.types.through(*store, arguments[2]), elseMoved, elseTerm, depth + 1)) return false;
+	cast(void) fp.dynarray.resize(moved, 0);
+	if (!thenTerm && !unionMovedBindings(moved, fp.dynarray.slice(thenMoved))) { evaluation.refused = true; return false; }
+	if (!elseTerm && !unionMovedBindings(moved, fp.dynarray.slice(elseMoved))) { evaluation.refused = true; return false; }
+	if (thenTerm && elseTerm) terminated = true;
+	return true;
+}
+
+// bounded: `2 * doir.core.limits.maxNesting`, through `checkBlockMovesRec`
+private bool checkLoopMoves(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId initArg, ecrs.registry.EntityId condArg, ecrs.registry.EntityId stepArg, ecrs.registry.EntityId bodyArg, ref fp.dynarray.DynamicArray!MovedBinding moved, size_t depth) {
+	auto store = evaluation.store;
+	if (initArg != ecrs.registry.invalidEntity) {
+		bool initTerm;
+		initTerm = false;
+		if (!checkBlockMovesRec(evaluation, doir.core.types.through(*store, initArg), moved, initTerm, depth + 1)) return false;
+	}
+	immutable condBlock = doir.core.types.through(*store, condArg);
+	immutable bodyBlock = doir.core.types.through(*store, bodyArg);
+	immutable stepBlock = stepArg != ecrs.registry.invalidEntity ? doir.core.types.through(*store, stepArg) : ecrs.registry.invalidEntity;
+	foreach (pass; 0 .. 2) {
+		if (pass > 0) {
+			removeMovesInside(*store, moved, condBlock);
+			removeMovesInside(*store, moved, bodyBlock);
+			if (stepBlock != ecrs.registry.invalidEntity) removeMovesInside(*store, moved, stepBlock);
+		}
+		bool condTerm, bodyTerm;
+		condTerm = false;
+		bodyTerm = false;
+		if (!checkBlockMovesRec(evaluation, condBlock, moved, condTerm, depth + 1)) return false;
+		if (!checkBlockMovesRec(evaluation, bodyBlock, moved, bodyTerm, depth + 1)) return false;
+		if (stepBlock != ecrs.registry.invalidEntity && !bodyTerm) {
+			bool stepTerm;
+			stepTerm = false;
+			if (!checkBlockMovesRec(evaluation, stepBlock, moved, stepTerm, depth + 1)) return false;
+		}
+	}
+	return true;
+}
+
+private bool checkBlockMoves(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block) {
+	auto store = evaluation.store;
+	immutable isRoot = block == evaluation.program;
+	const typeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, block);
+	immutable isFunc = typeComp !is null && doir.core.types.shapeOf(*store, doir.core.types.through(*store, typeComp.type)) == doir.core.types.Shape.function_;
+	if (!isRoot && !isFunc) return true;
+	if (!hasMoveCallInTree(evaluation, block, 0)) return true;
+	fp.dynarray.DynamicArray!MovedBinding moved;
+	scope(exit) fp.dynarray.free(moved);
+	bool terminated;
+	terminated = false;
+	return checkBlockMovesRec(evaluation, block, moved, terminated, 0);
 }
 
 private bool blockCheckWaterfallHook(void*, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block) {
@@ -637,6 +908,31 @@ private enum CallOutcome : ubyte {
 	done,
 	failed,
 	notACall,
+}
+
+/// Validates call-specific semantic constraints (`B-Tail`, `WF-Order`, `B-Defer`) on an already typed call declaration.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   declaration = Typed call declaration entity id.
+///   log = Optional read log for dependency tracking, or null.
+///
+/// Returns: True when every check holds, or false on violation or allocation refusal.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import doir.core.evaluation;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(checkCallSemantics(evaluation, ecrs.context.addEntity(store), null));
+/// ---
+bool checkCallSemantics(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
+	return checkTailPlacement(evaluation, declaration, log)
+		&& checkCallOrder(evaluation, declaration, log)
+		&& checkTailReturnType(evaluation, declaration, log)
+		&& checkDeferBlock(evaluation, declaration, log);
 }
 
 private CallOutcome evaluateCallDeclaration(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {

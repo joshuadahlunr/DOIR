@@ -1,0 +1,4 @@
+// I-ExportNS: members inside an `internal` nested namespace do not inherit export from outer `export` namespaces.
+path : std.null_terminated_string = "support/internal-in-exported-ns.doir"
+_ : std.pointer_sized = std.import(path)
+bad : std.u8 = std.copy(pkg.nested.still_hidden)

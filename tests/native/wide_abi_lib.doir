@@ -1,12 +1,12 @@
 // Bidirectional System V AMD64 & ISO C11 ABI interop library for `u128`, `i128`, `f80` (`long double`), `SingleLD`, `UnionLD`, `PairLD`, and `_Complex long double`/`double` (`T-Optional`, `F-Pack`).
 
-i32 : alias = std.numbers.i32
-u64 : alias = std.numbers.u64
-i64 : alias = std.numbers.i64
-u128 : alias = std.numbers.u128
-i128 : alias = std.numbers.i128
-f64 : alias = std.numbers.f64
-f80 : alias = std.numbers.f80
+i32 : alias = std.i32
+u64 : alias = std.u64
+i64 : alias = std.i64
+u128 : alias = std.u128
+i128 : alias = std.i128
+f64 : alias = std.f64
+f80 : alias = std.f80
 va_ptr : type = std.types.pointer(std.variadic.list)
 
 SingleLD : type = {
@@ -230,11 +230,11 @@ _ : type = std.functions.runtime_variadic(var_wide_c_t)
 export doir_var_wide_c : var_wide_c_t = {
 	ap : va_ptr = std.stack.allocate(std.variadic.list)
 	_ : void = std.variadic.start(ap)
-	u0 : u128 = std.variadic.arg(ap, u128)
-	u1_v : u128 = std.variadic.arg(ap, u128)
-	g_fill : i64 = std.variadic.arg(ap, i64)
-	u_ovf : u128 = std.variadic.arg(ap, u128)
-	ld_ovf : f80 = std.variadic.arg(ap, f80)
+	u0 : u128 = std.variadic.arg(ap)
+	u1_v : u128 = std.variadic.arg(ap)
+	g_fill : i64 = std.variadic.arg(ap)
+	u_ovf : u128 = std.variadic.arg(ap)
+	ld_ovf : f80 = std.variadic.arg(ap)
 	_ : void = std.variadic.end(ap)
 	s_u01 : u128 = std.integer.add(u0, u1_v)
 	s_u : u128 = std.integer.add(s_u01, u_ovf)

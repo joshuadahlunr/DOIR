@@ -1,8 +1,8 @@
 // backends: backends.linux_elf_dwarf.doir
 // End-to-end DOIR+ program exercising operator-free function-call syntax: structs, namespaces, `tail`, `inline`, pipes, backtick infix, `std.defer`, and `.doirp` DWARF debugging.
 
-i64 : alias = std.numbers.i64
-u8 : alias = std.numbers.u8
+i64 : alias = std.i64
+u8 : alias = std.u8
 vec2_t : type = {
 	x : i64
 	y : i64
@@ -136,7 +136,7 @@ run_all : run_all_t = {
 
 passed := run_all()
 std.if(passed, {
-	msg_ct : u8_ptr = std.static.allocate_read_only("doirp ok\n" : std.c_string)
+	msg_ct : u8_ptr = std.static.allocate_read_only("doirp ok\n" : std.null_terminated_string)
 	msg := std.comptime_to_runtime(msg_ct)
 	out_fd := std.os.files.standard_output()
 	std.os.files.write(out_fd, msg, std.comptime_to_runtime(9 : std.pointer_sized))

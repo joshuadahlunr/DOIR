@@ -291,7 +291,9 @@ private ByteRangeSpan findRuleSpan(ref const fp.dynarray.DynamicArray!SpanEntry 
 private bool isFatalGrammarWarning(parse.grammar.WarningKind kind) {
 	return kind == parse.grammar.WarningKind.leftRecursion
 		|| kind == parse.grammar.WarningKind.undefinedRule
-		|| kind == parse.grammar.WarningKind.invalidPratt;
+		|| kind == parse.grammar.WarningKind.invalidPratt
+		|| kind == parse.grammar.WarningKind.undefinedHook
+		|| kind == parse.grammar.WarningKind.unboundBackref;
 }
 
 private const(char)[] hintForWarning(parse.grammar.WarningKind kind) {
@@ -302,6 +304,8 @@ private const(char)[] hintForWarning(parse.grammar.WarningKind kind) {
 		case prefixShadowing: return "place the longer literal alternative before its strict prefix";
 		case unreachableAlternative: return "reorder or tighten the preceding nullable alternative";
 		case uncommittedKeyword: return "add a cut (`^`) after the leading keyword literal to improve diagnostics";
+		case undefinedHook: return "register the named lexical hook before compiling this grammar";
+		case unboundBackref: return "capture the named slot before referencing it with a backreference";
 	}
 }
 
@@ -478,7 +482,8 @@ private bool collectDirectRuleRefs(ref const parse.grammar.Grammar grammar, pars
 	if (exprId == parse.grammar.invalidExpr || depth >= maxCollectDepth) return true;
 	const node = grammar.expressions[exprId];
 	final switch (node.kind) with (parse.grammar.ExprKind) {
-		case empty, anyChar, literal, charClass, cut, labeledFail, lexicalHook, andPredicate, notPredicate:
+		case empty, anyChar, literal, charClass, cut, labeledFail, lexicalHook, andPredicate, notPredicate,
+			never, backref, layoutOp, failMessage, namedHook, reservedWord:
 			return true;
 		case ruleRef:
 			foreach (i; 0 .. fp.dynarray.size(refs))
@@ -489,7 +494,7 @@ private bool collectDirectRuleRefs(ref const parse.grammar.Grammar grammar, pars
 			foreach (i; 0 .. fp.dynarray.size(refs))
 				if (refs[i] == atomRule) return true;
 			return fp.dynarray.pushBack(refs, atomRule);
-		case optional, zeroOrMore, oneOrMore, token:
+		case optional, zeroOrMore, oneOrMore, token, capture, contextScope, field:
 			return collectDirectRuleRefs(grammar, node.first, refs, depth + 1);
 		case recover:
 			return collectDirectRuleRefs(grammar, node.first, refs, depth + 1)
@@ -505,12 +510,14 @@ private ubyte prattArityForRule(ref const parse.grammar.Grammar grammar, parse.g
 	foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
 		if (grammar.prattRuleOps[i].resultRuleId != ruleId) continue;
 		immutable kind = grammar.prattRuleOps[i].kind;
-		return (kind == parse.grammar.OperatorKind.prefix || kind == parse.grammar.OperatorKind.postfix) ? 1 : 2;
+		if (kind == parse.grammar.OperatorKind.prefix || kind == parse.grammar.OperatorKind.postfix) return 1;
+		return kind == parse.grammar.OperatorKind.ternary ? 3 : 2;
 	}
 	foreach (i; 0 .. fp.dynarray.size(grammar.prattOperators)) {
 		if (grammar.prattOperators[i].resultRuleId != ruleId) continue;
 		immutable kind = grammar.prattOperators[i].kind;
-		return (kind == parse.grammar.OperatorKind.prefix || kind == parse.grammar.OperatorKind.postfix) ? 1 : 2;
+		if (kind == parse.grammar.OperatorKind.prefix || kind == parse.grammar.OperatorKind.postfix) return 1;
+		return kind == parse.grammar.OperatorKind.ternary ? 3 : 2;
 	}
 	return 0;
 }
@@ -823,6 +830,24 @@ private enum string prattBinaryMethodsSource = q"DOIR
 		}
 DOIR";
 
+private enum string prattTernaryMethodsSource = q"DOIR
+		first : (node: compiler.entity) -> compiler.entity = {
+			z : compiler.pointer_sized = 0
+			r : compiler.entity = __non_trivia_at(node, z)
+			_ : _ = std.return(r)
+		}
+		second : (node: compiler.entity) -> compiler.entity = {
+			one : compiler.pointer_sized = 1
+			r : compiler.entity = __non_trivia_at(node, one)
+			_ : _ = std.return(r)
+		}
+		third : (node: compiler.entity) -> compiler.entity = {
+			two : compiler.pointer_sized = 2
+			r : compiler.entity = __non_trivia_at(node, two)
+			_ : _ = std.return(r)
+		}
+DOIR";
+
 private bool emitRuleChildAccessors(ref fp.string.String output, ref const parse.grammar.Grammar grammar, size_t ruleIndex) @trusted {
 	fp.dynarray.DynamicArray!(parse.grammar.RuleId) childRefs;
 	scope(exit) fp.dynarray.free(childRefs);
@@ -858,6 +883,8 @@ private bool emitRuleNodeNamespace(ref fp.string.String output, ref const parse.
 		if (!fp.string.append(output, prattUnaryMethodSource)) return false;
 	} else if (arity == 2) {
 		if (!fp.string.append(output, prattBinaryMethodsSource)) return false;
+	} else if (arity == 3) {
+		if (!fp.string.append(output, prattTernaryMethodsSource)) return false;
 	} else if (grammar.rules[ruleIndex].role != parse.grammar.RuleRole.token && grammar.rules[ruleIndex].role != parse.grammar.RuleRole.trivia) {
 		if (!emitRuleChildAccessors(output, grammar, ruleIndex)) return false;
 	}
@@ -1047,9 +1074,11 @@ private bool spliceParsedRootBefore(ref doir.core.evaluation.Evaluation evaluati
 				|| fp.string.startsWith(doir.core.strings.text(*evaluation.strings, named.value), "__");
 			if (!isPrivate) {
 				const existing = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, entity);
-				immutable updated = (existing is null ? 0u : existing.flags) | doir.core.components.ast.Flags.Export;
-				if (!ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, entity, doir.core.components.ast.Flags(updated)))
-					return false;
+				if (existing is null || (existing.flags & doir.core.components.ast.Flags.Internal) == 0) {
+					immutable updated = (existing is null ? 0u : existing.flags) | doir.core.components.ast.Flags.Export;
+					if (!ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, entity, doir.core.components.ast.Flags(updated)))
+						return false;
+				}
 			}
 		}
 	}

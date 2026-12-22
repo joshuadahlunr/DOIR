@@ -1,7 +1,7 @@
 // Mixed-C static data relocations fixture (`.o`, `.so` with `PT_GNU_RELRO` + `.rela.dyn`, and ISO C11).
 
-i32 : alias = std.numbers.i32
-u8 : alias = std.numbers.u8
+i32 : alias = std.i32
+u8 : alias = std.u8
 ptr_sz : alias = std.pointer_sized
 i32_ptr : type = std.types.pointer(i32)
 i32_ptr_ptr : type = std.types.pointer(i32_ptr)
@@ -102,7 +102,7 @@ seed_ptr : seed_ptr_t = {
 _ : i32 = seed_ptr(doir_ext_ref, c_arr_2)
 
 // 4. Exported `allocate_read_only` descriptor aggregate with string, function, and extern+addend relocations.
-desc_lit : std.c_string = "doir-reloc"
+desc_lit : std.null_terminated_string = "doir-reloc"
 desc_str : byte_ptr = std.static.allocate_read_only(desc_lit)
 c55 : i32 = 55
 desc_val : Desc = Desc(desc_str, fp_sub, c_arr_1, c55)

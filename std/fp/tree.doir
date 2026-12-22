@@ -1,0 +1,429 @@
+// Opt-in zero-allocation binary and AVL tree algorithms (`fp.tree`) over flat indexed node storage.
+// Supports iterative fixed-stack preorder/inorder/postorder traversals, height/count queries, and AVL rotations/rebalancing.
+
+export fp : namespace = {
+	export tree : namespace = {
+		// Sentinel index representing an absent child node (`std.fat_pointers.not_found`).
+		export none : std.pointer_sized = std.fat_pointers.not_found
+
+		// Maximum iterative traversal depth (exceeds maximum height of any 64-bit AVL tree).
+		export max_depth : std.pointer_sized = 96
+
+		// Binary / AVL tree node stored in a caller-owned flat node array.
+		export avl_node : type = {
+			left : std.pointer_sized
+			right : std.pointer_sized
+			height : std.u32
+			payload : std.u64
+		}
+		export avl_node_pointer : type = std.types.pointer(avl_node)
+
+		// Visitor callback invoked during tree traversals with `(node_index, user_context)`.
+		export visit_fn_t : type = (node_index: std.pointer_sized, context: std.byte_pointer) -> void
+		export visit_fn : type = std.types.function_pointer(visit_fn_t)
+
+		internal f_left : std.meta.entity = std.meta.entity_of(avl_node.left)
+		internal f_right : std.meta.entity = std.meta.entity_of(avl_node.right)
+		internal f_height : std.meta.entity = std.meta.entity_of(avl_node.height)
+		internal ps_ptr : type = std.types.pointer(std.pointer_sized)
+		internal u8_ptr : type = std.types.pointer(std.u8)
+
+		// Returns the cached height of node `idx`, or `0` when `idx == none`.
+		export node_height : (nodes: avl_node_pointer, idx: std.pointer_sized) -> std.u32 = {
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(none)
+			z32_c : std.u32 = 0
+			z32 : std.u32 = std.comptime_to_runtime_if_needed(z32_c)
+			is_nil : std.u1 = std.integer.is_equal(idx, nf)
+			nil_b : block = { _ : _ = std.block_result(z32) }
+			ok_b : block = {
+				p : avl_node_pointer = std.pointers.element_pointer(nodes, idx)
+				h : std.u32 = std.pointers.load_field(p, f_height)
+				_ : _ = std.block_result(h)
+			}
+			out : std.u32 = std.if(is_nil, nil_b, ok_b)
+			_ : _ = std.return(out)
+		}
+
+		// Recomputes `nodes[idx].height = 1 + max(height(left), height(right))`.
+		export update_height : (nodes: avl_node_pointer, idx: std.pointer_sized) -> void = {
+			one32_c : std.u32 = 1
+			one32 : std.u32 = std.comptime_to_runtime_if_needed(one32_c)
+			p : avl_node_pointer = std.pointers.element_pointer(nodes, idx)
+			l : std.pointer_sized = std.pointers.load_field(p, f_left)
+			r : std.pointer_sized = std.pointers.load_field(p, f_right)
+			hl : std.u32 = node_height(nodes, l)
+			hr : std.u32 = node_height(nodes, r)
+			mx : std.u32 = std.integer.maximum(hl, hr)
+			nh : std.u32 = std.integer.add(mx, one32)
+			_ : std.u32 = std.pointers.store_field(p, f_height, nh)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Returns `height(left) - height(right)` for node `idx`.
+		export balance_factor : (nodes: avl_node_pointer, idx: std.pointer_sized) -> std.i32 = {
+			p : avl_node_pointer = std.pointers.element_pointer(nodes, idx)
+			l : std.pointer_sized = std.pointers.load_field(p, f_left)
+			r : std.pointer_sized = std.pointers.load_field(p, f_right)
+			hl_u : std.u32 = node_height(nodes, l)
+			hr_u : std.u32 = node_height(nodes, r)
+			hl : std.i32 = std.reinterpret_bits(hl_u)
+			hr : std.i32 = std.reinterpret_bits(hr_u)
+			out : std.i32 = std.integer.subtract(hl, hr)
+			_ : _ = std.return(out)
+		}
+
+		// Performs an AVL left rotation around `root` and returns the new subtree root index.
+		export rotate_left : (nodes: avl_node_pointer, root: std.pointer_sized) -> std.pointer_sized = {
+			pr : avl_node_pointer = std.pointers.element_pointer(nodes, root)
+			pivot : std.pointer_sized = std.pointers.load_field(pr, f_right)
+			pp : avl_node_pointer = std.pointers.element_pointer(nodes, pivot)
+			mid : std.pointer_sized = std.pointers.load_field(pp, f_left)
+			_ : std.pointer_sized = std.pointers.store_field(pr, f_right, mid)
+			_ : std.pointer_sized = std.pointers.store_field(pp, f_left, root)
+			_ : void = update_height(nodes, root)
+			_ : void = update_height(nodes, pivot)
+			_ : _ = std.return(pivot)
+		}
+
+		// Performs an AVL right rotation around `root` and returns the new subtree root index.
+		export rotate_right : (nodes: avl_node_pointer, root: std.pointer_sized) -> std.pointer_sized = {
+			pr : avl_node_pointer = std.pointers.element_pointer(nodes, root)
+			pivot : std.pointer_sized = std.pointers.load_field(pr, f_left)
+			pp : avl_node_pointer = std.pointers.element_pointer(nodes, pivot)
+			mid : std.pointer_sized = std.pointers.load_field(pp, f_right)
+			_ : std.pointer_sized = std.pointers.store_field(pr, f_left, mid)
+			_ : std.pointer_sized = std.pointers.store_field(pp, f_right, root)
+			_ : void = update_height(nodes, root)
+			_ : void = update_height(nodes, pivot)
+			_ : _ = std.return(pivot)
+		}
+
+		// Rebalances node `root` after updating its height and returns the balanced subtree root index.
+		export rebalance : (nodes: avl_node_pointer, root: std.pointer_sized) -> std.pointer_sized = {
+			z32_c : std.i32 = 0
+			p1_c : std.i32 = 1
+			m1_c : std.i32 = -1
+			z32 : std.i32 = std.comptime_to_runtime_if_needed(z32_c)
+			p1 : std.i32 = std.comptime_to_runtime_if_needed(p1_c)
+			m1 : std.i32 = std.comptime_to_runtime_if_needed(m1_c)
+			_ : void = update_height(nodes, root)
+			bf : std.i32 = balance_factor(nodes, root)
+			left_heavy : std.u1 = std.integer.is_greater(bf, p1)
+			lh_b : block = {
+				pr : avl_node_pointer = std.pointers.element_pointer(nodes, root)
+				l : std.pointer_sized = std.pointers.load_field(pr, f_left)
+				lbf : std.i32 = balance_factor(nodes, l)
+				need_lr : std.u1 = std.integer.is_less(lbf, z32)
+				do_lr : block = {
+					nl : std.pointer_sized = rotate_left(nodes, l)
+					_ : std.pointer_sized = std.pointers.store_field(pr, f_left, nl)
+					_ : _ = std.block_result(std.nothing)
+				}
+				nop_b : block = { _ : _ = std.block_result(std.nothing) }
+				_ : void = std.if(need_lr, do_lr, nop_b)
+				res : std.pointer_sized = rotate_right(nodes, root)
+				_ : _ = std.block_result(res)
+			}
+			not_lh : block = {
+				right_heavy : std.u1 = std.integer.is_less(bf, m1)
+				rh_b : block = {
+					pr : avl_node_pointer = std.pointers.element_pointer(nodes, root)
+					r : std.pointer_sized = std.pointers.load_field(pr, f_right)
+					rbf : std.i32 = balance_factor(nodes, r)
+					need_rl : std.u1 = std.integer.is_greater(rbf, z32)
+					do_rl : block = {
+						nr : std.pointer_sized = rotate_right(nodes, r)
+						_ : std.pointer_sized = std.pointers.store_field(pr, f_right, nr)
+						_ : _ = std.block_result(std.nothing)
+					}
+					nop_b : block = { _ : _ = std.block_result(std.nothing) }
+					_ : void = std.if(need_rl, do_rl, nop_b)
+					res : std.pointer_sized = rotate_left(nodes, root)
+					_ : _ = std.block_result(res)
+				}
+				keep_b : block = { _ : _ = std.block_result(root) }
+				res : std.pointer_sized = std.if(right_heavy, rh_b, keep_b)
+				_ : _ = std.block_result(res)
+			}
+			out : std.pointer_sized = std.if(left_heavy, lh_b, not_lh)
+			_ : _ = std.return(out)
+		}
+
+		// Counts all nodes reachable from `root` iteratively with zero heap allocation.
+		export count : (nodes: avl_node_pointer, root: std.pointer_sized) -> std.pointer_sized = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(none)
+			is_nil : std.u1 = std.integer.is_equal(root, nf)
+			nil_b : block = { _ : _ = std.block_result(zero) }
+			walk_b : block = {
+				stk_t : type = std.types.array(std.pointer_sized, max_depth)
+				stk_ptr_t : type = std.types.pointer(stk_t)
+				stk_arr : stk_ptr_t = std.stack.allocate(stk_t)
+				stk : ps_ptr = std.reinterpret_bits(stk_arr)
+				sp_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				cnt_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(stk, root)
+				_ : std.pointer_sized = std.pointers.store(sp_c, one)
+				_ : std.pointer_sized = std.pointers.store(cnt_c, zero)
+				cond : block = {
+					sp : std.pointer_sized = std.pointers.load(sp_c)
+					more : std.u1 = std.integer.is_greater(sp, zero)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					sp0 : std.pointer_sized = std.pointers.load(sp_c)
+					sp1 : std.pointer_sized = std.integer.subtract(sp0, one)
+					_ : std.pointer_sized = std.pointers.store(sp_c, sp1)
+					pslot : ps_ptr = std.pointers.element_pointer(stk, sp1)
+					cur : std.pointer_sized = std.pointers.load(pslot)
+					c0 : std.pointer_sized = std.pointers.load(cnt_c)
+					c1 : std.pointer_sized = std.integer.add(c0, one)
+					_ : std.pointer_sized = std.pointers.store(cnt_c, c1)
+					pn : avl_node_pointer = std.pointers.element_pointer(nodes, cur)
+					l : std.pointer_sized = std.pointers.load_field(pn, f_left)
+					r : std.pointer_sized = std.pointers.load_field(pn, f_right)
+					has_r : std.u1 = std.integer.is_not_equal(r, nf)
+					has_l : std.u1 = std.integer.is_not_equal(l, nf)
+					nop_b : block = { _ : _ = std.block_result(std.nothing) }
+					push_r : block = {
+						sp : std.pointer_sized = std.pointers.load(sp_c)
+						dst : ps_ptr = std.pointers.element_pointer(stk, sp)
+						_ : std.pointer_sized = std.pointers.store(dst, r)
+						nsp : std.pointer_sized = std.integer.add(sp, one)
+						_ : std.pointer_sized = std.pointers.store(sp_c, nsp)
+						_ : _ = std.block_result(std.nothing)
+					}
+					push_l : block = {
+						sp : std.pointer_sized = std.pointers.load(sp_c)
+						dst : ps_ptr = std.pointers.element_pointer(stk, sp)
+						_ : std.pointer_sized = std.pointers.store(dst, l)
+						nsp : std.pointer_sized = std.integer.add(sp, one)
+						_ : std.pointer_sized = std.pointers.store(sp_c, nsp)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(has_r, push_r, nop_b)
+					_ : void = std.if(has_l, push_l, nop_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				res : std.pointer_sized = std.pointers.load(cnt_c)
+				_ : _ = std.block_result(res)
+			}
+			out : std.pointer_sized = std.if(is_nil, nil_b, walk_b)
+			_ : _ = std.return(out)
+		}
+
+		// Visits `root` in preorder (`node`, `left`, `right`) iteratively with zero heap allocation.
+		export preorder : (nodes: avl_node_pointer, root: std.pointer_sized, visit: visit_fn, context: std.byte_pointer) -> void = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(none)
+			is_nil : std.u1 = std.integer.is_equal(root, nf)
+			nop_b : block = { _ : _ = std.block_result(std.nothing) }
+			walk_b : block = {
+				stk_t : type = std.types.array(std.pointer_sized, max_depth)
+				stk_ptr_t : type = std.types.pointer(stk_t)
+				stk_arr : stk_ptr_t = std.stack.allocate(stk_t)
+				stk : ps_ptr = std.reinterpret_bits(stk_arr)
+				sp_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(stk, root)
+				_ : std.pointer_sized = std.pointers.store(sp_c, one)
+				cond : block = {
+					sp : std.pointer_sized = std.pointers.load(sp_c)
+					more : std.u1 = std.integer.is_greater(sp, zero)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					sp0 : std.pointer_sized = std.pointers.load(sp_c)
+					sp1 : std.pointer_sized = std.integer.subtract(sp0, one)
+					_ : std.pointer_sized = std.pointers.store(sp_c, sp1)
+					pslot : ps_ptr = std.pointers.element_pointer(stk, sp1)
+					cur : std.pointer_sized = std.pointers.load(pslot)
+					_ : void = visit(cur, context)
+					pn : avl_node_pointer = std.pointers.element_pointer(nodes, cur)
+					l : std.pointer_sized = std.pointers.load_field(pn, f_left)
+					r : std.pointer_sized = std.pointers.load_field(pn, f_right)
+					has_r : std.u1 = std.integer.is_not_equal(r, nf)
+					has_l : std.u1 = std.integer.is_not_equal(l, nf)
+					push_r : block = {
+						sp : std.pointer_sized = std.pointers.load(sp_c)
+						dst : ps_ptr = std.pointers.element_pointer(stk, sp)
+						_ : std.pointer_sized = std.pointers.store(dst, r)
+						nsp : std.pointer_sized = std.integer.add(sp, one)
+						_ : std.pointer_sized = std.pointers.store(sp_c, nsp)
+						_ : _ = std.block_result(std.nothing)
+					}
+					push_l : block = {
+						sp : std.pointer_sized = std.pointers.load(sp_c)
+						dst : ps_ptr = std.pointers.element_pointer(stk, sp)
+						_ : std.pointer_sized = std.pointers.store(dst, l)
+						nsp : std.pointer_sized = std.integer.add(sp, one)
+						_ : std.pointer_sized = std.pointers.store(sp_c, nsp)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(has_r, push_r, nop_b)
+					_ : void = std.if(has_l, push_l, nop_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_nil, nop_b, walk_b)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Visits `root` in inorder (`left`, `node`, `right`) iteratively with zero heap allocation.
+		export inorder : (nodes: avl_node_pointer, root: std.pointer_sized, visit: visit_fn, context: std.byte_pointer) -> void = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(none)
+			stk_t : type = std.types.array(std.pointer_sized, max_depth)
+			stk_ptr_t : type = std.types.pointer(stk_t)
+			stk_arr : stk_ptr_t = std.stack.allocate(stk_t)
+			stk : ps_ptr = std.reinterpret_bits(stk_arr)
+			sp_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+			cur_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(sp_c, zero)
+			_ : std.pointer_sized = std.pointers.store(cur_c, root)
+			cond : block = {
+				cur : std.pointer_sized = std.pointers.load(cur_c)
+				sp : std.pointer_sized = std.pointers.load(sp_c)
+				has_cur : std.u1 = std.integer.is_not_equal(cur, nf)
+				has_stk : std.u1 = std.integer.is_greater(sp, zero)
+				more : std.u1 = std.logical_or(has_cur, has_stk)
+				_ : _ = std.block_result(more)
+			}
+			body : block = {
+				lcond : block = {
+					cur : std.pointer_sized = std.pointers.load(cur_c)
+					ok : std.u1 = std.integer.is_not_equal(cur, nf)
+					_ : _ = std.block_result(ok)
+				}
+				lbody : block = {
+					cur : std.pointer_sized = std.pointers.load(cur_c)
+					sp : std.pointer_sized = std.pointers.load(sp_c)
+					dst : ps_ptr = std.pointers.element_pointer(stk, sp)
+					_ : std.pointer_sized = std.pointers.store(dst, cur)
+					nsp : std.pointer_sized = std.integer.add(sp, one)
+					_ : std.pointer_sized = std.pointers.store(sp_c, nsp)
+					pn : avl_node_pointer = std.pointers.element_pointer(nodes, cur)
+					l : std.pointer_sized = std.pointers.load_field(pn, f_left)
+					_ : std.pointer_sized = std.pointers.store(cur_c, l)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(lcond, lbody)
+				sp0 : std.pointer_sized = std.pointers.load(sp_c)
+				sp1 : std.pointer_sized = std.integer.subtract(sp0, one)
+				_ : std.pointer_sized = std.pointers.store(sp_c, sp1)
+				pslot : ps_ptr = std.pointers.element_pointer(stk, sp1)
+				top : std.pointer_sized = std.pointers.load(pslot)
+				_ : void = visit(top, context)
+				pt : avl_node_pointer = std.pointers.element_pointer(nodes, top)
+				r : std.pointer_sized = std.pointers.load_field(pt, f_right)
+				_ : std.pointer_sized = std.pointers.store(cur_c, r)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Visits `root` in postorder (`left`, `right`, `node`) iteratively with zero heap allocation.
+		export postorder : (nodes: avl_node_pointer, root: std.pointer_sized, visit: visit_fn, context: std.byte_pointer) -> void = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(none)
+			z8_c : std.u8 = 0
+			o8_c : std.u8 = 1
+			z8 : std.u8 = std.comptime_to_runtime_if_needed(z8_c)
+			o8 : std.u8 = std.comptime_to_runtime_if_needed(o8_c)
+			is_nil : std.u1 = std.integer.is_equal(root, nf)
+			nop_b : block = { _ : _ = std.block_result(std.nothing) }
+			walk_b : block = {
+				stk_t : type = std.types.array(std.pointer_sized, max_depth)
+				stk_ptr_t : type = std.types.pointer(stk_t)
+				fl_t : type = std.types.array(std.u8, max_depth)
+				fl_ptr_t : type = std.types.pointer(fl_t)
+				stk_arr : stk_ptr_t = std.stack.allocate(stk_t)
+				fl_arr : fl_ptr_t = std.stack.allocate(fl_t)
+				stk : ps_ptr = std.reinterpret_bits(stk_arr)
+				fl : u8_ptr = std.reinterpret_bits(fl_arr)
+				sp_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(stk, root)
+				_ : std.u8 = std.pointers.store(fl, z8)
+				_ : std.pointer_sized = std.pointers.store(sp_c, one)
+				cond : block = {
+					sp : std.pointer_sized = std.pointers.load(sp_c)
+					more : std.u1 = std.integer.is_greater(sp, zero)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					sp0 : std.pointer_sized = std.pointers.load(sp_c)
+					sp1 : std.pointer_sized = std.integer.subtract(sp0, one)
+					_ : std.pointer_sized = std.pointers.store(sp_c, sp1)
+					pslot : ps_ptr = std.pointers.element_pointer(stk, sp1)
+					fslot : u8_ptr = std.pointers.element_pointer(fl, sp1)
+					cur : std.pointer_sized = std.pointers.load(pslot)
+					done_ch : std.u8 = std.pointers.load(fslot)
+					is_ready : std.u1 = std.integer.is_equal(done_ch, o8)
+					emit_b : block = {
+						_ : void = visit(cur, context)
+						_ : _ = std.block_result(std.nothing)
+					}
+					expand_b : block = {
+						// Re-push `cur` marked ready, then right, then left.
+						sp_a : std.pointer_sized = std.pointers.load(sp_c)
+						pa : ps_ptr = std.pointers.element_pointer(stk, sp_a)
+						fa : u8_ptr = std.pointers.element_pointer(fl, sp_a)
+						_ : std.pointer_sized = std.pointers.store(pa, cur)
+						_ : std.u8 = std.pointers.store(fa, o8)
+						sp_b : std.pointer_sized = std.integer.add(sp_a, one)
+						_ : std.pointer_sized = std.pointers.store(sp_c, sp_b)
+						pn : avl_node_pointer = std.pointers.element_pointer(nodes, cur)
+						l : std.pointer_sized = std.pointers.load_field(pn, f_left)
+						r : std.pointer_sized = std.pointers.load_field(pn, f_right)
+						has_r : std.u1 = std.integer.is_not_equal(r, nf)
+						has_l : std.u1 = std.integer.is_not_equal(l, nf)
+						push_r : block = {
+							sp : std.pointer_sized = std.pointers.load(sp_c)
+							ps : ps_ptr = std.pointers.element_pointer(stk, sp)
+							fs : u8_ptr = std.pointers.element_pointer(fl, sp)
+							_ : std.pointer_sized = std.pointers.store(ps, r)
+							_ : std.u8 = std.pointers.store(fs, z8)
+							nsp : std.pointer_sized = std.integer.add(sp, one)
+							_ : std.pointer_sized = std.pointers.store(sp_c, nsp)
+							_ : _ = std.block_result(std.nothing)
+						}
+						push_l : block = {
+							sp : std.pointer_sized = std.pointers.load(sp_c)
+							ps : ps_ptr = std.pointers.element_pointer(stk, sp)
+							fs : u8_ptr = std.pointers.element_pointer(fl, sp)
+							_ : std.pointer_sized = std.pointers.store(ps, l)
+							_ : std.u8 = std.pointers.store(fs, z8)
+							nsp : std.pointer_sized = std.integer.add(sp, one)
+							_ : std.pointer_sized = std.pointers.store(sp_c, nsp)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(has_r, push_r, nop_b)
+						_ : void = std.if(has_l, push_l, nop_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_ready, emit_b, expand_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_nil, nop_b, walk_b)
+			_ : _ = std.return(std.nothing)
+		}
+	}
+}

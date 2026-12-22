@@ -2,7 +2,7 @@
 deref : (T : deduced type, Tptr : deduced type, ptr : Tptr) -> std.u8 = {
 	built : type = std.types.pointer(T)
 	same : std.u1 = std.types.is_same_type(Tptr, built)
-	message : std.c_string = "D-Assert: ptr is not a pointer to T"
+	message : std.null_terminated_string = "D-Assert: ptr is not a pointer to T"
 	_ : void = std.diagnostics.assert(same, message)
 	zero : std.u8 = 0
 	_ : _ = std.return(zero)

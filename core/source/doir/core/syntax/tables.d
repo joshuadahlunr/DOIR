@@ -1510,11 +1510,12 @@ immutable uint[2][11] whitespace = [
 ];
 
 /// The words of `Keywords`, none of which is an `Identifier`.
-immutable string[6] keywords = [
+immutable string[7] keywords = [
 	"deduced",
 	"export",
 	"flatten",
 	"inline",
+	"internal",
 	"language",
 	"tail",
 ];

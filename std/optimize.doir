@@ -43,7 +43,7 @@ export optimize : namespace = {
 
 	// Internal ECRS helpers shared across optimization passes.
 	detail : namespace = {
-		u64_ptr : type = std.types.pointer(std.numbers.u64)
+		u64_ptr : type = std.types.pointer(std.u64)
 		ps_ptr : type = std.types.pointer(compiler.pointer_sized)
 
 		// Returns `true` when `entity` carries flag `bit`.
@@ -204,25 +204,25 @@ export optimize : namespace = {
 		}
 
 		// Computes the `bits`-wide low-bit mask (`1..64`).
-		mask_for_bits_t : type = (bits: compiler.pointer_sized) -> std.numbers.u64
+		mask_for_bits_t : type = (bits: compiler.pointer_sized) -> std.u64
 		_ : type = compiler.always_comptime(mask_for_bits_t)
 		_ : type = std.functions.never_inline(mask_for_bits_t)
 		mask_for_bits : mask_for_bits_t = {
 			%64 : compiler.pointer_sized = 64
 			wide : std.u1 = std.integer.is_greater_equal(bits, %64)
 			all_b : block = {
-				zero : std.numbers.u64 = 0
-				all : std.numbers.u64 = std.bitwise_not(zero)
+				zero : std.u64 = 0
+				all : std.u64 = std.bitwise_not(zero)
 				_ : _ = std.block_result(all)
 			}
 			narrow_b : block = {
-				one : std.numbers.u64 = 1
-				shift_u64 : std.numbers.u64 = std.numbers.widen(bits)
-				hi : std.numbers.u64 = std.shift_left(one, shift_u64)
-				m : std.numbers.u64 = std.integer.subtract(hi, one)
+				one : std.u64 = 1
+				shift_u64 : std.u64 = std.numbers.widen(bits)
+				hi : std.u64 = std.shift_left(one, shift_u64)
+				m : std.u64 = std.integer.subtract(hi, one)
 				_ : _ = std.block_result(m)
 			}
-			out : std.numbers.u64 = std.if(wide, all_b, narrow_b)
+			out : std.u64 = std.if(wide, all_b, narrow_b)
 			_ : _ = std.return(out)
 		}
 
@@ -240,7 +240,7 @@ export optimize : namespace = {
 				take_b : block = {
 					bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
 					bits : compiler.u64 = compiler.field_of(cv, bf)
-					_ : std.numbers.u64 = std.pointers.store(out_bits, bits)
+					_ : std.u64 = std.pointers.store(out_bits, bits)
 					_ : _ = std.block_result(std.true)
 				}
 				miss_b : block = { _ : _ = std.block_result(std.false) ; }
@@ -269,7 +269,7 @@ export optimize : namespace = {
 							ok_a : block = {
 								bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
 								bits : compiler.u64 = compiler.field_of(cv, bf)
-								_ : std.numbers.u64 = std.pointers.store(out_bits, bits)
+								_ : std.u64 = std.pointers.store(out_bits, bits)
 								_ : _ = std.block_result(std.true)
 							}
 							bad_a : block = { _ : _ = std.block_result(std.false) ; }
@@ -340,10 +340,10 @@ export optimize : namespace = {
 			e9 : compiler.entity = compiler.entity_of(std.integer.is_less_equal)
 			e10 : compiler.entity = compiler.entity_of(std.integer.is_greater)
 			e11 : compiler.entity = compiler.entity_of(std.integer.is_greater_equal)
-			e12 : compiler.entity = compiler.entity_of(std.bitwise_and)
-			e13 : compiler.entity = compiler.entity_of(std.bitwise_or)
-			e14 : compiler.entity = compiler.entity_of(std.bitwise_xor)
-			e15 : compiler.entity = compiler.entity_of(std.bitwise_not)
+			e12 : compiler.entity = compiler.entity_of(std.integer.bitwise_and)
+			e13 : compiler.entity = compiler.entity_of(std.integer.bitwise_or)
+			e14 : compiler.entity = compiler.entity_of(std.integer.bitwise_xor)
+			e15 : compiler.entity = compiler.entity_of(std.integer.bitwise_not)
 			e16 : compiler.entity = compiler.entity_of(std.logical_not)
 			e17 : compiler.entity = compiler.entity_of(std.logical_and)
 			e18 : compiler.entity = compiler.entity_of(std.logical_or)
@@ -582,19 +582,19 @@ export optimize : namespace = {
 		}
 
 		// Evaluates a pure binary integer primitive on constant operands `(lhs, rhs)` into `out_val`.
-		eval_binary_int_t : type = (callee: compiler.entity, lhs: std.numbers.u64, rhs: std.numbers.u64, res_bits: compiler.pointer_sized, is_signed: std.u1, out_val: u64_ptr) -> std.u1
+		eval_binary_int_t : type = (callee: compiler.entity, lhs: std.u64, rhs: std.u64, res_bits: compiler.pointer_sized, is_signed: std.u1, out_val: u64_ptr) -> std.u1
 		_ : type = compiler.always_comptime(eval_binary_int_t)
 		_ : type = std.functions.never_inline(eval_binary_int_t)
 		eval_binary_int : eval_binary_int_t = {
-			zero_u64 : std.numbers.u64 = 0
-			one_u64 : std.numbers.u64 = 1
-			mask : std.numbers.u64 = mask_for_bits(res_bits)
+			zero_u64 : std.u64 = 0
+			one_u64 : std.u64 = 1
+			mask : std.u64 = mask_for_bits(res_bits)
 			e_add : compiler.entity = compiler.entity_of(std.integer.add)
 			e_sub : compiler.entity = compiler.entity_of(std.integer.subtract)
 			e_mul : compiler.entity = compiler.entity_of(std.integer.multiply)
-			e_and : compiler.entity = compiler.entity_of(std.bitwise_and)
-			e_or : compiler.entity = compiler.entity_of(std.bitwise_or)
-			e_xor : compiler.entity = compiler.entity_of(std.bitwise_xor)
+			e_and : compiler.entity = compiler.entity_of(std.integer.bitwise_and)
+			e_or : compiler.entity = compiler.entity_of(std.integer.bitwise_or)
+			e_xor : compiler.entity = compiler.entity_of(std.integer.bitwise_xor)
 			e_eq : compiler.entity = compiler.entity_of(std.integer.is_equal)
 			e_ne : compiler.entity = compiler.entity_of(std.integer.is_not_equal)
 			e_lt : compiler.entity = compiler.entity_of(std.integer.is_less)
@@ -614,44 +614,44 @@ export optimize : namespace = {
 			m_gt : std.u1 = compiler.handle_equal(callee, e_gt)
 			m_ge : std.u1 = compiler.handle_equal(callee, e_ge)
 			b_add : block = {
-				v : std.numbers.u64 = std.integer.add(lhs, rhs)
-				masked : std.numbers.u64 = std.bitwise_and(v, mask)
-				_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+				v : std.u64 = std.integer.add(lhs, rhs)
+				masked : std.u64 = std.bitwise_and(v, mask)
+				_ : std.u64 = std.pointers.store(out_val, masked)
 				_ : _ = std.block_result(std.true)
 			}
 			b_rest1 : block = {
 				b_sub : block = {
-					v : std.numbers.u64 = std.integer.subtract(lhs, rhs)
-					masked : std.numbers.u64 = std.bitwise_and(v, mask)
-					_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+					v : std.u64 = std.integer.subtract(lhs, rhs)
+					masked : std.u64 = std.bitwise_and(v, mask)
+					_ : std.u64 = std.pointers.store(out_val, masked)
 					_ : _ = std.block_result(std.true)
 				}
 				b_rest2 : block = {
 					b_mul : block = {
-						v : std.numbers.u64 = std.integer.multiply(lhs, rhs)
-						masked : std.numbers.u64 = std.bitwise_and(v, mask)
-						_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+						v : std.u64 = std.integer.multiply(lhs, rhs)
+						masked : std.u64 = std.bitwise_and(v, mask)
+						_ : std.u64 = std.pointers.store(out_val, masked)
 						_ : _ = std.block_result(std.true)
 					}
 					b_rest3 : block = {
 						b_and : block = {
-							v : std.numbers.u64 = std.bitwise_and(lhs, rhs)
-							masked : std.numbers.u64 = std.bitwise_and(v, mask)
-							_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+							v : std.u64 = std.bitwise_and(lhs, rhs)
+							masked : std.u64 = std.bitwise_and(v, mask)
+							_ : std.u64 = std.pointers.store(out_val, masked)
 							_ : _ = std.block_result(std.true)
 						}
 						b_rest4 : block = {
 							b_or : block = {
-								v : std.numbers.u64 = std.bitwise_or(lhs, rhs)
-								masked : std.numbers.u64 = std.bitwise_and(v, mask)
-								_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+								v : std.u64 = std.bitwise_or(lhs, rhs)
+								masked : std.u64 = std.bitwise_and(v, mask)
+								_ : std.u64 = std.pointers.store(out_val, masked)
 								_ : _ = std.block_result(std.true)
 							}
 							b_rest5 : block = {
 								b_xor : block = {
-									v : std.numbers.u64 = std.bitwise_xor(lhs, rhs)
-									masked : std.numbers.u64 = std.bitwise_and(v, mask)
-									_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+									v : std.u64 = std.bitwise_xor(lhs, rhs)
+									masked : std.u64 = std.bitwise_and(v, mask)
+									_ : std.u64 = std.pointers.store(out_val, masked)
 									_ : _ = std.block_result(std.true)
 								}
 								b_rest6 : block = {
@@ -659,8 +659,8 @@ export optimize : namespace = {
 										c : std.u1 = std.integer.is_equal(lhs, rhs)
 										t_b : block = { _ : _ = std.block_result(one_u64) ; }
 										f_b : block = { _ : _ = std.block_result(zero_u64) ; }
-										v : std.numbers.u64 = std.if(c, t_b, f_b)
-										_ : std.numbers.u64 = std.pointers.store(out_val, v)
+										v : std.u64 = std.if(c, t_b, f_b)
+										_ : std.u64 = std.pointers.store(out_val, v)
 										_ : _ = std.block_result(std.true)
 									}
 									b_rest7 : block = {
@@ -668,8 +668,8 @@ export optimize : namespace = {
 											c : std.u1 = std.integer.is_not_equal(lhs, rhs)
 											t_b : block = { _ : _ = std.block_result(one_u64) ; }
 											f_b : block = { _ : _ = std.block_result(zero_u64) ; }
-											v : std.numbers.u64 = std.if(c, t_b, f_b)
-											_ : std.numbers.u64 = std.pointers.store(out_val, v)
+											v : std.u64 = std.if(c, t_b, f_b)
+											_ : std.u64 = std.pointers.store(out_val, v)
 											_ : _ = std.block_result(std.true)
 										}
 										b_rest8 : block = {
@@ -682,8 +682,8 @@ export optimize : namespace = {
 												c : std.u1 = std.integer.is_less(lhs, rhs)
 												t_b : block = { _ : _ = std.block_result(one_u64) ; }
 												f_b : block = { _ : _ = std.block_result(zero_u64) ; }
-												v : std.numbers.u64 = std.if(c, t_b, f_b)
-												_ : std.numbers.u64 = std.pointers.store(out_val, v)
+												v : std.u64 = std.if(c, t_b, f_b)
+												_ : std.u64 = std.pointers.store(out_val, v)
 												_ : _ = std.block_result(std.true)
 											}
 											b_r9 : block = {
@@ -691,8 +691,8 @@ export optimize : namespace = {
 													c : std.u1 = std.integer.is_less_equal(lhs, rhs)
 													t_b : block = { _ : _ = std.block_result(one_u64) ; }
 													f_b : block = { _ : _ = std.block_result(zero_u64) ; }
-													v : std.numbers.u64 = std.if(c, t_b, f_b)
-													_ : std.numbers.u64 = std.pointers.store(out_val, v)
+													v : std.u64 = std.if(c, t_b, f_b)
+													_ : std.u64 = std.pointers.store(out_val, v)
 													_ : _ = std.block_result(std.true)
 												}
 												b_r10 : block = {
@@ -700,8 +700,8 @@ export optimize : namespace = {
 														c : std.u1 = std.integer.is_greater(lhs, rhs)
 														t_b : block = { _ : _ = std.block_result(one_u64) ; }
 														f_b : block = { _ : _ = std.block_result(zero_u64) ; }
-														v : std.numbers.u64 = std.if(c, t_b, f_b)
-														_ : std.numbers.u64 = std.pointers.store(out_val, v)
+														v : std.u64 = std.if(c, t_b, f_b)
+														_ : std.u64 = std.pointers.store(out_val, v)
 														_ : _ = std.block_result(std.true)
 													}
 													b_r11 : block = {
@@ -709,8 +709,8 @@ export optimize : namespace = {
 															c : std.u1 = std.integer.is_greater_equal(lhs, rhs)
 															t_b : block = { _ : _ = std.block_result(one_u64) ; }
 															f_b : block = { _ : _ = std.block_result(zero_u64) ; }
-															v : std.numbers.u64 = std.if(c, t_b, f_b)
-															_ : std.numbers.u64 = std.pointers.store(out_val, v)
+															v : std.u64 = std.if(c, t_b, f_b)
+															_ : std.u64 = std.pointers.store(out_val, v)
 															_ : _ = std.block_result(std.true)
 														}
 														b_none : block = { _ : _ = std.block_result(std.false) ; }
@@ -752,7 +752,7 @@ export optimize : namespace = {
 		}
 
 		// Replaces `stmt` in `blk` with a constant runtime value `bits` of `res_ty`.
-		replace_with_rt_const_t : type = (blk: compiler.entity, stmt: compiler.entity, res_ty: compiler.entity, bits: std.numbers.u64) -> void
+		replace_with_rt_const_t : type = (blk: compiler.entity, stmt: compiler.entity, res_ty: compiler.entity, bits: std.u64) -> void
 		_ : type = compiler.always_comptime(replace_with_rt_const_t)
 		_ : type = std.functions.never_inline(replace_with_rt_const_t)
 		replace_with_rt_const : replace_with_rt_const_t = {
@@ -791,13 +791,13 @@ export optimize : namespace = {
 						is_lnot : std.u1 = compiler.handle_equal(callee, lnot_ent)
 						do_lnot : block = {
 							arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
-							val_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+							val_slot : u64_ptr = std.stack.allocate(std.u64)
 							ok : std.u1 = const_int_of(arg0, val_slot)
 							fold_u : block = {
-								raw : std.numbers.u64 = std.pointers.load(val_slot)
-								one64 : std.numbers.u64 = 1
-								lsb : std.numbers.u64 = std.bitwise_and(raw, one64)
-								inv : std.numbers.u64 = std.bitwise_xor(lsb, one64)
+								raw : std.u64 = std.pointers.load(val_slot)
+								one64 : std.u64 = 1
+								lsb : std.u64 = std.bitwise_and(raw, one64)
+								inv : std.u64 = std.bitwise_xor(lsb, one64)
 								_ : void = replace_with_rt_const(blk, stmt, res_ty, inv)
 								_ : _ = std.block_result(std.true)
 							}
@@ -813,20 +813,20 @@ export optimize : namespace = {
 						binary_b : block = {
 							arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
 							arg1 : compiler.entity = compiler.builder.argument_at(stmt, one)
-							lhs_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
-							rhs_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
-							out_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+							lhs_slot : u64_ptr = std.stack.allocate(std.u64)
+							rhs_slot : u64_ptr = std.stack.allocate(std.u64)
+							out_slot : u64_ptr = std.stack.allocate(std.u64)
 							ok0 : std.u1 = const_int_of(arg0, lhs_slot)
 							ok1 : std.u1 = const_int_of(arg1, rhs_slot)
 							both : std.u1 = std.logical_and(ok0, ok1)
 							do_bin : block = {
 								op_ty : compiler.entity = safe_type_of(arg0)
 								op_signed : std.u1 = has_flag(op_ty, compiler.attributes.flag_bits.signed_flag)
-								lhs : std.numbers.u64 = std.pointers.load(lhs_slot)
-								rhs : std.numbers.u64 = std.pointers.load(rhs_slot)
+								lhs : std.u64 = std.pointers.load(lhs_slot)
+								rhs : std.u64 = std.pointers.load(rhs_slot)
 								folded : std.u1 = eval_binary_int(callee, lhs, rhs, res_bits, op_signed, out_slot)
 								apply_b : block = {
-									res_v : std.numbers.u64 = std.pointers.load(out_slot)
+									res_v : std.u64 = std.pointers.load(out_slot)
 									_ : void = replace_with_rt_const(blk, stmt, res_ty, res_v)
 									_ : _ = std.block_result(std.true)
 								}
@@ -947,10 +947,10 @@ export optimize : namespace = {
 						callee : compiler.entity = callee_of(stmt)
 						is_cp : std.u1 = compiler.handle_equal(callee, copy_ent)
 						argc : compiler.pointer_sized = arg_count_of(stmt)
-						has2 : std.u1 = std.integer.is_equal(argc, two)
-						cand : std.u1 = std.logical_and(is_cp, has2)
+						has1 : std.u1 = std.integer.is_equal(argc, one)
+						cand : std.u1 = std.logical_and(is_cp, has1)
 						try_elide : block = {
-							src : compiler.entity = compiler.builder.argument_at(stmt, one)
+							src : compiler.entity = compiler.builder.argument_at(stmt, zero)
 							src_ct : std.u1 = compiler.attributes.has(src, compiler.attributes.core.id_comptime_value)
 							reg_c : std.u1 = is_reg_constrained(scope_root, stmt)
 							blocked : std.u1 = std.logical_or(src_ct, reg_c)
@@ -1067,13 +1067,13 @@ export optimize : namespace = {
 			one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
 			two : compiler.pointer_sized = std.comptime_to_runtime(two_c)
 			three : compiler.pointer_sized = std.comptime_to_runtime(three_c)
-			zero64 : std.numbers.u64 = 0
+			zero64 : std.u64 = 0
 			lbl_ent : compiler.entity = compiler.entity_of(std.place_label)
 			jif_ent : compiler.entity = compiler.entity_of(std.jump_to_if)
 			jto_ent : compiler.entity = compiler.entity_of(std.jump_to)
 			if_ent : compiler.entity = compiler.entity_of(std.if)
 			rb_ent : compiler.entity = compiler.entity_of(std.run_block)
-			bp_ent : compiler.entity = compiler.entity_of(std.byte_pointer)
+			void_ent : compiler.entity = compiler.entity_of(void)
 			idx_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
 			dead_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
 			_ : compiler.pointer_sized = std.pointers.store(idx_slot, zero)
@@ -1135,14 +1135,14 @@ export optimize : namespace = {
 								ok_if : std.u1 = std.logical_and(ok_if0, argc_is_3)
 								jif_case : block = {
 									cond_arg : compiler.entity = compiler.builder.argument_at(stmt, zero)
-									c_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+									c_slot : u64_ptr = std.stack.allocate(std.u64)
 									is_c : std.u1 = const_int_of(cond_arg, c_slot)
 									fold_jif : block = {
-										cv : std.numbers.u64 = std.pointers.load(c_slot)
+										cv : std.u64 = std.pointers.load(c_slot)
 										taken : std.u1 = std.integer.is_not_equal(cv, zero64)
 										take_j : block = {
 											lbl_arg : compiler.entity = compiler.builder.argument_at(stmt, one)
-											jcall : compiler.entity = compiler.builder.create_call(blk, stmt, bp_ent, jto_ent)
+											jcall : compiler.entity = compiler.builder.create_call(blk, stmt, void_ent, jto_ent)
 											_ : compiler.entity = compiler.builder.append_argument(jcall, lbl_arg)
 											_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
 											_ : compiler.pointer_sized = std.pointers.store(dead_slot, one)
@@ -1168,10 +1168,10 @@ export optimize : namespace = {
 								other_live : block = {
 									if_case : block = {
 										cond_arg : compiler.entity = compiler.builder.argument_at(stmt, zero)
-										c_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+										c_slot : u64_ptr = std.stack.allocate(std.u64)
 										is_c : std.u1 = const_int_of(cond_arg, c_slot)
 										fold_if : block = {
-											cv : std.numbers.u64 = std.pointers.load(c_slot)
+											cv : std.u64 = std.pointers.load(c_slot)
 											taken : std.u1 = std.integer.is_not_equal(cv, zero64)
 											then_a : compiler.entity = compiler.builder.argument_at(stmt, one)
 											else_a : compiler.entity = compiler.builder.argument_at(stmt, two)
@@ -1298,8 +1298,8 @@ export optimize : namespace = {
 		_ : _ = std.return(target_block)
 	}
 
-	// Attaches a `std.c_string` pass schedule to `target_block` via `block_passes` (ID 18) and returns `target_block` (`OPT-Block`).
-	attach_string_t : type = (target_block: block, schedule: std.c_string) -> block
+	// Attaches a `std.null_terminated_string` pass schedule to `target_block` via `block_passes` (ID 18) and returns `target_block` (`OPT-Block`).
+	attach_string_t : type = (target_block: block, schedule: std.null_terminated_string) -> block
 	_ : type = std.types.always_comptime(attach_string_t)
 	_ : type = std.functions.always_inline(attach_string_t)
 	export attach_string : attach_string_t = {

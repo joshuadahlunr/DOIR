@@ -1,13 +1,13 @@
 // backends: backends.linux_elf.doir
 // Dynamic executable importing `stdout` from `libc.so.6` via `std.static.load_from_library` (`I-Extern`, `FP-Load`).
 
-u8 : alias = std.numbers.u8
-i32 : alias = std.numbers.i32
-u64 : alias = std.numbers.u64
+u8 : alias = std.u8
+i32 : alias = std.i32
+u64 : alias = std.u64
 void_ptr : type = std.types.pointer(u8)
 file_ptr_slot : type = std.types.pointer(void_ptr)
 
-libc_name : std.c_string = "libc.so.6"
+libc_name : std.null_terminated_string = "libc.so.6"
 libc : std.library = std.load_library(libc_name)
 
 stdout : file_ptr_slot
@@ -23,7 +23,7 @@ _ : type = std.types.never_comptime(fflush_t)
 fflush : fflush_t
 _ : fflush_t = std.functions.load_from_library(libc, fflush)
 
-msg_lit : std.c_string = "stdout ok\n"
+msg_lit : std.null_terminated_string = "stdout ok\n"
 msg_ro : std.byte_pointer = std.static.allocate_read_only(msg_lit)
 c1 : u64 = 1
 c10 : u64 = 10
@@ -39,9 +39,9 @@ written : u64 = fwrite(msg_rt, one, ten, stream)
 flushed : i32 = fflush(stream)
 z32_c : i32 = 0
 z32 : i32 = std.comptime_to_runtime(z32_c)
-ok_w : std.numbers.u1 = std.integer.is_equal(written, ten)
-ok_f : std.numbers.u1 = std.integer.is_equal(flushed, z32)
-ok : std.numbers.u1 = std.logical_and(ok_w, ok_f)
+ok_w : std.u1 = std.integer.is_equal(written, ten)
+ok_f : std.u1 = std.integer.is_equal(flushed, z32)
+ok : std.u1 = std.logical_and(ok_w, ok_f)
 ok_b : block = {
 	code : u8 = std.comptime_to_runtime(c0)
 	_ : _ = std.block_result(code)

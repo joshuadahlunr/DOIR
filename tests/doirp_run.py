@@ -64,7 +64,7 @@ def check_native_doirp():
 	bp_entry_line = next(i + 1 for i, line in enumerate(src_lines) if "px : i64 = std.pointers.load_field" in line)
 	bp_line = next(i + 1 for i, line in enumerate(src_lines) if "result := sum_xy" in line)
 	with tempfile.TemporaryDirectory() as out_dir, tempfile.TemporaryDirectory() as mizu_dir:
-		built = native_run.build_program(source, out_dir)
+		built = subprocess.run([str(native_run.DOIR), "--comptime-host=jit", str(source)], cwd=out_dir, capture_output=True, text=True, timeout=120)
 		if built.returncode != 0:
 			return [f"doirp_features.doirp: direct build failed (exit {built.returncode}): {built.stderr.strip()}"]
 		binary = pathlib.Path(out_dir) / "program"
@@ -124,8 +124,8 @@ def check_native_doirp():
 
 def check_embedded_doirp_and_raw_frontend():
 	"""Verifies embedded `language "doirp" { ... }` (including `D-Assert`) and raw-byte `compiler.levels.bind_frontend` native builds."""
-	embedded_src = """i64 : alias = std.numbers.i64
-u8 : alias = std.numbers.u8
+	embedded_src = """i64 : alias = std.i64
+u8 : alias = std.u8
 language "doirp" {
 	add_plus := (a: i64, b: i64) -> i64 => a `std.integer.add` b
 	deref := (T: deduced type, ptr: std.types.pointer(T)) -> T => {

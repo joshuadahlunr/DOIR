@@ -269,22 +269,55 @@ private bool setSpan(ref Parser parser, ecrs.registry.EntityId entity, uint pare
 	return record(parser, write);
 }
 
-/// A parsed type position: a name, or a function type written in place.
+/// A contiguous `Path <- Identifier ('.' Identifier)*` slice in `parser.source`.
+private struct ParsedPath {
+	uint startByte;
+	uint endByte;
+	bool present;
+}
+
+// `Path <- Identifier ('.' Identifier)*`: contiguous tokens with no intervening trivia.
+private ParsedPath parsePath(ref Parser parser) {
+	if (!currentIs(parser, doir.core.syntax.lexer.TokenKind.identifier)) return ParsedPath.init;
+	immutable first = parser.tokens[parser.pos++];
+	uint end = first.start + first.length;
+	while (parser.pos + 1 < parser.tokens.length
+		&& parser.tokens[parser.pos].kind == doir.core.syntax.lexer.TokenKind.dot
+		&& parser.tokens[parser.pos].start == end
+		&& parser.tokens[parser.pos + 1].kind == doir.core.syntax.lexer.TokenKind.identifier
+		&& parser.tokens[parser.pos + 1].start == end + 1) {
+		immutable segment = parser.tokens[parser.pos + 1];
+		end = segment.start + segment.length;
+		parser.pos += 2;
+	}
+	return ParsedPath(first.start, end, true);
+}
+
+private doir.core.strings.StringId internPath(ref Parser parser, ParsedPath path) {
+	assert(path.present, "interning an absent path");
+	assert(path.endByte <= parser.source.length, "interning an out-of-range path");
+	assert(parser.strings !is null, "interning a path with no strings");
+	immutable id = internSpelling(parser.source[path.startByte .. path.endByte], *parser.strings);
+	if (id == doir.core.strings.refused) parser.refused = true;
+	return id;
+}
+
+/// A parsed type position: a path, or a function type written in place.
 private struct ParsedType {
-	uint name = noToken; // the identifier, or noToken
+	ParsedPath name; // the path, or !present
 	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity; // while building, the function type
 }
 
 private bool isName(ref Parser parser, ParsedType type, const(char)[] word) {
-	assert(type.name == unnamed || type.name < parser.tokens.length, "a type named by a token past the end");
-	return type.name != unnamed && doir.core.syntax.lexer.text(parser.tokens[type.name], parser.source) == word;
+	assert(!type.name.present || type.name.endByte <= parser.source.length, "a type named by a path past the source");
+	return type.name.present && parser.source[type.name.startByte .. type.name.endByte] == word;
 }
 
-// Calls `f` with the type as a `Write` holds it: the interned name or function type part.
+// Calls `f` with the type as a `Write` holds it: the interned path or function type part.
 // False on refused interning.
 private bool withType(alias fixItem)(ref Parser parser, ParsedType type) {
 	if (type.entity != ecrs.registry.invalidEntity) return fixItem(TypeRef(doir.core.strings.unnamed, type.entity));
-	immutable name = intern(parser, type.name);
+	immutable name = internPath(parser, type.name);
 	return name != doir.core.strings.refused && fixItem(TypeRef(name));
 }
 
@@ -321,6 +354,23 @@ private bool parseIntegerConstant(ref Parser parser, doir.core.syntax.lexer.Toke
 	return true;
 }
 
+private bool parseFloatConstant(ref Parser parser, const(char)[] spelled, ref doir.core.components.ast.ConstantVal outValue) {
+	fp.string.String cleaned;
+	scope(exit) fp.string.free(cleaned);
+	const(char)[] digits = spelled;
+	if (fp.string.find(spelled, "_") != fp.pointer.notFound) {
+		if (!stripNumericUnderscores(spelled, cleaned)) return refuse(parser);
+		digits = fp.string.slice(cleaned);
+	}
+	// The lexer admits only spellings `parseFloat` reads, so null means copying a long literal was refused (V-Literal rounds the rest).
+	immutable value = fp.string.numbers.parseFloat(digits);
+	if (value.isNull) return refuse(parser);
+	immutable rawText = intern(parser, digits);
+	if (rawText == doir.core.strings.refused) return false;
+	outValue = doir.core.components.ast.floatConstant(value.get.value, rawText);
+	return true;
+}
+
 private std.typecons.Nullable!ParsedConstant constant(ref Parser parser) {
 	immutable token = parser.tokens[parser.pos];
 	const spelled = doir.core.syntax.lexer.text(token, parser.source);
@@ -328,15 +378,7 @@ private std.typecons.Nullable!ParsedConstant constant(ref Parser parser) {
 	switch (token.kind) {
 		case doir.core.syntax.lexer.TokenKind.float_:
 			if (parser.description is null) break;
-			// The lexer admits only spellings `parseFloat` reads, so null means copying a long literal was refused (V-Literal rounds the rest).
-			immutable value = fp.string.numbers.parseFloat(spelled);
-			if (value.isNull) {
-				cast(void) refuse(parser);
-				return typeof(return).init;
-			}
-			immutable rawText = intern(parser, spelled);
-			if (rawText == doir.core.strings.refused) return typeof(return).init;
-			out_.value = doir.core.components.ast.floatConstant(value.get.value, rawText);
+			if (!parseFloatConstant(parser, spelled, out_.value)) return typeof(return).init;
 			break;
 		case doir.core.syntax.lexer.TokenKind.integer:
 			if (!parseIntegerConstant(parser, token, spelled, out_.value)) return typeof(return).init;
@@ -407,12 +449,13 @@ private std.typecons.Nullable!ParsedType type(ref Parser parser, ecrs.registry.E
 				return typeof(return).init;
 			}
 			if (!setSpan(parser, entity, ownerStart, start, lastEnd(parser, 0))) return typeof(return).init;
-			return typeof(return)(ParsedType(noToken, entity));
+			return typeof(return)(ParsedType(ParsedPath.init, entity));
 		}
 		if (parser.refused) return typeof(return).init;
 	}
-	if (!currentIs(parser, doir.core.syntax.lexer.TokenKind.identifier)) return typeof(return).init;
-	return typeof(return)(ParsedType(cast(uint) parser.pos++));
+	immutable path = parsePath(parser);
+	if (!path.present) return typeof(return).init;
+	return typeof(return)(ParsedType(path));
 }
 
 // 'deduced' _ 'type' _, a parameter type deduced from its argument: whether it was there, consumed.
@@ -430,7 +473,31 @@ private bool consumeDeducedType(ref Parser parser) {
 	return true;
 }
 
-// `parameter <- Identifier _ ':'_ deducible_type`; `deducible_type <- ('deduced' _ 'type' _) / (Type _ ('='_ (Constant / Identifier) _)?)`
+// 'comptime' _ followed by the start of a type (`Identifier` or `(`): per-parameter comptime stage without reserving `comptime`.
+private bool consumeComptimeStage(ref Parser parser) {
+	if (!atWord(parser, doir.core.syntax.lexer.TokenKind.identifier, "comptime")) return false;
+	immutable save = parser.pos;
+	++parser.pos;
+	skipBlank(parser);
+	if (!currentIs(parser, doir.core.syntax.lexer.TokenKind.identifier)
+		&& !currentIs(parser, doir.core.syntax.lexer.TokenKind.leftParen)) {
+		parser.pos = save;
+		return false;
+	}
+	return true;
+}
+
+private bool recordParameterDefault(ref Parser parser, ecrs.registry.EntityId entity, ref const ParsedConstant defaultConstant, ref const ParsedPath defaultName) {
+	if (defaultName.present) {
+		immutable value = internPath(parser, defaultName);
+		return value != doir.core.strings.refused && record(parser, Write(kind: Write.Kind.defaultName, target: entity, name: value));
+	}
+	auto write = Write(kind: Write.Kind.defaultValue, target: entity);
+	write.value = defaultConstant.value;
+	return record(parser, write);
+}
+
+// `parameter <- Identifier _ ':'_ deducible_type`; `deducible_type <- ('deduced' _ 'type' _) / (('comptime' _)? Type _ ('='_ (Constant / Identifier) _)?)`
 private bool parameter(ref Parser parser, ecrs.registry.EntityId functionType, uint ftStart) {
 	immutable start = parser.pos;
 	parser.where = Reading.parameter;
@@ -444,10 +511,11 @@ private bool parameter(ref Parser parser, ecrs.registry.EntityId functionType, u
 	parser.where = Reading.parameterType;
 
 	immutable deduced = consumeDeducedType(parser);
+	immutable comptimeStage = !deduced && consumeComptimeStage(parser);
 
 	ParsedType paramType;
 	ParsedConstant defaultConstant;
-	uint defaultName = noToken;
+	ParsedPath defaultName;
 	bool hasDefault = false;
 	// The parameter's entity is taken before its type's, so its parts stay parent-first; `apply` makes or reuses the next.
 	immutable entity = parser.description is null ? ecrs.registry.invalidEntity : cast(ecrs.registry.EntityId) (firstPart + parser.description.parts++);
@@ -473,7 +541,10 @@ private bool parameter(ref Parser parser, ecrs.registry.EntityId functionType, u
 				defaultConstant = parsedDefault.get;
 				hasDefault = true;
 			} else if (parser.refused) return false;
-			else if (currentIs(parser, doir.core.syntax.lexer.TokenKind.identifier)) { defaultName = cast(uint) parser.pos++; hasDefault = true; }
+			else {
+				defaultName = parsePath(parser);
+				hasDefault = defaultName.present;
+			}
 			if (hasDefault) skipBlank(parser);
 			else parser.pos = save;
 		}
@@ -488,14 +559,10 @@ private bool parameter(ref Parser parser, ecrs.registry.EntityId functionType, u
 		immutable deducedType = intern(parser, doir.core.components.ast.deducedTypeName);
 		ok = deducedType != doir.core.strings.refused && record(parser, Write(kind: Write.Kind.parameter, target: entity, type: TypeRef(deducedType), name: named, other: functionType));
 	} else ok = withType!(token => record(parser, Write(kind: Write.Kind.parameter, target: entity, type: token, name: named, other: functionType)))(parser, paramType);
-	if (ok && hasDefault && defaultName != noToken) {
-		immutable value = intern(parser, defaultName);
-		ok = value != doir.core.strings.refused && record(parser, Write(kind: Write.Kind.defaultName, target: entity, name: value));
-	} else if (ok && hasDefault) {
-		auto write = Write(kind: Write.Kind.defaultValue, target: entity);
-		write.value = defaultConstant.value;
-		ok = record(parser, write);
-	}
+	if (ok && comptimeStage)
+		ok = record(parser, Write(kind: Write.Kind.flags, target: entity, flags: doir.core.components.ast.Flags.AlwaysComptime));
+	if (ok && hasDefault)
+		ok = recordParameterDefault(parser, entity, defaultConstant, defaultName);
 	if (!ok) return refuse(parser);
 	return setSpan(parser, entity, ftStart, parser.tokens[start].start, lastEnd(parser, start));
 }
@@ -549,11 +616,11 @@ private bool functionType(ref Parser parser, ecrs.registry.EntityId functionType
 /// A parsed call.
 private struct ParsedCall {
 	uint flags;
-	uint callee;
-	fp.dynarray.DynamicArray!uint arguments; // token indices, an fp dynarray
+	ParsedPath callee;
+	fp.dynarray.DynamicArray!ParsedPath arguments; // path slices, an fp dynarray
 }
 
-// `function_call <- (('flatten' / 'inline' / 'tail') _)? Identifier _ '('_ (Identifier _ (','_ Identifier _)*)? ')' wsc`
+// `function_call <- (('flatten' / 'inline' / 'tail') _)? Path _ '('_ (Path _ (','_ Path _)*)? ')' wsc`
 private bool functionCall(ref Parser parser, ref ParsedCall out_) {
 	immutable start = parser.pos;
 	if (parser.tokens[parser.pos].kind == doir.core.syntax.lexer.TokenKind.keyword) {
@@ -566,26 +633,28 @@ private bool functionCall(ref Parser parser, ref ParsedCall out_) {
 			skipBlank(parser);
 		}
 	} else note(parser, doir.core.syntax.lexer.TokenKind.keyword);
-	if (!currentIs(parser, doir.core.syntax.lexer.TokenKind.identifier)) { parser.pos = start; return false; }
-	out_.callee = cast(uint) parser.pos++;
+	out_.callee = parsePath(parser);
+	if (!out_.callee.present) { parser.pos = start; return false; }
 	skipBlank(parser);
 	if (!currentIs(parser, doir.core.syntax.lexer.TokenKind.leftParen)) { parser.pos = start; return false; }
 	++parser.pos;
 	skipBlank(parser);
 	parser.where = Reading.callArgument;
-	if (currentIs(parser, doir.core.syntax.lexer.TokenKind.identifier)) {
-		if (!fp.dynarray.pushBack(out_.arguments, cast(uint) parser.pos++)) return refuse(parser);
+	auto argPath = parsePath(parser);
+	if (argPath.present) {
+		if (!fp.dynarray.pushBack(out_.arguments, argPath)) return refuse(parser);
 		skipBlank(parser);
 		for (;;) {
 			immutable save = parser.pos;
 			if (!currentIs(parser, doir.core.syntax.lexer.TokenKind.comma)) break;
 			++parser.pos;
 			skipBlank(parser);
-			if (!currentIs(parser, doir.core.syntax.lexer.TokenKind.identifier)) {
+			argPath = parsePath(parser);
+			if (!argPath.present) {
 				parser.pos = save;
 				break;
 			}
-			if (!fp.dynarray.pushBack(out_.arguments, cast(uint) parser.pos++)) return refuse(parser);
+			if (!fp.dynarray.pushBack(out_.arguments, argPath)) return refuse(parser);
 			skipBlank(parser);
 		}
 	}
@@ -671,9 +740,17 @@ private bool changeLanguage(ref Parser parser) {
 	immutable langId = intern(parser, fp.string.slice(decodedName));
 	if (langId == doir.core.strings.refused) return false;
 	const bodyRaw = doir.core.syntax.lexer.text(bodyToken, parser.source);
-	immutable hasBraces = bodyRaw.length >= 2 && bodyRaw[0] == '{' && bodyRaw[$ - 1] == '}';
-	const bodyInner = hasBraces ? bodyRaw[1 .. $ - 1] : bodyRaw;
-	immutable bodyStart = bodyToken.start + (hasBraces ? 1u : 0u);
+	const(char)[] bodyInner = bodyRaw;
+	uint bodyStart = bodyToken.start;
+	if (bodyRaw.length >= 2 && bodyRaw[0] == '{' && bodyRaw[$ - 1] == '}') {
+		bodyInner = bodyRaw[1 .. $ - 1];
+		bodyStart += 1u;
+	} else if (bodyRaw.length >= 6 && fp.string.startsWith(bodyRaw, `"""`)) {
+		size_t quotes = 0;
+		while (quotes < bodyRaw.length && bodyRaw[quotes] == '"') ++quotes;
+		bodyInner = rawContent(bodyRaw);
+		bodyStart += cast(uint) quotes;
+	}
 	immutable bodyId = intern(parser, bodyInner);
 	if (bodyId == doir.core.strings.refused) return false;
 	auto write = Write(kind: Write.Kind.languageBlock, target: declarationRef, type: TypeRef(bodyId), name: langId);
@@ -712,7 +789,9 @@ ulong hashTokens(ulong hashValue, ref const Syntax syntax, const(char)[] source,
 	while (tokenIndex < to) {
 		if (child < records.length && tokenIndex == records[child].first) {
 			hashValue = fp.algorithms.combine(hashValue, 0x9e3779b97f4a7c15);
-			tokenIndex = records[child].terminator + 1;
+			immutable childTerm = records[child].terminator;
+			immutable childTermKind = syntax.tokens[childTerm].kind;
+			tokenIndex = (childTermKind == doir.core.syntax.lexer.TokenKind.rightBrace || childTermKind == doir.core.syntax.lexer.TokenKind.end) ? childTerm : childTerm + 1;
 			child = records[child].end;
 			continue;
 		}
@@ -780,7 +859,7 @@ private std.typecons.Nullable!(diagnose.LineColumnRange) annotation(ref Parser p
 private struct ParsedValue {
 	ParsedConstant constant;
 	ParsedCall call;
-	uint reference = noToken;
+	ParsedPath reference;
 }
 
 // Parses `=` and a constant, block, call, reference, or function type into `out_`; returns `Value.none` on miss or refusal.
@@ -802,10 +881,8 @@ private Value assignmentValue(ref Parser parser, ecrs.registry.EntityId entity, 
 		value = Value.constant;
 	} else if (block(parser)) value = Value.block;
 	else if (functionCall(parser, out_.call)) value = Value.call;
-	else if (currentIs(parser, doir.core.syntax.lexer.TokenKind.identifier)) {
-		out_.reference = cast(uint) parser.pos++;
-		value = Value.reference;
-	} else if (parser.tokens[parser.pos].kind == doir.core.syntax.lexer.TokenKind.leftParen) {
+	else if ((out_.reference = parsePath(parser)).present) value = Value.reference;
+	else if (parser.tokens[parser.pos].kind == doir.core.syntax.lexer.TokenKind.leftParen) {
 		if (parser.description is null) {
 			if (functionType(parser, ecrs.registry.invalidEntity, 0)) value = Value.functionType;
 		} else if (validates!(q => functionType(q, ecrs.registry.invalidEntity, 0))(parser)) {
@@ -840,9 +917,8 @@ private void fillRecord(ref Parser parser, uint recordIndex, uint first, uint te
 	record.hash = hashTokens(hashStart, *parser.syntax, parser.source, record.first, record.terminator, recordIndex + 1 < record.end ? recordIndex + 1 : noToken);
 }
 
-// Records what building the assignment `e` writes: its value as `value` parsed into `parsed`, its `export` flag and its source annotation `info`.
-// False on refusal.
-private bool describeAssignment(ref Parser parser, ecrs.registry.EntityId entity, Value value, ParsedType declared, ref ParsedValue parsed, bool exported, uint info) {
+// Records writes for assignment `entity` with its value, visibility flag, and source annotation.
+private bool describeAssignment(ref Parser parser, ecrs.registry.EntityId entity, Value value, ParsedType declared, ref ParsedValue parsed, uint visibility, uint info) {
 	bool ok = true;
 	final switch (value) {
 		case Value.none:
@@ -862,11 +938,11 @@ private bool describeAssignment(ref Parser parser, ecrs.registry.EntityId entity
 			break;
 		case Value.call:
 			immutable from = cast(uint) fp.dynarray.size(parser.description.arguments);
-			foreach (firstSyntax; fp.dynarray.slice(parsed.call.arguments)) {
-				immutable argument = intern(parser, firstSyntax);
+			foreach (argPath; fp.dynarray.slice(parsed.call.arguments)) {
+				immutable argument = internPath(parser, argPath);
 				if (argument == doir.core.strings.refused || !fp.dynarray.pushBack(parser.description.arguments, argument)) return refuse(parser);
 			}
-			immutable callee = intern(parser, parsed.call.callee);
+			immutable callee = internPath(parser, parsed.call.callee);
 			if (callee == doir.core.strings.refused) return false;
 			ok = withType!((token) {
 				auto write = Write(kind: Write.Kind.call, target: entity, type: token, name: callee);
@@ -881,7 +957,7 @@ private bool describeAssignment(ref Parser parser, ecrs.registry.EntityId entity
 			}
 			break;
 		case Value.reference:
-			immutable target = intern(parser, parsed.reference);
+			immutable target = internPath(parser, parsed.reference);
 			if (target == doir.core.strings.refused) return false;
 			if (isName(parser, declared, "alias")) ok = record(parser, Write(kind: Write.Kind.alias_, target: entity, name: target));
 			else ok = withType!(token => record(parser, Write(kind: Write.Kind.reference, target: entity, type: token, name: target)))(parser, declared);
@@ -889,9 +965,9 @@ private bool describeAssignment(ref Parser parser, ecrs.registry.EntityId entity
 		case Value.functionType:
 			break;
 	}
-	if (ok && exported) {
+	if (ok && visibility != 0) {
 		auto write = Write(kind: Write.Kind.flags, target: entity);
-		write.flags = doir.core.components.ast.Flags.Export;
+		write.flags = visibility;
 		ok = record(parser, write);
 	}
 	if (!ok) return refuse(parser);
@@ -904,8 +980,29 @@ private bool describeAssignment(ref Parser parser, ecrs.registry.EntityId entity
 	return true;
 }
 
-// `assignment <- change_language / ('export' _)? Identifier _ ':'_ Type wsc (_ '='_ assignment_value)? (SourceInfo wsc)? Terminator _`
-// `assignment_value <- Constant wsc / Block wsc / function_call / Identifier wsc / Type wsc`
+private uint consumeVisibility(ref Parser parser) {
+	if (atWord(parser, doir.core.syntax.lexer.TokenKind.keyword, "export")) {
+		++parser.pos;
+		skipBlank(parser);
+		return doir.core.components.ast.Flags.Export;
+	}
+	if (atWord(parser, doir.core.syntax.lexer.TokenKind.keyword, "internal")) {
+		++parser.pos;
+		skipBlank(parser);
+		return doir.core.components.ast.Flags.Internal;
+	}
+	return 0;
+}
+
+private bool isTerminatorKind(doir.core.syntax.lexer.TokenKind kind) {
+	return kind == doir.core.syntax.lexer.TokenKind.newline
+		|| kind == doir.core.syntax.lexer.TokenKind.semicolon
+		|| kind == doir.core.syntax.lexer.TokenKind.rightBrace
+		|| kind == doir.core.syntax.lexer.TokenKind.end;
+}
+
+// `assignment <- change_language / (('export' / 'internal') _)? Identifier _ ':'_ Type wsc (_ '='_ assignment_value)? (SourceInfo wsc)? Terminator _`
+// `assignment_value <- Constant wsc / Block wsc / function_call / Path wsc / Type wsc`
 private bool assignment(ref Parser parser) {
 	immutable start = parser.pos;
 	parser.where = Reading.declaration;
@@ -930,12 +1027,7 @@ private bool assignment(ref Parser parser) {
 
 	immutable entity = parser.description is null ? ecrs.registry.invalidEntity : declarationRef;
 	immutable declStart = parser.tokens[start].start;
-	bool exported = false;
-	if (atWord(parser, doir.core.syntax.lexer.TokenKind.keyword, "export")) {
-		++parser.pos;
-		skipBlank(parser);
-		exported = true;
-	}
+	immutable visibility = consumeVisibility(parser);
 	if (!currentIs(parser, doir.core.syntax.lexer.TokenKind.identifier)) return fail();
 	immutable name = cast(uint) parser.pos++;
 	skipBlank(parser);
@@ -961,18 +1053,18 @@ private bool assignment(ref Parser parser) {
 		skipTrivia(parser);
 	}
 	immutable terminatorKind = parser.tokens[parser.pos].kind;
-	if (terminatorKind != doir.core.syntax.lexer.TokenKind.newline && terminatorKind != doir.core.syntax.lexer.TokenKind.semicolon && terminatorKind != doir.core.syntax.lexer.TokenKind.end) {
+	if (!isTerminatorKind(terminatorKind)) {
 		note(parser, doir.core.syntax.lexer.TokenKind.newline);
 		return fail();
 	}
 	immutable terminator = cast(uint) parser.pos;
 	immutable spanEnd = lastEnd(parser, start);
-	if (terminatorKind != doir.core.syntax.lexer.TokenKind.end) ++parser.pos;
+	if (terminatorKind != doir.core.syntax.lexer.TokenKind.end && terminatorKind != doir.core.syntax.lexer.TokenKind.rightBrace) ++parser.pos;
 	skipBlank(parser);
 
 	if (parser.syntax !is null) fillRecord(parser, recordIndex, cast(uint) start, terminator, name, info, declStart, spanEnd);
 	if (parser.description is null) return true;
-	return describeAssignment(parser, entity, value, declared, parsed, exported, info);
+	return describeAssignment(parser, entity, value, declared, parsed, visibility, info);
 }
 
 // One assignment; while skimming, a failed one is reported and skipped to the next terminator at its brace depth, or its block's end.
@@ -1438,13 +1530,20 @@ version(unittest) {
 
 	assert(entity.records[1].end == 3, "e.records[1].end == 3"); // blk keeps c
 
-	// A block's last declaration needs its terminator before `}`.
+	// A block's last declaration is terminated by `}` without requiring a trailing `;` or newline, and hashes identically to one with `;`.
 	Syntax fixItem;
 	scope(exit) free(fixItem);
-	assert(skim("g : block = { _ : _ = std.return(x) }\nh : block = { _ : _ = std.block_result(x); }\n", fixItem), "skim(\"g : block = { _ : _ = std.return(x) }\\nh : block = { ...");
+	assert(skim("g : block = { _ : _ = std.return(x) }\nh : block = { _ : _ = std.return(x); }\n", fixItem), "closing brace terminates last declaration in block");
+	assert(fp.dynarray.size(fixItem.errors) == 0, "no errors for brace-terminated block declarations");
+	assert(fp.dynarray.size(fixItem.records) == 4, "both blocks and their inner declarations parse");
+	assert(fixItem.records[0].hash == fixItem.records[2].hash || fixItem.records[1].hash == fixItem.records[3].hash, "brace-terminated declaration hash matches semicolon-terminated");
 
-	assert(fp.dynarray.size(fixItem.errors) == 1, "fp.dynarray.size(f.errors) == 1");
-	assert(fp.dynarray.size(fixItem.records) == 3, "fp.dynarray.size(f.records) == 3"); // g recovers inside its block; h keeps its inner declaration
+	// Dotted declaration names are rejected while dotted paths in types/calls/refs succeed.
+	Syntax dotted;
+	scope(exit) free(dotted);
+	assert(skim("a.b : T = 1\nc : a.b = d.e(f.g)\n", dotted), "dotted decl rejected, dotted paths accepted");
+	assert(fp.dynarray.size(dotted.errors) == 1, "one error for dotted declaration name");
+	assert(fp.dynarray.size(dotted.records) == 1, "valid path declaration still parses");
 
 	// `language` blocks are skipped and reported; literals the reference cannot hold are reported.
 	Syntax fourthSyntax;
@@ -1559,7 +1658,7 @@ version(unittest) {
 	assert(hinted(lexed, lexical, 0, "close the string with `\"`, and check that its escapes are valid"), "hinted(lexed, lexical, 0, \"close the string with `\\\"`, and...");
 	assert(hinted(lexed, lexical, 1, "close the comment with `*/`"), "hinted(lexed, lexical, 1, \"close the comment with `*/`\")");
 
-	static immutable string[2][3] unclosedTokens = [["c : T = 'ab'\n", "close the character with `'`; it holds exactly one character or escape"], ["x : T <\"f.doir\"\n", "finish the source annotation, as in `<\"file.doir\":1:1>`"], ["language \"c\" { x\n", "close the block with `}`"]];
+	static immutable string[2][3] unclosedTokens = [["c : T = 'ab'\n", "close the character with `'`; it holds exactly one character or escape"], ["x : T <\"f.doir\"\n", "finish the source annotation, as in `<\"file.doir\":1:1>`"], ["language \"c\" { x\n", "close the block with `}` or the matching run of quotes"]];
 	foreach (token; unclosedTokens) {
 		Syntax open;
 		scope(exit) free(open);
@@ -1624,7 +1723,7 @@ version(unittest) {
 	}
 
 	// A stray `;` is removed with the spaces before it on its line, unless they indent it.
-	assert(fixed("x : std.numbers.u64 = 5;;\n", "x : std.numbers.u64 = 5;\n"), "a doubled `;` loses its second");
+	assert(fixed("x : std.u64 = 5;;\n", "x : std.u64 = 5;\n"), "a doubled `;` loses its second");
 	assert(fixed("x : T = 5; \t;\ny : T = 6\n", "x : T = 5;\ny : T = 6\n"), "a spaced second `;` goes with its spaces");
 	assert(fixed("x : T = 5\n\t;\n", "x : T = 5\n\t\n"), "an indented stray `;` keeps its indent");
 	assert(fixed(";x : T = 5\n", "x : T = 5\n"), "a `;` opening the file goes");
@@ -1832,6 +1931,25 @@ version(unittest) {
 	{
 		Built secondSyntax;
 		scope(exit) release(secondSyntax);
+		buildOne(secondSyntax, "internal six : std.u8 = 0o6\n");
+		assert(ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(secondSyntax.store, secondSyntax.builder.declaration).integerValue == 6, "0o6 octal literal");
+		assert(ecrs.context.getComponent!(doir.core.components.ast.Flags)(secondSyntax.store, secondSyntax.builder.declaration).flags == (doir.core.components.ast.Flags.Comptime | doir.core.components.ast.Flags.Internal), "internal visibility flag");
+	}
+	{
+		Built secondSyntax;
+		scope(exit) release(secondSyntax);
+		buildOne(secondSyntax, "n : std.u64 = 1_000_000\n");
+		assert(ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(secondSyntax.store, secondSyntax.builder.declaration).integerValue == 1_000_000, "underscore separator integer");
+	}
+	{
+		Built secondSyntax;
+		scope(exit) release(secondSyntax);
+		buildOne(secondSyntax, "f : f64 = 1_0.2_5e1\n");
+		assert(ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(secondSyntax.store, secondSyntax.builder.declaration).floatValue == 102.5, "underscore separator float");
+	}
+	{
+		Built secondSyntax;
+		scope(exit) release(secondSyntax);
 		buildOne(secondSyntax, "export six : std.u8 = 6\n");
 		assert(ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(secondSyntax.store, secondSyntax.builder.declaration).integerValue == 6, "ecrs.context.getComponent!(doir.core.components.ast.ConstantV...");
 
@@ -1976,7 +2094,22 @@ version(unittest) {
 
 		immutable source = "id_t : type = (T: deduced type, v: T = 0, f: (x: T) -> T, _: u8 = z) -> T\n";
 		assert(source[span.offset .. span.offset + span.length] == "v: T = 0", "source[span.offset .. span.offset + span.length] == \"v: T = 0\"");
-
+	}
+	{
+		// Per-parameter `comptime` stage stamps `Flags.AlwaysComptime` without reserving `comptime` as a type name.
+		Built ctSyntax;
+		scope(exit) release(ctSyntax);
+		buildOne(ctSyntax, "ct_t : type = (n: comptime std.u64, c: comptime) -> std.u64\n");
+		auto inputs = ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(ctSyntax.store, ctSyntax.builder.declaration).related;
+		assert(fp.dynarray.size(inputs) == 2, "two parameters parsed");
+		const flags0 = ecrs.context.findComponent!(doir.core.components.ast.Flags)(ctSyntax.store, inputs[0]);
+		assert(flags0 !is null, "first param has Flags component");
+		assert((flags0.flags & doir.core.components.ast.Flags.AlwaysComptime) != 0, "first param has AlwaysComptime");
+		assert(doir.core.strings.text(ctSyntax.strings, ecrs.context.getComponent!(doir.core.components.ast.LookupTypeOf)(ctSyntax.store, inputs[0]).name) == "std.u64", "first param type is std.u64");
+		const flags1 = ecrs.context.findComponent!(doir.core.components.ast.Flags)(ctSyntax.store, inputs[1]);
+		immutable flags1Bits = flags1 is null ? 0 : flags1.flags;
+		assert((flags1Bits & doir.core.components.ast.Flags.AlwaysComptime) == 0, "type named comptime stays non-stage");
+		assert(doir.core.strings.text(ctSyntax.strings, ecrs.context.getComponent!(doir.core.components.ast.LookupTypeOf)(ctSyntax.store, inputs[1]).name) == "comptime", "second param type is comptime");
 	}
 	{
 		// A function with its type in place, and its body skipped: nested declarations build from their own records.

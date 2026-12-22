@@ -2,6 +2,6 @@
 x : std.u8 = 1
 e : std.meta.entity = std.meta.entity_of(x)
 where : std.meta.source_location.location = std.meta.source_location.get(e)
-message : std.c_string = "DG-Report: reported from a metaprogram"
-help : std.c_string = ""
+message : std.null_terminated_string = "DG-Report: reported from a metaprogram"
+help : std.null_terminated_string = ""
 _ : void = std.diagnostics.error(message, help, where)

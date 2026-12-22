@@ -1,0 +1,2938 @@
+// Pure-DOIR System V AMD64 ABI lowering pass (`roadmap.md` Phase 15, `ABI-Override`, `F-Pack`, `B-Tail`).
+// Rewrites default-ABI functions, call sites, returns, and `std.variadic.*` into flat scalar/pointer/vector IR plus inline `abi_sysv.*` / `x64_wide.*` emitters before `assign_registers`.
+
+sysv_lower : namespace = {
+	// Eightbyte classification constants (System V AMD64 psABI §3.2.3).
+	cls_none : compiler.pointer_sized = 0
+	cls_sse : compiler.pointer_sized = 1
+	cls_int : compiler.pointer_sized = 2
+	cls_mem : compiler.pointer_sized = 3
+	cls_x87 : compiler.pointer_sized = 4
+	cls_x87up : compiler.pointer_sized = 5
+
+	// Return-value lowering modes.
+	ret_normal : compiler.pointer_sized = 0
+	ret_sret : compiler.pointer_sized = 1
+	ret_x87 : compiler.pointer_sized = 2
+	ret_complex_x87 : compiler.pointer_sized = 3
+
+	// String constants used for callee/namespace inspection and synthetic parameter/diagnostic names.
+	s_pointers : compiler.byte_pointer = "pointers"
+	s_stack : compiler.byte_pointer = "stack"
+	s_integer : compiler.byte_pointer = "integer"
+	s_float : compiler.byte_pointer = "float"
+	s_numbers : compiler.byte_pointer = "numbers"
+	s_would_overflow : compiler.byte_pointer = "would_overflow"
+	s_vector : compiler.byte_pointer = "vector"
+	s_atomics : compiler.byte_pointer = "atomics"
+	s_memory : compiler.byte_pointer = "memory"
+	s_variadic : compiler.byte_pointer = "variadic"
+	s_unwind : compiler.byte_pointer = "unwind"
+	s_os : compiler.byte_pointer = "os"
+	s_types : compiler.byte_pointer = "types"
+	s_diagnostics : compiler.byte_pointer = "diagnostics"
+	s_std : compiler.byte_pointer = "std"
+	s_compiler : compiler.byte_pointer = "compiler"
+	s_abi_sysv : compiler.byte_pointer = "abi_sysv"
+	s_x64_wide : compiler.byte_pointer = "x64_wide"
+	s_x64 : compiler.byte_pointer = "x64"
+	s_return : compiler.byte_pointer = "return"
+	s_load : compiler.byte_pointer = "load"
+	s_start : compiler.byte_pointer = "start"
+	s_copy : compiler.byte_pointer = "copy"
+	s_arg : compiler.byte_pointer = "arg"
+	s_end : compiler.byte_pointer = "end"
+	s_p_sret : compiler.byte_pointer = "_sret"
+	s_p_byval : compiler.byte_pointer = "_byval"
+	s_p_eb0 : compiler.byte_pointer = "_eb0"
+	s_p_eb1 : compiler.byte_pointer = "_eb1"
+	s_p_vag : compiler.byte_pointer = "_va_g"
+	s_p_vax : compiler.byte_pointer = "_va_x"
+	s_tail_msg : compiler.byte_pointer = "B-Tail: cannot emit O(1) sibling tail jump when ABI marshaling requires stack arguments or post-call return reconstruction"
+	s_tail_help : compiler.byte_pointer = "reduce arguments to fit in ABI registers or remove `tail`"
+
+	word_ptr : alias = compiler.pointer(compiler.pointer_sized)
+	ent_ptr : alias = compiler.pointer(compiler.entity)
+
+	// Growable heap-backed entity array (`std.os.heap`) for rewritten parameters and call arguments (no fixed 64-entity cap).
+	ent_vec_t : type = {
+		data : ent_ptr
+		cap : compiler.pointer_sized
+	}
+
+	// Classified ABI summary of one type (`classify_type`).
+	cls_info_t : type = {
+		size_bytes : compiler.pointer_sized
+		align_bytes : compiler.pointer_sized
+		eb0 : compiler.pointer_sized
+		eb1 : compiler.pointer_sized
+		ret_kind : compiler.pointer_sized
+		is_frame : compiler.pointer_sized
+		non_trivial : compiler.pointer_sized
+	}
+
+	// Enclosing function ABI lowering state carried across statement rewrites.
+	fn_ctx_t : type = {
+		root : compiler.entity
+		sret_param : compiler.entity
+		va_save_buf : compiler.entity
+		ret_type : compiler.entity
+		ret_size : compiler.pointer_sized
+		ret_align : compiler.pointer_sized
+		ret_eb0 : compiler.pointer_sized
+		ret_eb1 : compiler.pointer_sized
+		ret_kind : compiler.pointer_sized
+		ret_is_frame : compiler.pointer_sized
+		lower_callee : compiler.pointer_sized
+		is_variadic : compiler.pointer_sized
+		va_gp_init : compiler.pointer_sized
+		va_fp_init : compiler.pointer_sized
+		va_overflow_bytes : compiler.pointer_sized
+	}
+
+	ent_vec_ptr : alias = compiler.pointer(ent_vec_t)
+	cls_ptr : alias = compiler.pointer(cls_info_t)
+	ctx_ptr : alias = compiler.pointer(fn_ctx_t)
+
+	pick_word : (flag: machine.u1, when_true: compiler.pointer_sized, when_false: compiler.pointer_sized) -> compiler.pointer_sized = {
+		tb : block = { _ : _ = compiler.block_result(when_true) }
+		fb : block = { _ : _ = compiler.block_result(when_false) }
+		out : compiler.pointer_sized = std.if(flag, tb, fb)
+		_ : _ = compiler.return(out)
+	}
+
+	pick_entity : (flag: machine.u1, when_true: compiler.entity, when_false: compiler.entity) -> compiler.entity = {
+		tb : block = { _ : _ = compiler.block_result(when_true) }
+		fb : block = { _ : _ = compiler.block_result(when_false) }
+		out : compiler.entity = std.if(flag, tb, fb)
+		_ : _ = compiler.return(out)
+	}
+
+	align_up : (value: compiler.pointer_sized, align: compiler.pointer_sized) -> compiler.pointer_sized = {
+		one : compiler.pointer_sized = 1
+		mask : compiler.pointer_sized = std.integer.subtract(align, one)
+		inv : compiler.pointer_sized = std.integer.bitwise_not(mask)
+		bumped : compiler.pointer_sized = std.integer.add(value, mask)
+		out : compiler.pointer_sized = std.integer.bitwise_and(bumped, inv)
+		_ : _ = compiler.return(out)
+	}
+
+	ent_vec_init : (arr: ent_vec_ptr) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		f_data : compiler.entity = compiler.entity_of(ent_vec_t.data)
+		f_cap : compiler.entity = compiler.entity_of(ent_vec_t.cap)
+		null_bp : compiler.byte_pointer = std.pointers.null()
+		null_ep : ent_ptr = std.reinterpret_bits(null_bp)
+		_ : ent_ptr = std.pointers.store_field(arr, f_data, null_ep)
+		_ : compiler.pointer_sized = std.pointers.store_field(arr, f_cap, zero)
+		_ : _ = compiler.return(nothing)
+	}
+
+	ent_vec_free : (arr: ent_vec_ptr) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		f_data : compiler.entity = compiler.entity_of(ent_vec_t.data)
+		f_cap : compiler.entity = compiler.entity_of(ent_vec_t.cap)
+		cap : compiler.pointer_sized = std.pointers.load_field(arr, f_cap)
+		has_mem : machine.u1 = std.integer.is_greater(cap, zero)
+		free_b : block = {
+			data : ent_ptr = std.pointers.load_field(arr, f_data)
+			raw : compiler.byte_pointer = std.reinterpret_bits(data)
+			_ : void = std.os.heap.free(raw)
+			_ : _ = compiler.block_result(nothing)
+		}
+		nop_b : block = { _ : _ = compiler.block_result(nothing) }
+		_ : void = std.if(has_mem, free_b, nop_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	ent_vec_ensure : (arr: ent_vec_ptr, need: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		sixteen : compiler.pointer_sized = 16
+		two : compiler.pointer_sized = 2
+		f_data : compiler.entity = compiler.entity_of(ent_vec_t.data)
+		f_cap : compiler.entity = compiler.entity_of(ent_vec_t.cap)
+		cap : compiler.pointer_sized = std.pointers.load_field(arr, f_cap)
+		must_grow : machine.u1 = std.integer.is_greater(need, cap)
+		grow_b : block = {
+			is_zero : machine.u1 = std.integer.is_equal(cap, zero)
+			doubled : compiler.pointer_sized = std.integer.multiply(cap, two)
+			base_cap : compiler.pointer_sized = pick_word(is_zero, sixteen, doubled)
+			need_more : machine.u1 = std.integer.is_greater(need, base_cap)
+			new_cap : compiler.pointer_sized = pick_word(need_more, need, base_cap)
+			bytes : compiler.pointer_sized = std.integer.multiply(new_cap, eight)
+			alloc_b : block = {
+				raw : compiler.byte_pointer = std.os.heap.allocate(bytes, eight)
+				_ : _ = compiler.block_result(raw)
+			}
+			realloc_b : block = {
+				old_data : ent_ptr = std.pointers.load_field(arr, f_data)
+				old_raw : compiler.byte_pointer = std.reinterpret_bits(old_data)
+				raw : compiler.byte_pointer = std.os.heap.reallocate(old_raw, bytes, eight)
+				_ : _ = compiler.block_result(raw)
+			}
+			raw_buf : compiler.byte_pointer = std.if(is_zero, alloc_b, realloc_b)
+			new_data : ent_ptr = std.reinterpret_bits(raw_buf)
+			_ : ent_ptr = std.pointers.store_field(arr, f_data, new_data)
+			_ : compiler.pointer_sized = std.pointers.store_field(arr, f_cap, new_cap)
+			_ : _ = compiler.block_result(nothing)
+		}
+		nop_b : block = { _ : _ = compiler.block_result(nothing) }
+		_ : void = std.if(must_grow, grow_b, nop_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	ent_at : (arr: ent_vec_ptr, idx: compiler.pointer_sized) -> compiler.entity = {
+		eight : compiler.pointer_sized = 8
+		f_data : compiler.entity = compiler.entity_of(ent_vec_t.data)
+		data : ent_ptr = std.pointers.load_field(arr, f_data)
+		off_u : compiler.pointer_sized = std.integer.multiply(idx, eight)
+		off_i : machine.pointer_difference = std.reinterpret_bits(off_u)
+		p : ent_ptr = std.pointers.offset(data, off_i)
+		val : compiler.entity = std.pointers.load(p)
+		_ : _ = compiler.return(val)
+	}
+
+	ent_set : (arr: ent_vec_ptr, idx: compiler.pointer_sized, val: compiler.entity) -> void = {
+		nothing : void = void()
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		need : compiler.pointer_sized = std.integer.add(idx, one)
+		_ : void = ent_vec_ensure(arr, need)
+		f_data : compiler.entity = compiler.entity_of(ent_vec_t.data)
+		data : ent_ptr = std.pointers.load_field(arr, f_data)
+		off_u : compiler.pointer_sized = std.integer.multiply(idx, eight)
+		off_i : machine.pointer_difference = std.reinterpret_bits(off_u)
+		p : ent_ptr = std.pointers.offset(data, off_i)
+		_ : compiler.entity = std.pointers.store(p, val)
+		_ : _ = compiler.return(nothing)
+	}
+
+	ent_push : (arr: ent_vec_ptr, len_c: word_ptr, val: compiler.entity) -> void = {
+		nothing : void = void()
+		one : compiler.pointer_sized = 1
+		n : compiler.pointer_sized = std.pointers.load(len_c)
+		_ : void = ent_set(arr, n, val)
+		next : compiler.pointer_sized = std.integer.add(n, one)
+		_ : compiler.pointer_sized = std.pointers.store(len_c, next)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// --- core ECRS attribute helpers -----------------------------------------
+
+	get_flags : (ent: compiler.entity) -> compiler.u64 = {
+		zero : compiler.u64 = 0
+		has_f : machine.u1 = compiler.attributes.has(ent, compiler.attributes.core.id_flags)
+		yes_b : block = {
+			fc : compiler.attributes.core.flags = compiler.attributes.get(ent, compiler.attributes.core.id_flags)
+			ff : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
+			bits : compiler.u64 = compiler.field_of(fc, ff)
+			_ : _ = compiler.block_result(bits)
+		}
+		no_b : block = { _ : _ = compiler.block_result(zero) }
+		out : compiler.u64 = std.if(has_f, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	has_flag : (ent: compiler.entity, bit: compiler.u64) -> machine.u1 = {
+		zero : compiler.u64 = 0
+		bits : compiler.u64 = get_flags(ent)
+		masked : compiler.u64 = std.integer.bitwise_and(bits, bit)
+		ans : machine.u1 = std.integer.is_not_equal(masked, zero)
+		_ : _ = compiler.return(ans)
+	}
+
+	get_type_of : (ent: compiler.entity) -> compiler.entity = {
+		has_t : machine.u1 = compiler.attributes.has(ent, compiler.attributes.core.id_type_of)
+		yes_b : block = {
+			tc : compiler.attributes.core.type_of = compiler.attributes.get(ent, compiler.attributes.core.id_type_of)
+			tf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_of.type_entity)
+			ty : compiler.entity = compiler.field_of(tc, tf)
+			_ : _ = compiler.block_result(ty)
+		}
+		no_b : block = { _ : _ = compiler.block_result(compiler.invalid_entity) }
+		out : compiler.entity = std.if(has_t, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	get_parent : (ent: compiler.entity) -> compiler.entity = {
+		has_p : machine.u1 = compiler.attributes.has(ent, compiler.attributes.core.id_parent)
+		yes_b : block = {
+			pc : compiler.attributes.core.parent = compiler.attributes.get(ent, compiler.attributes.core.id_parent)
+			pf : compiler.entity = compiler.entity_of(compiler.attributes.core.parent.block)
+			par : compiler.entity = compiler.field_of(pc, pf)
+			_ : _ = compiler.block_result(par)
+		}
+		no_b : block = { _ : _ = compiler.block_result(compiler.invalid_entity) }
+		out : compiler.entity = std.if(has_p, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	has_name_eq : (ent: compiler.entity, expected: compiler.byte_pointer) -> machine.u1 = {
+		f_u1 : machine.u1 = 0
+		has_n : machine.u1 = compiler.attributes.has(ent, compiler.attributes.core.id_name)
+		yes_b : block = {
+			nc : compiler.attributes.core.name = compiler.attributes.get(ent, compiler.attributes.core.id_name)
+			nf : compiler.entity = compiler.entity_of(compiler.attributes.core.name.text)
+			txt : compiler.byte_pointer = compiler.field_of(nc, nf)
+			eq : machine.u1 = compiler.builder.string_equal(txt, expected)
+			_ : _ = compiler.block_result(eq)
+		}
+		no_b : block = { _ : _ = compiler.block_result(f_u1) }
+		out : machine.u1 = std.if(has_n, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	get_lowered_source : (ent: compiler.entity) -> compiler.entity = {
+		has_l : machine.u1 = compiler.attributes.has(ent, compiler.attributes.core.id_lowered_from)
+		yes_b : block = {
+			lc : compiler.attributes.core.lowered_from = compiler.attributes.get(ent, compiler.attributes.core.id_lowered_from)
+			lf : compiler.entity = compiler.entity_of(compiler.attributes.core.lowered_from.source)
+			src : compiler.entity = compiler.field_of(lc, lf)
+			_ : _ = compiler.block_result(src)
+		}
+		no_b : block = { _ : _ = compiler.block_result(compiler.invalid_entity) }
+		out : compiler.entity = std.if(has_l, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	maybe_set_lowered_from : (target: compiler.entity, source: compiler.entity) -> void = {
+		nothing : void = void()
+		inv : machine.u1 = compiler.handle_equal(source, compiler.invalid_entity)
+		has_s : machine.u1 = std.logical_not(inv)
+		set_b : block = {
+			_ : compiler.entity = compiler.builder.set_lowered_from(target, source)
+			_ : _ = compiler.block_result(nothing)
+		}
+		nop_b : block = { _ : _ = compiler.block_result(nothing) }
+		_ : void = std.if(has_s, set_b, nop_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	get_block_count : (blk: compiler.entity) -> compiler.pointer_sized = {
+		zero : compiler.pointer_sized = 0
+		has_b : machine.u1 = compiler.attributes.has(blk, compiler.attributes.core.id_block)
+		yes_b : block = {
+			bc : compiler.attributes.core.block = compiler.attributes.get(blk, compiler.attributes.core.id_block)
+			bf : compiler.entity = compiler.entity_of(compiler.attributes.core.block.count)
+			cnt : compiler.pointer_sized = compiler.field_of(bc, bf)
+			_ : _ = compiler.block_result(cnt)
+		}
+		no_b : block = { _ : _ = compiler.block_result(zero) }
+		out : compiler.pointer_sized = std.if(has_b, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	get_sig_param_count : (owner: compiler.entity) -> compiler.pointer_sized = {
+		zero : compiler.pointer_sized = 0
+		has_s : machine.u1 = compiler.attributes.has(owner, compiler.attributes.core.id_function_signature)
+		yes_b : block = {
+			sc : compiler.attributes.core.function_signature = compiler.attributes.get(owner, compiler.attributes.core.id_function_signature)
+			sf : compiler.entity = compiler.entity_of(compiler.attributes.core.function_signature.parameter_count)
+			cnt : compiler.pointer_sized = compiler.field_of(sc, sf)
+			_ : _ = compiler.block_result(cnt)
+		}
+		no_b : block = { _ : _ = compiler.block_result(zero) }
+		out : compiler.pointer_sized = std.if(has_s, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	get_sig_return_type : (owner: compiler.entity) -> compiler.entity = {
+		has_s : machine.u1 = compiler.attributes.has(owner, compiler.attributes.core.id_function_signature)
+		yes_b : block = {
+			sc : compiler.attributes.core.function_signature = compiler.attributes.get(owner, compiler.attributes.core.id_function_signature)
+			sf : compiler.entity = compiler.entity_of(compiler.attributes.core.function_signature.return_type)
+			rt : compiler.entity = compiler.field_of(sc, sf)
+			_ : _ = compiler.block_result(rt)
+		}
+		no_b : block = { _ : _ = compiler.block_result(compiler.invalid_entity) }
+		out : compiler.entity = std.if(has_s, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	get_ptr_kind : (ty: compiler.entity) -> compiler.pointer_sized = {
+		none_v : compiler.pointer_sized = 255
+		has_p : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_pointer_information)
+		yes_b : block = {
+			pc : compiler.attributes.core.pointer_information = compiler.attributes.get(ty, compiler.attributes.core.id_pointer_information)
+			pf : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.kind)
+			kb : compiler.byte = compiler.field_of(pc, pf)
+			kw : compiler.pointer_sized = std.numbers.widen(kb)
+			_ : _ = compiler.block_result(kw)
+		}
+		no_b : block = { _ : _ = compiler.block_result(none_v) }
+		out : compiler.pointer_sized = std.if(has_p, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	get_ptr_pointee : (ty: compiler.entity) -> compiler.entity = {
+		has_p : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_pointer_information)
+		yes_b : block = {
+			pc : compiler.attributes.core.pointer_information = compiler.attributes.get(ty, compiler.attributes.core.id_pointer_information)
+			pf : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.pointee)
+			pt : compiler.entity = compiler.field_of(pc, pf)
+			_ : _ = compiler.block_result(pt)
+		}
+		no_b : block = { _ : _ = compiler.block_result(compiler.invalid_entity) }
+		out : compiler.entity = std.if(has_p, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	get_ptr_count : (ty: compiler.entity) -> compiler.pointer_sized = {
+		zero : compiler.pointer_sized = 0
+		has_p : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_pointer_information)
+		yes_b : block = {
+			pc : compiler.attributes.core.pointer_information = compiler.attributes.get(ty, compiler.attributes.core.id_pointer_information)
+			pf : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.element_count)
+			cnt : compiler.pointer_sized = compiler.field_of(pc, pf)
+			_ : _ = compiler.block_result(cnt)
+		}
+		no_b : block = { _ : _ = compiler.block_result(zero) }
+		out : compiler.pointer_sized = std.if(has_p, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	// Returns 1 when `ty` is a 32-bit or 64-bit IEEE float (`f32`/`f64`) or a SIMD vector (`<= 16` bytes) passed in XMM.
+	is_sse_scalar_or_vec : (ty: compiler.entity) -> machine.u1 = {
+		%32 : compiler.pointer_sized = 32
+		%64 : compiler.pointer_sized = 64
+		pk_vec : compiler.pointer_sized = 3
+		f_u1 : machine.u1 = 0
+		t_u1 : machine.u1 = 1
+		pk : compiler.pointer_sized = get_ptr_kind(ty)
+		is_v : machine.u1 = std.integer.is_equal(pk, pk_vec)
+		v_blk : block = { _ : _ = compiler.block_result(t_u1) }
+		nv_blk : block = {
+			has_td : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_type_definition)
+			has_blk : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_block)
+			not_blk : machine.u1 = std.logical_not(has_blk)
+			ok : machine.u1 = std.logical_and(has_td, not_blk)
+			chk : block = {
+				is_flt : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.float_flag)
+				is_bf : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.bfloat_flag)
+				is_ext : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.extended_float_flag)
+				not_bf : machine.u1 = std.logical_not(is_bf)
+				not_ext : machine.u1 = std.logical_not(is_ext)
+				plain_flt : machine.u1 = std.logical_and(is_flt, not_bf)
+				sse_flt : machine.u1 = std.logical_and(plain_flt, not_ext)
+				td : compiler.attributes.core.type_definition = compiler.attributes.get(ty, compiler.attributes.core.id_type_definition)
+				sf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+				bits : compiler.pointer_sized = compiler.field_of(td, sf)
+				ge32 : machine.u1 = std.integer.is_greater_equal(bits, %32)
+				le64 : machine.u1 = std.integer.is_less_equal(bits, %64)
+				in_rng : machine.u1 = std.logical_and(ge32, le64)
+				res : machine.u1 = std.logical_and(sse_flt, in_rng)
+				_ : _ = compiler.block_result(res)
+			}
+			no_c : block = { _ : _ = compiler.block_result(f_u1) }
+			r : machine.u1 = std.if(ok, chk, no_c)
+			_ : _ = compiler.block_result(r)
+		}
+		out : machine.u1 = std.if(is_v, v_blk, nv_blk)
+		_ : _ = compiler.return(out)
+	}
+
+	// Returns 1 when `ty` is a scalar `f32` (not a SIMD vector).
+	is_scalar_f32 : (ty: compiler.entity) -> machine.u1 = {
+		%32 : compiler.pointer_sized = 32
+		pk_vec : compiler.pointer_sized = 3
+		f_u1 : machine.u1 = 0
+		pk : compiler.pointer_sized = get_ptr_kind(ty)
+		is_v : machine.u1 = std.integer.is_equal(pk, pk_vec)
+		has_blk : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_block)
+		has_td : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_type_definition)
+		not_v : machine.u1 = std.logical_not(is_v)
+		not_blk : machine.u1 = std.logical_not(has_blk)
+		ok0 : machine.u1 = std.logical_and(has_td, not_v)
+		ok : machine.u1 = std.logical_and(ok0, not_blk)
+		chk : block = {
+			is_flt : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.float_flag)
+			td : compiler.attributes.core.type_definition = compiler.attributes.get(ty, compiler.attributes.core.id_type_definition)
+			sf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+			bits : compiler.pointer_sized = compiler.field_of(td, sf)
+			is32 : machine.u1 = std.integer.is_equal(bits, %32)
+			r : machine.u1 = std.logical_and(is_flt, is32)
+			_ : _ = compiler.block_result(r)
+		}
+		no_c : block = { _ : _ = compiler.block_result(f_u1) }
+		out : machine.u1 = std.if(ok, chk, no_c)
+		_ : _ = compiler.return(out)
+	}
+
+	// --- System V AMD64 psABI §3.2.3 type classifier -------------------------
+
+	merge_class : (a: compiler.pointer_sized, b: compiler.pointer_sized) -> compiler.pointer_sized = {
+		eq : machine.u1 = std.integer.is_equal(a, b)
+		b_eq : block = { _ : _ = compiler.block_result(a) }
+		b_ne : block = {
+			a_none : machine.u1 = std.integer.is_equal(a, cls_none)
+			b_an : block = { _ : _ = compiler.block_result(b) }
+			b_nan : block = {
+				b_none : machine.u1 = std.integer.is_equal(b, cls_none)
+				b_bn : block = { _ : _ = compiler.block_result(a) }
+				b_nbn : block = {
+					a_mem : machine.u1 = std.integer.is_equal(a, cls_mem)
+					b_mem : machine.u1 = std.integer.is_equal(b, cls_mem)
+					any_mem : machine.u1 = std.logical_or(a_mem, b_mem)
+					b_m : block = { _ : _ = compiler.block_result(cls_mem) }
+					b_nm : block = {
+						a_int : machine.u1 = std.integer.is_equal(a, cls_int)
+						b_int : machine.u1 = std.integer.is_equal(b, cls_int)
+						any_int : machine.u1 = std.logical_or(a_int, b_int)
+						b_i : block = { _ : _ = compiler.block_result(cls_int) }
+						b_ni : block = {
+							a_x87 : machine.u1 = std.integer.is_greater_equal(a, cls_x87)
+							b_x87 : machine.u1 = std.integer.is_greater_equal(b, cls_x87)
+							any_x87 : machine.u1 = std.logical_or(a_x87, b_x87)
+							res : compiler.pointer_sized = pick_word(any_x87, cls_mem, cls_sse)
+							_ : _ = compiler.block_result(res)
+						}
+						r2 : compiler.pointer_sized = std.if(any_int, b_i, b_ni)
+						_ : _ = compiler.block_result(r2)
+					}
+					r1 : compiler.pointer_sized = std.if(any_mem, b_m, b_nm)
+					_ : _ = compiler.block_result(r1)
+				}
+				r0 : compiler.pointer_sized = std.if(b_none, b_bn, b_nbn)
+				_ : _ = compiler.block_result(r0)
+			}
+			r : compiler.pointer_sized = std.if(a_none, b_an, b_nan)
+			_ : _ = compiler.block_result(r)
+		}
+		out : compiler.pointer_sized = std.if(eq, b_eq, b_ne)
+		_ : _ = compiler.return(out)
+	}
+
+	// Checks whether `ty` or any nested field/element carries `Flags.CxxNonTrivial` (or `Flags.CxxUserCtor` when `machine.cxx_abi.cxx_user_ctor_sret != 0`).
+	has_cxx_non_trivial : (ty: compiler.entity, depth: compiler.pointer_sized) -> machine.u1 = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		u64_zero : compiler.u64 = 0
+		max_d : compiler.pointer_sized = 16
+		pk_arr : compiler.pointer_sized = 1
+		f_u1 : machine.u1 = 0
+		direct_nt : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.cxx_non_trivial_flag)
+		ctor_sret_on : machine.u1 = std.integer.is_not_equal(machine.cxx_abi.cxx_user_ctor_sret, u64_zero)
+		has_uct : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.cxx_user_ctor_flag)
+		direct_uct : machine.u1 = std.logical_and(ctor_sret_on, has_uct)
+		direct : machine.u1 = std.logical_or(direct_nt, direct_uct)
+		too_deep : machine.u1 = std.integer.is_greater_equal(depth, max_d)
+		done_early : machine.u1 = std.logical_or(direct, too_deep)
+		early_b : block = { _ : _ = compiler.block_result(direct) }
+		rec_b : block = {
+			nd : compiler.pointer_sized = std.integer.add(depth, one)
+			pk : compiler.pointer_sized = get_ptr_kind(ty)
+			is_arr : machine.u1 = std.integer.is_equal(pk, pk_arr)
+			arr_b : block = {
+				elem : compiler.entity = get_ptr_pointee(ty)
+				r : machine.u1 = has_cxx_non_trivial(elem, nd)
+				_ : _ = compiler.block_result(r)
+			}
+			agg_b : block = {
+				has_blk : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_block)
+				blk_y : block = {
+					cnt : compiler.pointer_sized = get_block_count(ty)
+					i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+					hit_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+					_ : compiler.pointer_sized = std.pointers.store(hit_c, zero)
+					cond_b : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_c)
+						h : compiler.pointer_sized = std.pointers.load(hit_c)
+						c1 : machine.u1 = std.integer.is_less(i, cnt)
+						c2 : machine.u1 = std.integer.is_equal(h, zero)
+						go : machine.u1 = std.logical_and(c1, c2)
+						_ : _ = compiler.block_result(go)
+					}
+					step_b : block = {
+						nothing : void = void()
+						i : compiler.pointer_sized = std.pointers.load(i_c)
+						ch : compiler.entity = compiler.builder.statement_at(ty, i)
+						is_fld : machine.u1 = compiler.attributes.has(ch, compiler.attributes.core.id_field_layout)
+						fld_b : block = {
+							ft : compiler.entity = get_type_of(ch)
+							sub : machine.u1 = has_cxx_non_trivial(ft, nd)
+							hv : compiler.pointer_sized = pick_word(sub, one, zero)
+							_ : compiler.pointer_sized = std.pointers.store(hit_c, hv)
+							_ : _ = compiler.block_result(nothing)
+						}
+						nof_b : block = { _ : _ = compiler.block_result(nothing) }
+						_ : void = std.if(is_fld, fld_b, nof_b)
+						ni : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.while(cond_b, step_b)
+					h_out : compiler.pointer_sized = std.pointers.load(hit_c)
+					found : machine.u1 = std.integer.is_not_equal(h_out, zero)
+					_ : _ = compiler.block_result(found)
+				}
+				blk_n : block = { _ : _ = compiler.block_result(f_u1) }
+				r : machine.u1 = std.if(has_blk, blk_y, blk_n)
+				_ : _ = compiler.block_result(r)
+			}
+			r : machine.u1 = std.if(is_arr, arr_b, agg_b)
+			_ : _ = compiler.block_result(r)
+		}
+		out : machine.u1 = std.if(done_early, early_b, rec_b)
+		_ : _ = compiler.return(out)
+	}
+
+	// Checks whether `ty` is `_Complex long double` (`Complex` flag, 32 bytes, two `f80` fields).
+	is_complex_f80 : (ty: compiler.entity) -> machine.u1 = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		%256 : compiler.pointer_sized = 256
+		f_u1 : machine.u1 = 0
+		is_cpx : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.complex_flag)
+		has_blk : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_block)
+		has_td : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_type_definition)
+		ok0 : machine.u1 = std.logical_and(is_cpx, has_blk)
+		ok : machine.u1 = std.logical_and(ok0, has_td)
+		chk_b : block = {
+			td : compiler.attributes.core.type_definition = compiler.attributes.get(ty, compiler.attributes.core.id_type_definition)
+			sf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+			bits : compiler.pointer_sized = compiler.field_of(td, sf)
+			is256 : machine.u1 = std.integer.is_equal(bits, %256)
+			y256 : block = {
+				cnt : compiler.pointer_sized = get_block_count(ty)
+				i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				f80_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				tot_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+				_ : compiler.pointer_sized = std.pointers.store(f80_c, zero)
+				_ : compiler.pointer_sized = std.pointers.store(tot_c, zero)
+				cond_b : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_c)
+					go : machine.u1 = std.integer.is_less(i, cnt)
+					_ : _ = compiler.block_result(go)
+				}
+				step_b : block = {
+					nothing : void = void()
+					i : compiler.pointer_sized = std.pointers.load(i_c)
+					ch : compiler.entity = compiler.builder.statement_at(ty, i)
+					is_fld : machine.u1 = compiler.attributes.has(ch, compiler.attributes.core.id_field_layout)
+					fld_b : block = {
+						ft : compiler.entity = get_type_of(ch)
+						is_ext : machine.u1 = has_flag(ft, compiler.attributes.flag_bits.extended_float_flag)
+						tc : compiler.pointer_sized = std.pointers.load(tot_c)
+						nt : compiler.pointer_sized = std.integer.add(tc, one)
+						_ : compiler.pointer_sized = std.pointers.store(tot_c, nt)
+						fc : compiler.pointer_sized = std.pointers.load(f80_c)
+						inc : compiler.pointer_sized = pick_word(is_ext, one, zero)
+						nf : compiler.pointer_sized = std.integer.add(fc, inc)
+						_ : compiler.pointer_sized = std.pointers.store(f80_c, nf)
+						_ : _ = compiler.block_result(nothing)
+					}
+					nof_b : block = { _ : _ = compiler.block_result(nothing) }
+					_ : void = std.if(is_fld, fld_b, nof_b)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.while(cond_b, step_b)
+				tot : compiler.pointer_sized = std.pointers.load(tot_c)
+				f80s : compiler.pointer_sized = std.pointers.load(f80_c)
+				e1 : machine.u1 = std.integer.is_equal(tot, two)
+				e2 : machine.u1 = std.integer.is_equal(f80s, two)
+				res : machine.u1 = std.logical_and(e1, e2)
+				_ : _ = compiler.block_result(res)
+			}
+			n256 : block = { _ : _ = compiler.block_result(f_u1) }
+			r : machine.u1 = std.if(is256, y256, n256)
+			_ : _ = compiler.block_result(r)
+		}
+		no_b : block = { _ : _ = compiler.block_result(f_u1) }
+		out : machine.u1 = std.if(ok, chk_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	// Merges one leaf class `cls` covering bit range `[bit_off, bit_off + bit_len)` into `eb0_c` and `eb1_c`.
+	merge_range : (eb0_c: word_ptr, eb1_c: word_ptr, bit_off: compiler.pointer_sized, bit_len: compiler.pointer_sized, cls: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		%64 : compiler.pointer_sized = 64
+		has_len : machine.u1 = std.integer.is_greater(bit_len, zero)
+		do_b : block = {
+			end_bit : compiler.pointer_sized = std.integer.add(bit_off, bit_len)
+			in0 : machine.u1 = std.integer.is_less(bit_off, %64)
+			in1 : machine.u1 = std.integer.is_greater(end_bit, %64)
+			b0 : block = {
+				cur : compiler.pointer_sized = std.pointers.load(eb0_c)
+				nxt : compiler.pointer_sized = merge_class(cur, cls)
+				_ : compiler.pointer_sized = std.pointers.store(eb0_c, nxt)
+				_ : _ = compiler.block_result(nothing)
+			}
+			b1 : block = {
+				cur : compiler.pointer_sized = std.pointers.load(eb1_c)
+				nxt : compiler.pointer_sized = merge_class(cur, cls)
+				_ : compiler.pointer_sized = std.pointers.store(eb1_c, nxt)
+				_ : _ = compiler.block_result(nothing)
+			}
+			nop : block = { _ : _ = compiler.block_result(nothing) }
+			_ : void = std.if(in0, b0, nop)
+			_ : void = std.if(in1, b1, nop)
+			_ : _ = compiler.block_result(nothing)
+		}
+		nop_b : block = { _ : _ = compiler.block_result(nothing) }
+		_ : void = std.if(has_len, do_b, nop_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Recursively classifies leaf fields of a `<= 16`-byte type at `base_bit_off` into `eb0_c` / `eb1_c`.
+	classify_walk : (ty: compiler.entity, base_bit_off: compiler.pointer_sized, eb0_c: word_ptr, eb1_c: word_ptr, depth: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		%64 : compiler.pointer_sized = 64
+		max_d : compiler.pointer_sized = 16
+		pk_arr : compiler.pointer_sized = 1
+		too_deep : machine.u1 = std.integer.is_greater_equal(depth, max_d)
+		deep_b : block = {
+			_ : compiler.pointer_sized = std.pointers.store(eb0_c, cls_mem)
+			_ : _ = compiler.block_result(nothing)
+		}
+		go_b : block = {
+			nd : compiler.pointer_sized = std.integer.add(depth, one)
+			pk : compiler.pointer_sized = get_ptr_kind(ty)
+			is_arr : machine.u1 = std.integer.is_equal(pk, pk_arr)
+			arr_b : block = {
+				elem : compiler.entity = get_ptr_pointee(ty)
+				ecnt : compiler.pointer_sized = get_ptr_count(ty)
+				has_etd : machine.u1 = compiler.attributes.has(elem, compiler.attributes.core.id_type_definition)
+				etd_b : block = {
+					etd : compiler.attributes.core.type_definition = compiler.attributes.get(elem, compiler.attributes.core.id_type_definition)
+					stf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.stride_bits)
+					estr : compiler.pointer_sized = compiler.field_of(etd, stf)
+					i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+					cond_a : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_c)
+						more : machine.u1 = std.integer.is_less(i, ecnt)
+						_ : _ = compiler.block_result(more)
+					}
+					step_a : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_c)
+						off_add : compiler.pointer_sized = std.integer.multiply(i, estr)
+						sub_off : compiler.pointer_sized = std.integer.add(base_bit_off, off_add)
+						_ : void = classify_walk(elem, sub_off, eb0_c, eb1_c, nd)
+						ni : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.while(cond_a, step_a)
+					_ : _ = compiler.block_result(nothing)
+				}
+				nop_a : block = { _ : _ = compiler.block_result(nothing) }
+				_ : void = std.if(has_etd, etd_b, nop_a)
+				_ : _ = compiler.block_result(nothing)
+			}
+			non_arr_b : block = {
+				has_blk : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_block)
+				agg_b : block = {
+					cnt : compiler.pointer_sized = get_block_count(ty)
+					i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+					cond_f : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_c)
+						more : machine.u1 = std.integer.is_less(i, cnt)
+						_ : _ = compiler.block_result(more)
+					}
+					step_f : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_c)
+						ch : compiler.entity = compiler.builder.statement_at(ty, i)
+						is_fld : machine.u1 = compiler.attributes.has(ch, compiler.attributes.core.id_field_layout)
+						fld_b : block = {
+							fl : compiler.attributes.core.field_layout = compiler.attributes.get(ch, compiler.attributes.core.id_field_layout)
+							of : compiler.entity = compiler.entity_of(compiler.attributes.core.field_layout.offset_bits)
+							f_off : compiler.pointer_sized = compiler.field_of(fl, of)
+							sub_off : compiler.pointer_sized = std.integer.add(base_bit_off, f_off)
+							ft : compiler.entity = get_type_of(ch)
+							_ : void = classify_walk(ft, sub_off, eb0_c, eb1_c, nd)
+							_ : _ = compiler.block_result(nothing)
+						}
+						nof_b : block = { _ : _ = compiler.block_result(nothing) }
+						_ : void = std.if(is_fld, fld_b, nof_b)
+						ni : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.while(cond_f, step_f)
+					_ : _ = compiler.block_result(nothing)
+				}
+				leaf_b : block = {
+					has_td : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_type_definition)
+					td_b : block = {
+						td : compiler.attributes.core.type_definition = compiler.attributes.get(ty, compiler.attributes.core.id_type_definition)
+						sf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+						af : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.alignment_bits)
+						sz_bits : compiler.pointer_sized = compiler.field_of(td, sf)
+						al_bits : compiler.pointer_sized = compiler.field_of(td, af)
+						// Unaligned scalar field (packed struct) forces whole aggregate to MEMORY.
+						chk_al : machine.u1 = std.integer.is_greater(al_bits, eight)
+						chk_al_y : block = {
+							rem : compiler.pointer_sized = std.integer.remainder(base_bit_off, al_bits)
+							u : machine.u1 = std.integer.is_not_equal(rem, zero)
+							_ : _ = compiler.block_result(u)
+						}
+						chk_al_n : block = {
+							f0 : machine.u1 = 0
+							_ : _ = compiler.block_result(f0)
+						}
+						unaligned : machine.u1 = std.if(chk_al, chk_al_y, chk_al_n)
+						un_b : block = {
+							_ : compiler.pointer_sized = std.pointers.store(eb0_c, cls_mem)
+							_ : _ = compiler.block_result(nothing)
+						}
+						al_b : block = {
+							is_ext : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.extended_float_flag)
+							ext_b : block = {
+								_ : void = merge_range(eb0_c, eb1_c, base_bit_off, %64, cls_x87)
+								off_hi : compiler.pointer_sized = std.integer.add(base_bit_off, %64)
+								_ : void = merge_range(eb0_c, eb1_c, off_hi, %64, cls_x87up)
+								_ : _ = compiler.block_result(nothing)
+							}
+							norm_b : block = {
+								is_sse : machine.u1 = is_sse_scalar_or_vec(ty)
+								cls : compiler.pointer_sized = pick_word(is_sse, cls_sse, cls_int)
+								_ : void = merge_range(eb0_c, eb1_c, base_bit_off, sz_bits, cls)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(is_ext, ext_b, norm_b)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(unaligned, un_b, al_b)
+						_ : _ = compiler.block_result(nothing)
+					}
+					notd_b : block = { _ : _ = compiler.block_result(nothing) }
+					_ : void = std.if(has_td, td_b, notd_b)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(has_blk, agg_b, leaf_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is_arr, arr_b, non_arr_b)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(too_deep, deep_b, go_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Populates `out` (`cls_info_t`) for any DOIR type entity `ty`.
+	classify_type : (ty: compiler.entity, out: cls_ptr) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		three : compiler.pointer_sized = 3
+		seven : compiler.pointer_sized = 7
+		sixteen : compiler.pointer_sized = 16
+		%64 : compiler.pointer_sized = 64
+		pk_arr : compiler.pointer_sized = 1
+		pk_vec : compiler.pointer_sized = 3
+		f_size : compiler.entity = compiler.entity_of(cls_info_t.size_bytes)
+		f_align : compiler.entity = compiler.entity_of(cls_info_t.align_bytes)
+		f_eb0 : compiler.entity = compiler.entity_of(cls_info_t.eb0)
+		f_eb1 : compiler.entity = compiler.entity_of(cls_info_t.eb1)
+		f_rk : compiler.entity = compiler.entity_of(cls_info_t.ret_kind)
+		f_fr : compiler.entity = compiler.entity_of(cls_info_t.is_frame)
+		f_nt : compiler.entity = compiler.entity_of(cls_info_t.non_trivial)
+		_ : compiler.pointer_sized = std.pointers.store_field(out, f_size, zero)
+		_ : compiler.pointer_sized = std.pointers.store_field(out, f_align, one)
+		_ : compiler.pointer_sized = std.pointers.store_field(out, f_eb0, cls_none)
+		_ : compiler.pointer_sized = std.pointers.store_field(out, f_eb1, cls_none)
+		_ : compiler.pointer_sized = std.pointers.store_field(out, f_rk, ret_normal)
+		_ : compiler.pointer_sized = std.pointers.store_field(out, f_fr, zero)
+		_ : compiler.pointer_sized = std.pointers.store_field(out, f_nt, zero)
+		has_td : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_type_definition)
+		do_b : block = {
+			td : compiler.attributes.core.type_definition = compiler.attributes.get(ty, compiler.attributes.core.id_type_definition)
+			sf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+			af : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.alignment_bits)
+			sz_bits : compiler.pointer_sized = compiler.field_of(td, sf)
+			al_bits : compiler.pointer_sized = compiler.field_of(td, af)
+			sz_p7 : compiler.pointer_sized = std.integer.add(sz_bits, seven)
+			sz_bytes : compiler.pointer_sized = std.integer.shift_right(sz_p7, three)
+			al_raw : compiler.pointer_sized = std.integer.shift_right(al_bits, three)
+			al_gt0 : machine.u1 = std.integer.is_greater(al_raw, zero)
+			al_bytes : compiler.pointer_sized = pick_word(al_gt0, al_raw, one)
+			_ : compiler.pointer_sized = std.pointers.store_field(out, f_size, sz_bytes)
+			_ : compiler.pointer_sized = std.pointers.store_field(out, f_align, al_bytes)
+			pk : compiler.pointer_sized = get_ptr_kind(ty)
+			is_arr : machine.u1 = std.integer.is_equal(pk, pk_arr)
+			is_vec : machine.u1 = std.integer.is_equal(pk, pk_vec)
+			has_blk : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_block)
+			is_agg : machine.u1 = std.logical_or(has_blk, is_arr)
+			is_ext : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.extended_float_flag)
+			gt64 : machine.u1 = std.integer.is_greater(sz_bits, %64)
+			not_vec : machine.u1 = std.logical_not(is_vec)
+			not_agg : machine.u1 = std.logical_not(is_agg)
+			is_wide_raw : machine.u1 = std.logical_and(gt64, not_vec)
+			is_wide : machine.u1 = std.logical_and(is_wide_raw, not_agg)
+			is_wide_all : machine.u1 = std.logical_or(is_wide, is_ext)
+			is_frame_b : machine.u1 = std.logical_or(is_agg, is_wide_all)
+			is_frame_w : compiler.pointer_sized = pick_word(is_frame_b, one, zero)
+			_ : compiler.pointer_sized = std.pointers.store_field(out, f_fr, is_frame_w)
+			// Scalar/pointer/vector leaf (not frame-backed):
+			non_fr_b : block = {
+				has_sz : machine.u1 = std.integer.is_greater(sz_bytes, zero)
+				nz_b : block = {
+					is_sse : machine.u1 = is_sse_scalar_or_vec(ty)
+					eb : compiler.pointer_sized = pick_word(is_sse, cls_sse, cls_int)
+					_ : compiler.pointer_sized = std.pointers.store_field(out, f_eb0, eb)
+					_ : _ = compiler.block_result(nothing)
+				}
+				z_b : block = { _ : _ = compiler.block_result(nothing) }
+				_ : void = std.if(has_sz, nz_b, z_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			// Frame-backed aggregate or wide scalar (`u128`/`i128`/`f80`):
+			fr_b : block = {
+				nt_b : machine.u1 = has_cxx_non_trivial(ty, zero)
+				nt_w : compiler.pointer_sized = pick_word(nt_b, one, zero)
+				_ : compiler.pointer_sized = std.pointers.store_field(out, f_nt, nt_w)
+				nt_yes : block = {
+					_ : compiler.pointer_sized = std.pointers.store_field(out, f_eb0, cls_mem)
+					_ : compiler.pointer_sized = std.pointers.store_field(out, f_rk, ret_sret)
+					_ : _ = compiler.block_result(nothing)
+				}
+				nt_no : block = {
+					has_sz : machine.u1 = std.integer.is_greater(sz_bytes, zero)
+					sz_ok : block = {
+						gt16 : machine.u1 = std.integer.is_greater(sz_bytes, sixteen)
+						big_b : block = {
+							_ : compiler.pointer_sized = std.pointers.store_field(out, f_eb0, cls_mem)
+							cpx80 : machine.u1 = is_complex_f80(ty)
+							rk : compiler.pointer_sized = pick_word(cpx80, ret_complex_x87, ret_sret)
+							_ : compiler.pointer_sized = std.pointers.store_field(out, f_rk, rk)
+							_ : _ = compiler.block_result(nothing)
+						}
+						small_b : block = {
+							e0_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+							e1_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+							_ : compiler.pointer_sized = std.pointers.store(e0_c, cls_none)
+							_ : compiler.pointer_sized = std.pointers.store(e1_c, cls_none)
+							_ : void = classify_walk(ty, zero, e0_c, e1_c, zero)
+							e0 : compiler.pointer_sized = std.pointers.load(e0_c)
+							e1 : compiler.pointer_sized = std.pointers.load(e1_c)
+							// Post-merger cleanup: any MEMORY, or X87UP not preceded by X87 -> MEMORY/SRET.
+							e0_mem : machine.u1 = std.integer.is_equal(e0, cls_mem)
+							e1_mem : machine.u1 = std.integer.is_equal(e1, cls_mem)
+							e1_up : machine.u1 = std.integer.is_equal(e1, cls_x87up)
+							e0_nx87 : machine.u1 = std.integer.is_not_equal(e0, cls_x87)
+							bad_up : machine.u1 = std.logical_and(e1_up, e0_nx87)
+							any_m0 : machine.u1 = std.logical_or(e0_mem, e1_mem)
+							force_mem : machine.u1 = std.logical_or(any_m0, bad_up)
+							fm_b : block = {
+								_ : compiler.pointer_sized = std.pointers.store_field(out, f_eb0, cls_mem)
+								_ : compiler.pointer_sized = std.pointers.store_field(out, f_eb1, cls_none)
+								_ : compiler.pointer_sized = std.pointers.store_field(out, f_rk, ret_sret)
+								_ : _ = compiler.block_result(nothing)
+							}
+							ok_m : block = {
+								is_x87_r : machine.u1 = std.integer.is_equal(e0, cls_x87)
+								rk : compiler.pointer_sized = pick_word(is_x87_r, ret_x87, ret_normal)
+								// X87 params pass in MEMORY even though returns use st(0).
+								pe0 : compiler.pointer_sized = pick_word(is_x87_r, cls_mem, e0)
+								pe1 : compiler.pointer_sized = pick_word(is_x87_r, cls_none, e1)
+								_ : compiler.pointer_sized = std.pointers.store_field(out, f_eb0, pe0)
+								_ : compiler.pointer_sized = std.pointers.store_field(out, f_eb1, pe1)
+								_ : compiler.pointer_sized = std.pointers.store_field(out, f_rk, rk)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(force_mem, fm_b, ok_m)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(gt16, big_b, small_b)
+						_ : _ = compiler.block_result(nothing)
+					}
+					sz_z : block = { _ : _ = compiler.block_result(nothing) }
+					_ : void = std.if(has_sz, sz_ok, sz_z)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(nt_b, nt_yes, nt_no)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is_frame_b, fr_b, non_fr_b)
+			_ : _ = compiler.block_result(nothing)
+		}
+		no_b : block = { _ : _ = compiler.block_result(nothing) }
+		_ : void = std.if(has_td, do_b, no_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// --- IR construction helpers ---------------------------------------------
+
+	make_rt_int : (root: compiler.entity, before: compiler.entity, ty: compiler.entity, val: compiler.u64) -> compiler.entity = {
+		ic : compiler.entity = compiler.builder.create_integer_constant(root, before, ty, val)
+		c2r : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+		rv : compiler.entity = compiler.builder.create_call(root, before, ty, c2r)
+		_ : compiler.entity = compiler.builder.append_argument(rv, ic)
+		_ : _ = compiler.return(rv)
+	}
+
+	ensure_zero_u64 : (root: compiler.entity, before: compiler.entity, zero_c: ent_ptr) -> compiler.entity = {
+		zero : compiler.u64 = 0
+		ent_u64 : compiler.entity = compiler.entity_of(machine.u64)
+		zv : compiler.entity = std.pointers.load(zero_c)
+		inv : machine.u1 = compiler.handle_equal(zv, compiler.invalid_entity)
+		has_z : machine.u1 = std.logical_not(inv)
+		use_b : block = { _ : _ = compiler.block_result(zv) }
+		mk_b : block = {
+			made : compiler.entity = make_rt_int(root, before, ent_u64, zero)
+			_ : compiler.entity = std.pointers.store(zero_c, made)
+			_ : _ = compiler.block_result(made)
+		}
+		out : compiler.entity = std.if(has_z, use_b, mk_b)
+		_ : _ = compiler.return(out)
+	}
+
+	make_stack_alloc : (root: compiler.entity, before: compiler.entity, alloc_ty: compiler.entity, align_bytes: compiler.pointer_sized) -> compiler.entity = {
+		nothing : void = void()
+		eight : compiler.pointer_sized = 8
+		ent_type : compiler.entity = compiler.entity_of(type)
+		ent_bp : compiler.entity = compiler.entity_of(compiler.byte_pointer)
+		ent_ps : compiler.entity = compiler.entity_of(compiler.pointer_sized)
+		ent_alloc : compiler.entity = compiler.entity_of(std.stack.allocate)
+		tc : compiler.entity = compiler.builder.create_entity_constant(root, before, ent_type, alloc_ty)
+		call : compiler.entity = compiler.builder.create_call(root, before, ent_bp, ent_alloc)
+		_ : compiler.entity = compiler.builder.append_argument(call, tc)
+		need_al : machine.u1 = std.integer.is_greater(align_bytes, eight)
+		al_b : block = {
+			ac : compiler.entity = compiler.builder.create_integer_constant(root, before, ent_ps, align_bytes)
+			_ : compiler.entity = compiler.builder.append_argument(call, ac)
+			_ : _ = compiler.block_result(nothing)
+		}
+		no_al : block = { _ : _ = compiler.block_result(nothing) }
+		_ : void = std.if(need_al, al_b, no_al)
+		_ : _ = compiler.return(call)
+	}
+
+	make_ptr_offset_const : (root: compiler.entity, before: compiler.entity, base_ptr: compiler.entity, byte_off: compiler.pointer_sized) -> compiler.entity = {
+		zero : compiler.pointer_sized = 0
+		is_z : machine.u1 = std.integer.is_equal(byte_off, zero)
+		z_b : block = { _ : _ = compiler.block_result(base_ptr) }
+		nz_b : block = {
+			ent_bp : compiler.entity = compiler.entity_of(compiler.byte_pointer)
+			ent_pd : compiler.entity = compiler.entity_of(machine.pointer_difference)
+			ent_off : compiler.entity = compiler.entity_of(std.pointers.offset)
+			off_rt : compiler.entity = make_rt_int(root, before, ent_pd, byte_off)
+			res : compiler.entity = compiler.builder.create_call(root, before, ent_bp, ent_off)
+			_ : compiler.entity = compiler.builder.append_argument(res, base_ptr)
+			_ : compiler.entity = compiler.builder.append_argument(res, off_rt)
+			_ : _ = compiler.block_result(res)
+		}
+		out : compiler.entity = std.if(is_z, z_b, nz_b)
+		_ : _ = compiler.return(out)
+	}
+
+	make_ptr_load : (root: compiler.entity, before: compiler.entity, ptr: compiler.entity, res_ty: compiler.entity) -> compiler.entity = {
+		ent_ld : compiler.entity = compiler.entity_of(std.pointers.load)
+		call : compiler.entity = compiler.builder.create_call(root, before, res_ty, ent_ld)
+		_ : compiler.entity = compiler.builder.append_argument(call, ptr)
+		_ : _ = compiler.return(call)
+	}
+
+	make_ptr_store : (root: compiler.entity, before: compiler.entity, ptr: compiler.entity, val: compiler.entity, res_ty: compiler.entity) -> compiler.entity = {
+		ent_st : compiler.entity = compiler.entity_of(std.pointers.store)
+		call : compiler.entity = compiler.builder.create_call(root, before, res_ty, ent_st)
+		_ : compiler.entity = compiler.builder.append_argument(call, ptr)
+		_ : compiler.entity = compiler.builder.append_argument(call, val)
+		_ : _ = compiler.return(call)
+	}
+
+	make_stack_arg_ptr : (root: compiler.entity, before: compiler.entity, overflow_bytes: compiler.pointer_sized) -> compiler.entity = {
+		ent_bp : compiler.entity = compiler.entity_of(compiler.byte_pointer)
+		ent_ps : compiler.entity = compiler.entity_of(compiler.pointer_sized)
+		ent_fn : compiler.entity = compiler.entity_of(abi_sysv.caller_stack_arg_ptr)
+		oc : compiler.entity = compiler.builder.create_integer_constant(root, before, ent_ps, overflow_bytes)
+		call : compiler.entity = compiler.builder.create_call(root, before, ent_bp, ent_fn)
+		_ : compiler.entity = compiler.builder.append_argument(call, oc)
+		_ : _ = compiler.return(call)
+	}
+
+	// Returns the scalar type (`machine.u64`, `machine.f64`, or `machine.f32`) representing one SysV eightbyte chunk.
+	eb_scalar_type : (eb_cls: compiler.pointer_sized, chunk_bytes: compiler.pointer_sized) -> compiler.entity = {
+		four : compiler.pointer_sized = 4
+		ent_u64 : compiler.entity = compiler.entity_of(machine.u64)
+		ent_f64 : compiler.entity = compiler.entity_of(machine.f64)
+		ent_f32 : compiler.entity = compiler.entity_of(machine.f32)
+		is_sse : machine.u1 = std.integer.is_equal(eb_cls, cls_sse)
+		small4 : machine.u1 = std.integer.is_less_equal(chunk_bytes, four)
+		flt_ty : compiler.entity = pick_entity(small4, ent_f32, ent_f64)
+		out : compiler.entity = pick_entity(is_sse, flt_ty, ent_u64)
+		_ : _ = compiler.return(out)
+	}
+
+	// Emits alignment of runtime `byte_pointer` `ptr_val` up to `align_bytes` (when `> 8`).
+	make_align_ptr : (root: compiler.entity, before: compiler.entity, ptr_val: compiler.entity, align_bytes: compiler.pointer_sized) -> compiler.entity = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		need : machine.u1 = std.integer.is_greater(align_bytes, eight)
+		yes_b : block = {
+			ent_u64 : compiler.entity = compiler.entity_of(machine.u64)
+			ent_bp : compiler.entity = compiler.entity_of(compiler.byte_pointer)
+			ent_re : compiler.entity = compiler.entity_of(std.reinterpret_bits)
+			ent_add : compiler.entity = compiler.entity_of(std.integer.add)
+			ent_and : compiler.entity = compiler.entity_of(std.integer.bitwise_and)
+			bias : compiler.pointer_sized = std.integer.subtract(align_bytes, one)
+			mask : compiler.pointer_sized = std.integer.subtract(zero, align_bytes)
+			as_u : compiler.entity = compiler.builder.create_call(root, before, ent_u64, ent_re)
+			_ : compiler.entity = compiler.builder.append_argument(as_u, ptr_val)
+			bias_rt : compiler.entity = make_rt_int(root, before, ent_u64, bias)
+			mask_rt : compiler.entity = make_rt_int(root, before, ent_u64, mask)
+			sum : compiler.entity = compiler.builder.create_call(root, before, ent_u64, ent_add)
+			_ : compiler.entity = compiler.builder.append_argument(sum, as_u)
+			_ : compiler.entity = compiler.builder.append_argument(sum, bias_rt)
+			aligned_u : compiler.entity = compiler.builder.create_call(root, before, ent_u64, ent_and)
+			_ : compiler.entity = compiler.builder.append_argument(aligned_u, sum)
+			_ : compiler.entity = compiler.builder.append_argument(aligned_u, mask_rt)
+			out_p : compiler.entity = compiler.builder.create_call(root, before, ent_bp, ent_re)
+			_ : compiler.entity = compiler.builder.append_argument(out_p, aligned_u)
+			_ : _ = compiler.block_result(out_p)
+		}
+		no_b : block = { _ : _ = compiler.block_result(ptr_val) }
+		out : compiler.entity = std.if(need, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	// --- callee classification (user/extern vs std/compiler/emitter intrinsics) ---
+
+	is_std_intrinsic_ns : (ns: compiler.entity) -> machine.u1 = {
+		a0 : machine.u1 = has_name_eq(ns, s_pointers)
+		a1 : machine.u1 = has_name_eq(ns, s_stack)
+		a2 : machine.u1 = has_name_eq(ns, s_integer)
+		a3 : machine.u1 = has_name_eq(ns, s_float)
+		a4 : machine.u1 = has_name_eq(ns, s_numbers)
+		a5 : machine.u1 = has_name_eq(ns, s_would_overflow)
+		a6 : machine.u1 = has_name_eq(ns, s_vector)
+		a7 : machine.u1 = has_name_eq(ns, s_atomics)
+		a8 : machine.u1 = has_name_eq(ns, s_memory)
+		a9 : machine.u1 = has_name_eq(ns, s_variadic)
+		a10 : machine.u1 = has_name_eq(ns, s_unwind)
+		a11 : machine.u1 = has_name_eq(ns, s_os)
+		a12 : machine.u1 = has_name_eq(ns, s_types)
+		a13 : machine.u1 = has_name_eq(ns, s_diagnostics)
+		r0 : machine.u1 = std.logical_or(a0, a1)
+		r1 : machine.u1 = std.logical_or(a2, a3)
+		r2 : machine.u1 = std.logical_or(a4, a5)
+		r3 : machine.u1 = std.logical_or(a6, a7)
+		r4 : machine.u1 = std.logical_or(a8, a9)
+		r5 : machine.u1 = std.logical_or(a10, a11)
+		r6 : machine.u1 = std.logical_or(a12, a13)
+		s0 : machine.u1 = std.logical_or(r0, r1)
+		s1 : machine.u1 = std.logical_or(r2, r3)
+		s2 : machine.u1 = std.logical_or(r4, r5)
+		s3 : machine.u1 = std.logical_or(s0, s1)
+		s4 : machine.u1 = std.logical_or(s2, r6)
+		out : machine.u1 = std.logical_or(s3, s4)
+		_ : _ = compiler.return(out)
+	}
+
+	// Returns 1 when `callee` is under `compiler`, a `std` intrinsic, or an inline machine-emitter namespace (`x64`, `x64_wide`, `abi_sysv`).
+	is_intrinsic_callee : (callee: compiler.entity) -> machine.u1 = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		max_d : compiler.pointer_sized = 12
+		par : compiler.entity = get_parent(callee)
+		par_std : machine.u1 = has_name_eq(par, s_std)
+		par_em0 : machine.u1 = has_name_eq(par, s_abi_sysv)
+		par_em1 : machine.u1 = has_name_eq(par, s_x64_wide)
+		par_em2 : machine.u1 = has_name_eq(par, s_x64)
+		em01 : machine.u1 = std.logical_or(par_em0, par_em1)
+		em_any : machine.u1 = std.logical_or(em01, par_em2)
+		gpar : compiler.entity = get_parent(par)
+		gpar_std : machine.u1 = has_name_eq(gpar, s_std)
+		sub_int : machine.u1 = is_std_intrinsic_ns(par)
+		is_sub_std : machine.u1 = std.logical_and(gpar_std, sub_int)
+		is_std0 : machine.u1 = std.logical_or(par_std, is_sub_std)
+		is_std_int : machine.u1 = std.logical_or(is_std0, em_any)
+		// Also walk ancestors for `compiler`.
+		cur_c : ent_ptr = std.stack.allocate(compiler.entity)
+		d_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		hit_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.entity = std.pointers.store(cur_c, par)
+		_ : compiler.pointer_sized = std.pointers.store(d_c, zero)
+		init_h : compiler.pointer_sized = pick_word(is_std_int, one, zero)
+		_ : compiler.pointer_sized = std.pointers.store(hit_c, init_h)
+		cond_b : block = {
+			d : compiler.pointer_sized = std.pointers.load(d_c)
+			h : compiler.pointer_sized = std.pointers.load(hit_c)
+			cur : compiler.entity = std.pointers.load(cur_c)
+			c0 : machine.u1 = std.integer.is_less(d, max_d)
+			c1 : machine.u1 = std.integer.is_equal(h, zero)
+			inv : machine.u1 = compiler.handle_equal(cur, compiler.invalid_entity)
+			c2 : machine.u1 = std.logical_not(inv)
+			a0 : machine.u1 = std.logical_and(c0, c1)
+			go : machine.u1 = std.logical_and(a0, c2)
+			_ : _ = compiler.block_result(go)
+		}
+		step_b : block = {
+			nothing : void = void()
+			cur : compiler.entity = std.pointers.load(cur_c)
+			is_cmp : machine.u1 = has_name_eq(cur, s_compiler)
+			hv : compiler.pointer_sized = pick_word(is_cmp, one, zero)
+			_ : compiler.pointer_sized = std.pointers.store(hit_c, hv)
+			nxt : compiler.entity = get_parent(cur)
+			_ : compiler.entity = std.pointers.store(cur_c, nxt)
+			d : compiler.pointer_sized = std.pointers.load(d_c)
+			nd : compiler.pointer_sized = std.integer.add(d, one)
+			_ : compiler.pointer_sized = std.pointers.store(d_c, nd)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		h_out : compiler.pointer_sized = std.pointers.load(hit_c)
+		out : machine.u1 = std.integer.is_not_equal(h_out, zero)
+		_ : _ = compiler.return(out)
+	}
+
+	is_return_callee : (callee: compiler.entity) -> machine.u1 = {
+		is_ret : machine.u1 = has_name_eq(callee, s_return)
+		par : compiler.entity = get_parent(callee)
+		p_std : machine.u1 = has_name_eq(par, s_std)
+		p_cmp : machine.u1 = has_name_eq(par, s_compiler)
+		p_ok : machine.u1 = std.logical_or(p_std, p_cmp)
+		out : machine.u1 = std.logical_and(is_ret, p_ok)
+		_ : _ = compiler.return(out)
+	}
+
+	// Returns `slot_ptr` when `arg` is a moved slot load (`std.copy(std.pointers.load(slot_ptr))`), else `invalid_entity`.
+	unwrap_moved_load_slot : (arg: compiler.entity) -> compiler.entity = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		has_ci : machine.u1 = compiler.attributes.has(arg, compiler.attributes.core.id_call_information)
+		chk_copy : block = {
+			ci : compiler.attributes.core.call_information = compiler.attributes.get(arg, compiler.attributes.core.id_call_information)
+			cf : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.callee)
+			af : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+			cal : compiler.entity = compiler.field_of(ci, cf)
+			ac : compiler.pointer_sized = compiler.field_of(ci, af)
+			cpar : compiler.entity = get_parent(cal)
+			is_c : machine.u1 = has_name_eq(cal, s_copy)
+			is_std : machine.u1 = has_name_eq(cpar, s_std)
+			is_1 : machine.u1 = std.integer.is_equal(ac, one)
+			ok0 : machine.u1 = std.logical_and(is_c, is_std)
+			ok_copy : machine.u1 = std.logical_and(ok0, is_1)
+			chk_load : block = {
+				inner : compiler.entity = compiler.builder.argument_at(arg, zero)
+				has_lci : machine.u1 = compiler.attributes.has(inner, compiler.attributes.core.id_call_information)
+				lci_b : block = {
+					lci : compiler.attributes.core.call_information = compiler.attributes.get(inner, compiler.attributes.core.id_call_information)
+					lcal : compiler.entity = compiler.field_of(lci, cf)
+					lac : compiler.pointer_sized = compiler.field_of(lci, af)
+					is_l : machine.u1 = has_name_eq(lcal, s_load)
+					lpar : compiler.entity = get_parent(lcal)
+					lgpar : compiler.entity = get_parent(lpar)
+					is_ptrs : machine.u1 = has_name_eq(lpar, s_pointers)
+					is_lstd : machine.u1 = has_name_eq(lgpar, s_std)
+					is_l1 : machine.u1 = std.integer.is_equal(lac, one)
+					l0 : machine.u1 = std.logical_and(is_l, is_ptrs)
+					l1 : machine.u1 = std.logical_and(is_lstd, is_l1)
+					ok_load : machine.u1 = std.logical_and(l0, l1)
+					got_b : block = {
+						sp : compiler.entity = compiler.builder.argument_at(inner, zero)
+						_ : _ = compiler.block_result(sp)
+					}
+					miss_b : block = { _ : _ = compiler.block_result(compiler.invalid_entity) }
+					res : compiler.entity = std.if(ok_load, got_b, miss_b)
+					_ : _ = compiler.block_result(res)
+				}
+				nol_b : block = { _ : _ = compiler.block_result(compiler.invalid_entity) }
+				lres : compiler.entity = std.if(has_lci, lci_b, nol_b)
+				_ : _ = compiler.block_result(lres)
+			}
+			noc_b : block = { _ : _ = compiler.block_result(compiler.invalid_entity) }
+			cres : compiler.entity = std.if(ok_copy, chk_load, noc_b)
+			_ : _ = compiler.block_result(cres)
+		}
+		no_ci : block = { _ : _ = compiler.block_result(compiler.invalid_entity) }
+		out : compiler.entity = std.if(has_ci, chk_copy, no_ci)
+		_ : _ = compiler.return(out)
+	}
+
+	// Returns variadic op kind: 0=none, 1=start, 2=copy, 3=arg, 4=end.
+	variadic_op_kind : (callee: compiler.entity) -> compiler.pointer_sized = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		par : compiler.entity = get_parent(callee)
+		gpar : compiler.entity = get_parent(par)
+		p_va : machine.u1 = has_name_eq(par, s_variadic)
+		g_std : machine.u1 = has_name_eq(gpar, s_std)
+		is_va : machine.u1 = std.logical_and(p_va, g_std)
+		yes_b : block = {
+			is_s : machine.u1 = has_name_eq(callee, s_start)
+			is_c : machine.u1 = has_name_eq(callee, s_copy)
+			is_a : machine.u1 = has_name_eq(callee, s_arg)
+			is_e : machine.u1 = has_name_eq(callee, s_end)
+			r3 : compiler.pointer_sized = pick_word(is_e, four, zero)
+			r2 : compiler.pointer_sized = pick_word(is_a, three, r3)
+			r1 : compiler.pointer_sized = pick_word(is_c, two, r2)
+			r0 : compiler.pointer_sized = pick_word(is_s, one, r1)
+			_ : _ = compiler.block_result(r0)
+		}
+		no_b : block = { _ : _ = compiler.block_result(zero) }
+		out : compiler.pointer_sized = std.if(is_va, yes_b, no_b)
+		_ : _ = compiler.return(out)
+	}
+
+	// --- callee parameter & variadic entry lowering --------------------------
+
+	lower_callee_signature : (ctx: ctx_ptr) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		six : compiler.pointer_sized = 6
+		eight : compiler.pointer_sized = 8
+		sixteen : compiler.pointer_sized = 16
+		%48 : compiler.pointer_sized = 48
+		pk_vec : compiler.pointer_sized = 3
+		f_root : compiler.entity = compiler.entity_of(fn_ctx_t.root)
+		f_sret : compiler.entity = compiler.entity_of(fn_ctx_t.sret_param)
+		f_vasave : compiler.entity = compiler.entity_of(fn_ctx_t.va_save_buf)
+		f_rsz : compiler.entity = compiler.entity_of(fn_ctx_t.ret_size)
+		f_re0 : compiler.entity = compiler.entity_of(fn_ctx_t.ret_eb0)
+		f_rrk : compiler.entity = compiler.entity_of(fn_ctx_t.ret_kind)
+		f_rfr : compiler.entity = compiler.entity_of(fn_ctx_t.ret_is_frame)
+		f_isva : compiler.entity = compiler.entity_of(fn_ctx_t.is_variadic)
+		f_vgp : compiler.entity = compiler.entity_of(fn_ctx_t.va_gp_init)
+		f_vfp : compiler.entity = compiler.entity_of(fn_ctx_t.va_fp_init)
+		f_vov : compiler.entity = compiler.entity_of(fn_ctx_t.va_overflow_bytes)
+
+		root : compiler.entity = std.pointers.load_field(ctx, f_root)
+		ret_sz : compiler.pointer_sized = std.pointers.load_field(ctx, f_rsz)
+		ret_eb0 : compiler.pointer_sized = std.pointers.load_field(ctx, f_re0)
+		ret_rk : compiler.pointer_sized = std.pointers.load_field(ctx, f_rrk)
+		ret_fr : compiler.pointer_sized = std.pointers.load_field(ctx, f_rfr)
+		is_va_w : compiler.pointer_sized = std.pointers.load_field(ctx, f_isva)
+		is_va : machine.u1 = std.integer.is_not_equal(is_va_w, zero)
+
+		orig_count : compiler.pointer_sized = get_sig_param_count(root)
+		first_stmt : compiler.entity = compiler.builder.statement_at(root, zero)
+		ent_bp : compiler.entity = compiler.entity_of(compiler.byte_pointer)
+		ent_void : compiler.entity = compiler.entity_of(void)
+		ent_u64 : compiler.entity = compiler.entity_of(machine.u64)
+		ent_f64 : compiler.entity = compiler.entity_of(machine.f64)
+
+		// Snapshot original parameters before mutating `root`'s `FunctionInputs`.
+		orig_params : ent_vec_ptr = std.stack.allocate(ent_vec_t)
+		_ : void = ent_vec_init(orig_params)
+		snap_i : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(snap_i, zero)
+		snap_cond : block = {
+			i : compiler.pointer_sized = std.pointers.load(snap_i)
+			more : machine.u1 = std.integer.is_less(i, orig_count)
+			_ : _ = compiler.block_result(more)
+		}
+		snap_step : block = {
+			i : compiler.pointer_sized = std.pointers.load(snap_i)
+			p : compiler.entity = compiler.builder.parameter_at(root, i)
+			_ : void = ent_set(orig_params, i, p)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(snap_i, ni)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.while(snap_cond, snap_step)
+
+		// Quick check: does signature or variadic entry actually need rewriting?
+		need_rw_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		ret_needs : machine.u1 = std.integer.is_not_equal(ret_fr, zero)
+		init_rw : machine.u1 = std.logical_or(ret_needs, is_va)
+		init_rw_w : compiler.pointer_sized = pick_word(init_rw, one, zero)
+		_ : compiler.pointer_sized = std.pointers.store(need_rw_c, init_rw_w)
+
+		chk_gpr : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		chk_xmm : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(chk_gpr, zero)
+		_ : compiler.pointer_sized = std.pointers.store(chk_xmm, zero)
+		chk_i : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(chk_i, zero)
+		cls_tmp : cls_ptr = std.stack.allocate(cls_info_t)
+		f_cfr : compiler.entity = compiler.entity_of(cls_info_t.is_frame)
+		chk_cond : block = {
+			i : compiler.pointer_sized = std.pointers.load(chk_i)
+			rw : compiler.pointer_sized = std.pointers.load(need_rw_c)
+			c0 : machine.u1 = std.integer.is_less(i, orig_count)
+			c1 : machine.u1 = std.integer.is_equal(rw, zero)
+			go : machine.u1 = std.logical_and(c0, c1)
+			_ : _ = compiler.block_result(go)
+		}
+		chk_step : block = {
+			i : compiler.pointer_sized = std.pointers.load(chk_i)
+			p : compiler.entity = ent_at(orig_params, i)
+			pt : compiler.entity = get_type_of(p)
+			_ : void = classify_type(pt, cls_tmp)
+			pfr : compiler.pointer_sized = std.pointers.load_field(cls_tmp, f_cfr)
+			is_f : machine.u1 = std.integer.is_not_equal(pfr, zero)
+			is_x : machine.u1 = is_sse_scalar_or_vec(pt)
+			g : compiler.pointer_sized = std.pointers.load(chk_gpr)
+			x : compiler.pointer_sized = std.pointers.load(chk_xmm)
+			g_inc : compiler.pointer_sized = pick_word(is_x, zero, one)
+			x_inc : compiler.pointer_sized = pick_word(is_x, one, zero)
+			ng : compiler.pointer_sized = std.integer.add(g, g_inc)
+			nx : compiler.pointer_sized = std.integer.add(x, x_inc)
+			_ : compiler.pointer_sized = std.pointers.store(chk_gpr, ng)
+			_ : compiler.pointer_sized = std.pointers.store(chk_xmm, nx)
+			over_g : machine.u1 = std.integer.is_greater(ng, six)
+			over_x : machine.u1 = std.integer.is_greater(nx, eight)
+			over_any : machine.u1 = std.logical_or(over_g, over_x)
+			hit : machine.u1 = std.logical_or(is_f, over_any)
+			rw_v : compiler.pointer_sized = pick_word(hit, one, zero)
+			_ : compiler.pointer_sized = std.pointers.store(need_rw_c, rw_v)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(chk_i, ni)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.while(chk_cond, chk_step)
+
+		need_rw_w : compiler.pointer_sized = std.pointers.load(need_rw_c)
+		need_rw : machine.u1 = std.integer.is_not_equal(need_rw_w, zero)
+		do_rw : block = {
+			// Rewrite `root`'s return type for frame-backed returns.
+			do_ret_ty : block = {
+				is_sr : machine.u1 = std.integer.is_equal(ret_rk, ret_sret)
+				is_x87_1 : machine.u1 = std.integer.is_equal(ret_rk, ret_x87)
+				is_x87_2 : machine.u1 = std.integer.is_equal(ret_rk, ret_complex_x87)
+				is_x87_any : machine.u1 = std.logical_or(is_x87_1, is_x87_2)
+				is_empty_r : machine.u1 = std.integer.is_equal(ret_sz, zero)
+				is_void_r : machine.u1 = std.logical_or(is_x87_any, is_empty_r)
+				over8 : machine.u1 = std.integer.is_greater(ret_sz, eight)
+				eb0_b : compiler.pointer_sized = pick_word(over8, eight, ret_sz)
+				t0 : compiler.entity = eb_scalar_type(ret_eb0, eb0_b)
+				r_v : compiler.entity = pick_entity(is_void_r, ent_void, t0)
+				new_rt : compiler.entity = pick_entity(is_sr, ent_bp, r_v)
+				_ : compiler.entity = compiler.builder.set_return_type(root, new_rt)
+				_ : _ = compiler.block_result(nothing)
+			}
+			no_ret_ty : block = { _ : _ = compiler.block_result(nothing) }
+			_ : void = std.if(ret_needs, do_ret_ty, no_ret_ty)
+
+			// Rebuild `root`'s `FunctionInputs` list from scratch.
+			_ : compiler.entity = compiler.builder.clear_parameters(root)
+			gpr_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			xmm_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			ovf_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(gpr_c, zero)
+			_ : compiler.pointer_sized = std.pointers.store(xmm_c, zero)
+			_ : compiler.pointer_sized = std.pointers.store(ovf_c, zero)
+
+			// Hidden `sret` pointer occupies GPR 0 (`rdi`), or GPR 1 after `this` when `CxxMemberFunction` + `cxx_member_sret_after_this != 0`.
+			u64_zero : compiler.u64 = 0
+			is_sret_fn : machine.u1 = std.integer.is_equal(ret_rk, ret_sret)
+			sret_after_flag : machine.u1 = std.integer.is_not_equal(machine.cxx_abi.cxx_member_sret_after_this, u64_zero)
+			is_cxx_mem : machine.u1 = has_flag(root, compiler.attributes.flag_bits.cxx_member_function_flag)
+			has_this_p : machine.u1 = std.integer.is_greater(orig_count, zero)
+			mem_sret0 : machine.u1 = std.logical_and(is_sret_fn, sret_after_flag)
+			mem_sret1 : machine.u1 = std.logical_and(is_cxx_mem, has_this_p)
+			sret_after_this : machine.u1 = std.logical_and(mem_sret0, mem_sret1)
+			not_sret_after : machine.u1 = std.logical_not(sret_after_this)
+			sret_first : machine.u1 = std.logical_and(is_sret_fn, not_sret_after)
+			add_sret_first : block = {
+				sp : compiler.entity = compiler.builder.create_parameter(root, s_p_sret, ent_bp)
+				_ : compiler.entity = std.pointers.store_field(ctx, f_sret, sp)
+				_ : compiler.pointer_sized = std.pointers.store(gpr_c, one)
+				_ : _ = compiler.block_result(nothing)
+			}
+			add_sret_after : block = {
+				this_p : compiler.entity = ent_at(orig_params, zero)
+				_ : compiler.entity = compiler.builder.append_parameter(root, this_p)
+				sp : compiler.entity = compiler.builder.create_parameter(root, s_p_sret, ent_bp)
+				_ : compiler.entity = std.pointers.store_field(ctx, f_sret, sp)
+				_ : compiler.pointer_sized = std.pointers.store(gpr_c, two)
+				_ : _ = compiler.block_result(nothing)
+			}
+			no_sret : block = { _ : _ = compiler.block_result(nothing) }
+			_ : void = std.if(sret_first, add_sret_first, no_sret)
+			_ : void = std.if(sret_after_this, add_sret_after, no_sret)
+
+			// Walk original parameters and either keep register params or unpack/load frame-backed & stack params.
+			f_csz : compiler.entity = compiler.entity_of(cls_info_t.size_bytes)
+			f_cal : compiler.entity = compiler.entity_of(cls_info_t.align_bytes)
+			f_ce0 : compiler.entity = compiler.entity_of(cls_info_t.eb0)
+			f_ce1 : compiler.entity = compiler.entity_of(cls_info_t.eb1)
+			f_cnt : compiler.entity = compiler.entity_of(cls_info_t.non_trivial)
+			pi_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			start_pi : compiler.pointer_sized = pick_word(sret_after_this, one, zero)
+			_ : compiler.pointer_sized = std.pointers.store(pi_c, start_pi)
+			p_cond : block = {
+				i : compiler.pointer_sized = std.pointers.load(pi_c)
+				more : machine.u1 = std.integer.is_less(i, orig_count)
+				_ : _ = compiler.block_result(more)
+			}
+			p_step : block = {
+				i : compiler.pointer_sized = std.pointers.load(pi_c)
+				orig_p : compiler.entity = ent_at(orig_params, i)
+				orig_src : compiler.entity = get_lowered_source(orig_p)
+				pt : compiler.entity = get_type_of(orig_p)
+				_ : void = classify_type(pt, cls_tmp)
+				psz : compiler.pointer_sized = std.pointers.load_field(cls_tmp, f_csz)
+				pal : compiler.pointer_sized = std.pointers.load_field(cls_tmp, f_cal)
+				pe0 : compiler.pointer_sized = std.pointers.load_field(cls_tmp, f_ce0)
+				pe1 : compiler.pointer_sized = std.pointers.load_field(cls_tmp, f_ce1)
+				pfr : compiler.pointer_sized = std.pointers.load_field(cls_tmp, f_cfr)
+				pnt : compiler.pointer_sized = std.pointers.load_field(cls_tmp, f_cnt)
+				is_fr : machine.u1 = std.integer.is_not_equal(pfr, zero)
+				is_nt : machine.u1 = std.integer.is_not_equal(pnt, zero)
+				g_now : compiler.pointer_sized = std.pointers.load(gpr_c)
+				x_now : compiler.pointer_sized = std.pointers.load(xmm_c)
+				ovf_now : compiler.pointer_sized = std.pointers.load(ovf_c)
+
+				// Case 1: Non-frame-backed scalar, pointer, or SIMD vector.
+				scalar_b : block = {
+					is_x : machine.u1 = is_sse_scalar_or_vec(pt)
+					xmm_b : block = {
+						fits : machine.u1 = std.integer.is_less(x_now, eight)
+						fit_b : block = {
+							_ : compiler.entity = compiler.builder.append_parameter(root, orig_p)
+							nx : compiler.pointer_sized = std.integer.add(x_now, one)
+							_ : compiler.pointer_sized = std.pointers.store(xmm_c, nx)
+							_ : _ = compiler.block_result(nothing)
+						}
+						ov_b : block = {
+							pk : compiler.pointer_sized = get_ptr_kind(pt)
+							is_v : machine.u1 = std.integer.is_equal(pk, pk_vec)
+							gt8 : machine.u1 = std.integer.is_greater(psz, eight)
+							wide_v : machine.u1 = std.logical_and(is_v, gt8)
+							slot_al : compiler.pointer_sized = pick_word(wide_v, sixteen, eight)
+							slot_sz : compiler.pointer_sized = pick_word(wide_v, sixteen, eight)
+							aligned_ov : compiler.pointer_sized = align_up(ovf_now, slot_al)
+							sp : compiler.entity = make_stack_arg_ptr(root, first_stmt, aligned_ov)
+							ld : compiler.entity = make_ptr_load(root, first_stmt, sp, pt)
+							_ : compiler.pointer_sized = compiler.builder.replace_uses(orig_p, ld)
+							_ : void = maybe_set_lowered_from(ld, orig_src)
+							next_ov : compiler.pointer_sized = std.integer.add(aligned_ov, slot_sz)
+							_ : compiler.pointer_sized = std.pointers.store(ovf_c, next_ov)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(fits, fit_b, ov_b)
+						_ : _ = compiler.block_result(nothing)
+					}
+					gpr_b : block = {
+						fits : machine.u1 = std.integer.is_less(g_now, six)
+						fit_b : block = {
+							_ : compiler.entity = compiler.builder.append_parameter(root, orig_p)
+							ng : compiler.pointer_sized = std.integer.add(g_now, one)
+							_ : compiler.pointer_sized = std.pointers.store(gpr_c, ng)
+							_ : _ = compiler.block_result(nothing)
+						}
+						ov_b : block = {
+							sp : compiler.entity = make_stack_arg_ptr(root, first_stmt, ovf_now)
+							ld : compiler.entity = make_ptr_load(root, first_stmt, sp, pt)
+							_ : compiler.pointer_sized = compiler.builder.replace_uses(orig_p, ld)
+							_ : void = maybe_set_lowered_from(ld, orig_src)
+							next_ov : compiler.pointer_sized = std.integer.add(ovf_now, eight)
+							_ : compiler.pointer_sized = std.pointers.store(ovf_c, next_ov)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(fits, fit_b, ov_b)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_x, xmm_b, gpr_b)
+					_ : _ = compiler.block_result(nothing)
+				}
+
+				// Case 2: Frame-backed aggregate or wide scalar (`u128`/`i128`/`f80`).
+				frame_b : block = {
+					// 2a: Itanium non-trivial indirect-byval (pointer passed in 1 GPR or 1 stack word).
+					nt_b : block = {
+						fits : machine.u1 = std.integer.is_less(g_now, six)
+						nt_reg_b : block = {
+							pp : compiler.entity = compiler.builder.create_parameter(root, s_p_byval, ent_bp)
+							ng : compiler.pointer_sized = std.integer.add(g_now, one)
+							_ : compiler.pointer_sized = std.pointers.store(gpr_c, ng)
+							_ : _ = compiler.block_result(pp)
+						}
+						nt_stk_b : block = {
+							sp : compiler.entity = make_stack_arg_ptr(root, first_stmt, ovf_now)
+							lp : compiler.entity = make_ptr_load(root, first_stmt, sp, ent_bp)
+							next_ov : compiler.pointer_sized = std.integer.add(ovf_now, eight)
+							_ : compiler.pointer_sized = std.pointers.store(ovf_c, next_ov)
+							_ : _ = compiler.block_result(lp)
+						}
+						ptr_v : compiler.entity = std.if(fits, nt_reg_b, nt_stk_b)
+						ld : compiler.entity = make_ptr_load(root, first_stmt, ptr_v, pt)
+						_ : compiler.pointer_sized = compiler.builder.replace_uses(orig_p, ld)
+						_ : void = maybe_set_lowered_from(ld, orig_src)
+						_ : _ = compiler.block_result(nothing)
+					}
+					// 2b: Empty, register-passed (1-2 eightbytes), or stack-passed MEMORY aggregate / f80.
+					reg_or_mem_b : block = {
+						is_empty : machine.u1 = std.integer.is_equal(psz, zero)
+						emp_b : block = { _ : _ = compiler.block_result(nothing) }
+						non_emp_b : block = {
+							e0_int : machine.u1 = std.integer.is_equal(pe0, cls_int)
+							e0_sse : machine.u1 = std.integer.is_equal(pe0, cls_sse)
+							e1_int : machine.u1 = std.integer.is_equal(pe1, cls_int)
+							e1_sse : machine.u1 = std.integer.is_equal(pe1, cls_sse)
+							g0 : compiler.pointer_sized = pick_word(e0_int, one, zero)
+							g1 : compiler.pointer_sized = pick_word(e1_int, one, zero)
+							x0 : compiler.pointer_sized = pick_word(e0_sse, one, zero)
+							x1 : compiler.pointer_sized = pick_word(e1_sse, one, zero)
+							need_g : compiler.pointer_sized = std.integer.add(g0, g1)
+							need_x : compiler.pointer_sized = std.integer.add(x0, x1)
+							is_mem_c : machine.u1 = std.integer.is_equal(pe0, cls_mem)
+							not_mem : machine.u1 = std.logical_not(is_mem_c)
+							end_g : compiler.pointer_sized = std.integer.add(g_now, need_g)
+							end_x : compiler.pointer_sized = std.integer.add(x_now, need_x)
+							ok_g : machine.u1 = std.integer.is_less_equal(end_g, six)
+							ok_x : machine.u1 = std.integer.is_less_equal(end_x, eight)
+							ok_gx : machine.u1 = std.logical_and(ok_g, ok_x)
+							use_regs : machine.u1 = std.logical_and(not_mem, ok_gx)
+							reg_b : block = {
+								_ : compiler.pointer_sized = std.pointers.store(gpr_c, end_g)
+								_ : compiler.pointer_sized = std.pointers.store(xmm_c, end_x)
+								has_e1 : machine.u1 = std.integer.is_not_equal(pe1, cls_none)
+								over8 : machine.u1 = std.integer.is_greater(psz, eight)
+								words : compiler.pointer_sized = pick_word(over8, two, one)
+								buf_ty : compiler.entity = compiler.builder.array_type(ent_u64, words)
+								buf : compiler.entity = make_stack_alloc(root, first_stmt, buf_ty, pal)
+								e0_bytes : compiler.pointer_sized = pick_word(over8, eight, psz)
+								t0 : compiler.entity = eb_scalar_type(pe0, e0_bytes)
+								p0 : compiler.entity = compiler.builder.create_parameter(root, s_p_eb0, t0)
+								_ : compiler.entity = make_ptr_store(root, first_stmt, buf, p0, t0)
+								do_e1 : block = {
+									e1_bytes : compiler.pointer_sized = std.integer.subtract(psz, eight)
+									t1 : compiler.entity = eb_scalar_type(pe1, e1_bytes)
+									p1 : compiler.entity = compiler.builder.create_parameter(root, s_p_eb1, t1)
+									b1 : compiler.entity = make_ptr_offset_const(root, first_stmt, buf, eight)
+									_ : compiler.entity = make_ptr_store(root, first_stmt, b1, p1, t1)
+									_ : _ = compiler.block_result(nothing)
+								}
+								no_e1 : block = { _ : _ = compiler.block_result(nothing) }
+								_ : void = std.if(has_e1, do_e1, no_e1)
+								ld : compiler.entity = make_ptr_load(root, first_stmt, buf, pt)
+								_ : compiler.pointer_sized = compiler.builder.replace_uses(orig_p, ld)
+								_ : void = maybe_set_lowered_from(ld, orig_src)
+								_ : _ = compiler.block_result(nothing)
+							}
+							mem_b : block = {
+								gt8_a : machine.u1 = std.integer.is_greater(pal, eight)
+								slot_al : compiler.pointer_sized = pick_word(gt8_a, pal, eight)
+								aligned_ov : compiler.pointer_sized = align_up(ovf_now, slot_al)
+								padded_sz : compiler.pointer_sized = align_up(psz, eight)
+								sp : compiler.entity = make_stack_arg_ptr(root, first_stmt, aligned_ov)
+								ld : compiler.entity = make_ptr_load(root, first_stmt, sp, pt)
+								_ : compiler.pointer_sized = compiler.builder.replace_uses(orig_p, ld)
+								_ : void = maybe_set_lowered_from(ld, orig_src)
+								next_ov : compiler.pointer_sized = std.integer.add(aligned_ov, padded_sz)
+								_ : compiler.pointer_sized = std.pointers.store(ovf_c, next_ov)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(use_regs, reg_b, mem_b)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(is_empty, emp_b, non_emp_b)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_nt, nt_b, reg_or_mem_b)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_fr, frame_b, scalar_b)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(pi_c, ni)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.while(p_cond, p_step)
+
+			// For `RuntimeVariadic` functions, append unused GPR (`g..5`) and XMM (`x..7`) params and spill them into a 176-byte `va_reg_save_area`.
+			va_entry_b : block = {
+				fixed_g : compiler.pointer_sized = std.pointers.load(gpr_c)
+				fixed_x : compiler.pointer_sized = std.pointers.load(xmm_c)
+				fixed_ov : compiler.pointer_sized = std.pointers.load(ovf_c)
+				gp_init : compiler.pointer_sized = std.integer.multiply(fixed_g, eight)
+				x_off : compiler.pointer_sized = std.integer.multiply(fixed_x, sixteen)
+				fp_init : compiler.pointer_sized = std.integer.add(%48, x_off)
+				_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_vgp, gp_init)
+				_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_vfp, fp_init)
+				_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_vov, fixed_ov)
+				ent_vasave_ty : compiler.entity = compiler.entity_of(machine.va_reg_save_area)
+				va_buf : compiler.entity = make_stack_alloc(root, first_stmt, ent_vasave_ty, sixteen)
+				_ : compiler.entity = std.pointers.store_field(ctx, f_vasave, va_buf)
+				ent_st_xmm : compiler.entity = compiler.entity_of(abi_sysv.store_xmm128)
+				// Save remaining GPRs `[fixed_g .. 6)` at `va_buf + 8*k`.
+				gi_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(gi_c, fixed_g)
+				gc_b : block = {
+					k : compiler.pointer_sized = std.pointers.load(gi_c)
+					m : machine.u1 = std.integer.is_less(k, six)
+					_ : _ = compiler.block_result(m)
+				}
+				gs_b : block = {
+					k : compiler.pointer_sized = std.pointers.load(gi_c)
+					vp : compiler.entity = compiler.builder.create_parameter(root, s_p_vag, ent_u64)
+					off : compiler.pointer_sized = std.integer.multiply(k, eight)
+					dp : compiler.entity = make_ptr_offset_const(root, first_stmt, va_buf, off)
+					_ : compiler.entity = make_ptr_store(root, first_stmt, dp, vp, ent_u64)
+					nk : compiler.pointer_sized = std.integer.add(k, one)
+					_ : compiler.pointer_sized = std.pointers.store(gi_c, nk)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.while(gc_b, gs_b)
+				// Save remaining XMMs `[fixed_x .. 8)` at `va_buf + 48 + 16*k` (full 128 bits via `abi_sysv.store_xmm128`).
+				xi_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(xi_c, fixed_x)
+				xc_b : block = {
+					k : compiler.pointer_sized = std.pointers.load(xi_c)
+					m : machine.u1 = std.integer.is_less(k, eight)
+					_ : _ = compiler.block_result(m)
+				}
+				xs_b : block = {
+					k : compiler.pointer_sized = std.pointers.load(xi_c)
+					vp : compiler.entity = compiler.builder.create_parameter(root, s_p_vax, ent_f64)
+					ko : compiler.pointer_sized = std.integer.multiply(k, sixteen)
+					off : compiler.pointer_sized = std.integer.add(%48, ko)
+					dp : compiler.entity = make_ptr_offset_const(root, first_stmt, va_buf, off)
+					sc : compiler.entity = compiler.builder.create_call(root, first_stmt, ent_void, ent_st_xmm)
+					_ : compiler.entity = compiler.builder.append_argument(sc, dp)
+					_ : compiler.entity = compiler.builder.append_argument(sc, vp)
+					nk : compiler.pointer_sized = std.integer.add(k, one)
+					_ : compiler.pointer_sized = std.pointers.store(xi_c, nk)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.while(xc_b, xs_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			no_va_b : block = { _ : _ = compiler.block_result(nothing) }
+			_ : void = std.if(is_va, va_entry_b, no_va_b)
+			_ : _ = compiler.block_result(nothing)
+		}
+		skip_rw : block = { _ : _ = compiler.block_result(nothing) }
+		_ : void = std.if(need_rw, do_rw, skip_rw)
+		_ : void = ent_vec_free(orig_params)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// --- return statement lowering -------------------------------------------
+
+	lower_return_stmt : (ctx: ctx_ptr, stmt: compiler.entity) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		f_root : compiler.entity = compiler.entity_of(fn_ctx_t.root)
+		f_sret : compiler.entity = compiler.entity_of(fn_ctx_t.sret_param)
+		f_rt : compiler.entity = compiler.entity_of(fn_ctx_t.ret_type)
+		f_rsz : compiler.entity = compiler.entity_of(fn_ctx_t.ret_size)
+		f_ral : compiler.entity = compiler.entity_of(fn_ctx_t.ret_align)
+		f_re0 : compiler.entity = compiler.entity_of(fn_ctx_t.ret_eb0)
+		f_re1 : compiler.entity = compiler.entity_of(fn_ctx_t.ret_eb1)
+		f_rrk : compiler.entity = compiler.entity_of(fn_ctx_t.ret_kind)
+		f_rfr : compiler.entity = compiler.entity_of(fn_ctx_t.ret_is_frame)
+
+		rfr : compiler.pointer_sized = std.pointers.load_field(ctx, f_rfr)
+		need : machine.u1 = std.integer.is_not_equal(rfr, zero)
+		do_b : block = {
+			root : compiler.entity = std.pointers.load_field(ctx, f_root)
+			ret_ty : compiler.entity = std.pointers.load_field(ctx, f_rt)
+			ret_sz : compiler.pointer_sized = std.pointers.load_field(ctx, f_rsz)
+			ret_al : compiler.pointer_sized = std.pointers.load_field(ctx, f_ral)
+			ret_eb0 : compiler.pointer_sized = std.pointers.load_field(ctx, f_re0)
+			ret_eb1 : compiler.pointer_sized = std.pointers.load_field(ctx, f_re1)
+			ret_rk : compiler.pointer_sized = std.pointers.load_field(ctx, f_rrk)
+			ent_void : compiler.entity = compiler.entity_of(void)
+			ent_u64 : compiler.entity = compiler.entity_of(machine.u64)
+
+			ci : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+			ac_f : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+			argc : compiler.pointer_sized = compiler.field_of(ci, ac_f)
+			has_arg : machine.u1 = std.integer.is_greater(argc, zero)
+			arg_b : block = {
+				val : compiler.entity = compiler.builder.argument_at(stmt, zero)
+				is_empty : machine.u1 = std.integer.is_equal(ret_sz, zero)
+				emp_b : block = {
+					val_ty : compiler.entity = get_type_of(val)
+					has_vtd : machine.u1 = compiler.attributes.has(val_ty, compiler.attributes.core.id_type_definition)
+					vtd_chk : block = {
+						vtd : compiler.attributes.core.type_definition = compiler.attributes.get(val_ty, compiler.attributes.core.id_type_definition)
+						vsf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+						vbits : compiler.pointer_sized = compiler.field_of(vtd, vsf)
+						vz : machine.u1 = std.integer.is_equal(vbits, zero)
+						_ : _ = compiler.block_result(vz)
+					}
+					v_yes : block = {
+						t1 : machine.u1 = 1
+						_ : _ = compiler.block_result(t1)
+					}
+					v_empty : machine.u1 = std.if(has_vtd, vtd_chk, v_yes)
+					clr_b : block = {
+						_ : compiler.entity = compiler.builder.clear_arguments(stmt)
+						_ : _ = compiler.block_result(nothing)
+					}
+					keep_b : block = { _ : _ = compiler.block_result(nothing) }
+					_ : void = std.if(v_empty, clr_b, keep_b)
+					_ : _ = compiler.block_result(nothing)
+				}
+				non_emp_b : block = {
+					is_sret : machine.u1 = std.integer.is_equal(ret_rk, ret_sret)
+					sret_b : block = {
+						sret_p : compiler.entity = std.pointers.load_field(ctx, f_sret)
+						_ : compiler.entity = make_ptr_store(root, stmt, sret_p, val, ent_void)
+						_ : compiler.entity = compiler.builder.clear_arguments(stmt)
+						_ : compiler.entity = compiler.builder.append_argument(stmt, sret_p)
+						_ : _ = compiler.block_result(nothing)
+					}
+					nsret_b : block = {
+						is_x1 : machine.u1 = std.integer.is_equal(ret_rk, ret_x87)
+						is_x2 : machine.u1 = std.integer.is_equal(ret_rk, ret_complex_x87)
+						is_x87 : machine.u1 = std.logical_or(is_x1, is_x2)
+						x87_b : block = {
+							buf : compiler.entity = make_stack_alloc(root, stmt, ret_ty, ret_al)
+							_ : compiler.entity = make_ptr_store(root, stmt, buf, val, ent_void)
+							ent_push1 : compiler.entity = compiler.entity_of(x64_wide.push_x87_return)
+							ent_push2 : compiler.entity = compiler.entity_of(x64_wide.push_complex_x87_return)
+							push_fn : compiler.entity = pick_entity(is_x2, ent_push2, ent_push1)
+							pc : compiler.entity = compiler.builder.create_call(root, stmt, ent_void, push_fn)
+							_ : compiler.entity = compiler.builder.append_argument(pc, buf)
+							_ : compiler.entity = compiler.builder.clear_arguments(stmt)
+							_ : _ = compiler.block_result(nothing)
+						}
+						regs_b : block = {
+							has_e1 : machine.u1 = std.integer.is_not_equal(ret_eb1, cls_none)
+							over8 : machine.u1 = std.integer.is_greater(ret_sz, eight)
+							words : compiler.pointer_sized = pick_word(over8, two, one)
+							buf_ty : compiler.entity = compiler.builder.array_type(ent_u64, words)
+							buf : compiler.entity = make_stack_alloc(root, stmt, buf_ty, ret_al)
+							_ : compiler.entity = make_ptr_store(root, stmt, buf, val, ent_void)
+							e0_bytes : compiler.pointer_sized = pick_word(over8, eight, ret_sz)
+							t0 : compiler.entity = eb_scalar_type(ret_eb0, e0_bytes)
+							v0 : compiler.entity = make_ptr_load(root, stmt, buf, t0)
+							do_e1 : block = {
+								e1_bytes : compiler.pointer_sized = std.integer.subtract(ret_sz, eight)
+								t1 : compiler.entity = eb_scalar_type(ret_eb1, e1_bytes)
+								b1 : compiler.entity = make_ptr_offset_const(root, stmt, buf, eight)
+								v1 : compiler.entity = make_ptr_load(root, stmt, b1, t1)
+								e0_sse : machine.u1 = std.integer.is_equal(ret_eb0, cls_sse)
+								e1_sse : machine.u1 = std.integer.is_equal(ret_eb1, cls_sse)
+								small4 : machine.u1 = std.integer.is_less_equal(e1_bytes, four)
+								s_rdx : compiler.entity = compiler.entity_of(abi_sysv.set_ret_rdx)
+								s_rax : compiler.entity = compiler.entity_of(abi_sysv.set_ret_rax)
+								s_x1_64 : compiler.entity = compiler.entity_of(abi_sysv.set_ret_xmm1_f64)
+								s_x1_32 : compiler.entity = compiler.entity_of(abi_sysv.set_ret_xmm1_f32)
+								s_x0_64 : compiler.entity = compiler.entity_of(abi_sysv.set_ret_xmm0_f64)
+								s_x0_32 : compiler.entity = compiler.entity_of(abi_sysv.set_ret_xmm0_f32)
+								x1_fn : compiler.entity = pick_entity(small4, s_x1_32, s_x1_64)
+								x0_fn : compiler.entity = pick_entity(small4, s_x0_32, s_x0_64)
+								sse_fn : compiler.entity = pick_entity(e0_sse, x1_fn, x0_fn)
+								int_fn : compiler.entity = pick_entity(e0_sse, s_rax, s_rdx)
+								set_fn : compiler.entity = pick_entity(e1_sse, sse_fn, int_fn)
+								sc : compiler.entity = compiler.builder.create_call(root, stmt, ent_void, set_fn)
+								_ : compiler.entity = compiler.builder.append_argument(sc, v1)
+								_ : _ = compiler.block_result(nothing)
+							}
+							no_e1 : block = { _ : _ = compiler.block_result(nothing) }
+							_ : void = std.if(has_e1, do_e1, no_e1)
+							_ : compiler.entity = compiler.builder.clear_arguments(stmt)
+							_ : compiler.entity = compiler.builder.append_argument(stmt, v0)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(is_x87, x87_b, regs_b)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_sret, sret_b, nsret_b)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_empty, emp_b, non_emp_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			no_arg : block = { _ : _ = compiler.block_result(nothing) }
+			_ : void = std.if(has_arg, arg_b, no_arg)
+			_ : _ = compiler.block_result(nothing)
+		}
+		nop_b : block = { _ : _ = compiler.block_result(nothing) }
+		_ : void = std.if(need, do_b, nop_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// --- `std.variadic.*` lowering to pure flat DOIR IR ----------------------
+
+	emit_va_reg_eb_copy : (root: compiler.entity, before: compiler.entity, ap: compiler.entity, dst_buf: compiler.entity, chunk_off: compiler.pointer_sized, eb_cls: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		sixteen : compiler.pointer_sized = 16
+		ent_u32 : compiler.entity = compiler.entity_of(machine.u32)
+		ent_u64 : compiler.entity = compiler.entity_of(machine.u64)
+		ent_pd : compiler.entity = compiler.entity_of(machine.pointer_difference)
+		ent_bp : compiler.entity = compiler.entity_of(compiler.byte_pointer)
+		ent_widen : compiler.entity = compiler.entity_of(std.numbers.widen)
+		ent_re : compiler.entity = compiler.entity_of(std.reinterpret_bits)
+		ent_off : compiler.entity = compiler.entity_of(std.pointers.offset)
+		ent_add : compiler.entity = compiler.entity_of(std.integer.add)
+
+		is_sse : machine.u1 = std.integer.is_equal(eb_cls, cls_sse)
+		off_field : compiler.pointer_sized = pick_word(is_sse, four, zero)
+		step_val : compiler.pointer_sized = pick_word(is_sse, sixteen, eight)
+		p_off : compiler.entity = make_ptr_offset_const(root, before, ap, off_field)
+		cur_off : compiler.entity = make_ptr_load(root, before, p_off, ent_u32)
+		p_rsa : compiler.entity = make_ptr_offset_const(root, before, ap, sixteen)
+		rsa : compiler.entity = make_ptr_load(root, before, p_rsa, ent_bp)
+		off_u64 : compiler.entity = compiler.builder.create_call(root, before, ent_u64, ent_widen)
+		_ : compiler.entity = compiler.builder.append_argument(off_u64, cur_off)
+		off_i64 : compiler.entity = compiler.builder.create_call(root, before, ent_pd, ent_re)
+		_ : compiler.entity = compiler.builder.append_argument(off_i64, off_u64)
+		src_p : compiler.entity = compiler.builder.create_call(root, before, ent_bp, ent_off)
+		_ : compiler.entity = compiler.builder.append_argument(src_p, rsa)
+		_ : compiler.entity = compiler.builder.append_argument(src_p, off_i64)
+		word_v : compiler.entity = make_ptr_load(root, before, src_p, ent_u64)
+		dst_p : compiler.entity = make_ptr_offset_const(root, before, dst_buf, chunk_off)
+		_ : compiler.entity = make_ptr_store(root, before, dst_p, word_v, ent_u64)
+		step_rt : compiler.entity = make_rt_int(root, before, ent_u32, step_val)
+		nxt_off : compiler.entity = compiler.builder.create_call(root, before, ent_u32, ent_add)
+		_ : compiler.entity = compiler.builder.append_argument(nxt_off, cur_off)
+		_ : compiler.entity = compiler.builder.append_argument(nxt_off, step_rt)
+		_ : compiler.entity = make_ptr_store(root, before, p_off, nxt_off, ent_u32)
+		_ : _ = compiler.return(nothing)
+	}
+
+	lower_variadic_stmt : (ctx: ctx_ptr, stmt: compiler.entity, va_kind: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		sixteen : compiler.pointer_sized = 16
+		%40 : compiler.pointer_sized = 40
+		%48 : compiler.pointer_sized = 48
+		%160 : compiler.pointer_sized = 160
+		%176 : compiler.pointer_sized = 176
+		pk_vec : compiler.pointer_sized = 3
+		f_root : compiler.entity = compiler.entity_of(fn_ctx_t.root)
+		f_vasave : compiler.entity = compiler.entity_of(fn_ctx_t.va_save_buf)
+		f_vgp : compiler.entity = compiler.entity_of(fn_ctx_t.va_gp_init)
+		f_vfp : compiler.entity = compiler.entity_of(fn_ctx_t.va_fp_init)
+		f_vov : compiler.entity = compiler.entity_of(fn_ctx_t.va_overflow_bytes)
+
+		root : compiler.entity = std.pointers.load_field(ctx, f_root)
+		ent_void : compiler.entity = compiler.entity_of(void)
+		ent_u1 : compiler.entity = compiler.entity_of(machine.u1)
+		ent_u32 : compiler.entity = compiler.entity_of(machine.u32)
+		ent_u64 : compiler.entity = compiler.entity_of(machine.u64)
+		ent_f64 : compiler.entity = compiler.entity_of(machine.f64)
+		ent_pd : compiler.entity = compiler.entity_of(machine.pointer_difference)
+		ent_bp : compiler.entity = compiler.entity_of(compiler.byte_pointer)
+		ent_lbl : compiler.entity = compiler.entity_of(std.place_label)
+		ent_jmp : compiler.entity = compiler.entity_of(std.jump_to)
+		ent_jif : compiler.entity = compiler.entity_of(std.jump_to_if)
+		ent_gt : compiler.entity = compiler.entity_of(std.integer.is_greater)
+		ent_add : compiler.entity = compiler.entity_of(std.integer.add)
+		ent_widen : compiler.entity = compiler.entity_of(std.numbers.widen)
+		ent_re : compiler.entity = compiler.entity_of(std.reinterpret_bits)
+		ent_off : compiler.entity = compiler.entity_of(std.pointers.offset)
+		ent_fcvt : compiler.entity = compiler.entity_of(std.numbers.float_convert)
+
+		// `std.variadic.start(ap)`: initialize `gp_offset`, `fp_offset`, `overflow_arg_area`, `reg_save_area`.
+		is_start : machine.u1 = std.integer.is_equal(va_kind, one)
+		start_b : block = {
+			ap : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			gp_init : compiler.pointer_sized = std.pointers.load_field(ctx, f_vgp)
+			fp_init : compiler.pointer_sized = std.pointers.load_field(ctx, f_vfp)
+			ovf_b : compiler.pointer_sized = std.pointers.load_field(ctx, f_vov)
+			va_save : compiler.entity = std.pointers.load_field(ctx, f_vasave)
+			gp_rt : compiler.entity = make_rt_int(root, stmt, ent_u32, gp_init)
+			fp_rt : compiler.entity = make_rt_int(root, stmt, ent_u32, fp_init)
+			ovf_p : compiler.entity = make_stack_arg_ptr(root, stmt, ovf_b)
+			_ : compiler.entity = make_ptr_store(root, stmt, ap, gp_rt, ent_u32)
+			p4 : compiler.entity = make_ptr_offset_const(root, stmt, ap, four)
+			_ : compiler.entity = make_ptr_store(root, stmt, p4, fp_rt, ent_u32)
+			p8 : compiler.entity = make_ptr_offset_const(root, stmt, ap, eight)
+			_ : compiler.entity = make_ptr_store(root, stmt, p8, ovf_p, ent_bp)
+			p16 : compiler.entity = make_ptr_offset_const(root, stmt, ap, sixteen)
+			_ : compiler.entity = make_ptr_store(root, stmt, p16, va_save, ent_bp)
+			_ : machine.u1 = compiler.builder.remove_statement(root, stmt)
+			_ : _ = compiler.block_result(nothing)
+		}
+		nstart_b : block = {
+			// `std.variadic.copy(dst, src)`: copy 24 bytes (3 u64 words).
+			is_copy : machine.u1 = std.integer.is_equal(va_kind, two)
+			copy_b : block = {
+				dst : compiler.entity = compiler.builder.argument_at(stmt, zero)
+				src : compiler.entity = compiler.builder.argument_at(stmt, one)
+				w0 : compiler.entity = make_ptr_load(root, stmt, src, ent_u64)
+				_ : compiler.entity = make_ptr_store(root, stmt, dst, w0, ent_u64)
+				s8 : compiler.entity = make_ptr_offset_const(root, stmt, src, eight)
+				d8 : compiler.entity = make_ptr_offset_const(root, stmt, dst, eight)
+				w1 : compiler.entity = make_ptr_load(root, stmt, s8, ent_u64)
+				_ : compiler.entity = make_ptr_store(root, stmt, d8, w1, ent_u64)
+				s16 : compiler.entity = make_ptr_offset_const(root, stmt, src, sixteen)
+				d16 : compiler.entity = make_ptr_offset_const(root, stmt, dst, sixteen)
+				w2 : compiler.entity = make_ptr_load(root, stmt, s16, ent_u64)
+				_ : compiler.entity = make_ptr_store(root, stmt, d16, w2, ent_u64)
+				_ : machine.u1 = compiler.builder.remove_statement(root, stmt)
+				_ : _ = compiler.block_result(nothing)
+			}
+			ncopy_b : block = {
+				// `std.variadic.arg(ap)` -> `T`.
+				is_arg : machine.u1 = std.integer.is_equal(va_kind, three)
+				arg_b : block = {
+					ap : compiler.entity = compiler.builder.argument_at(stmt, zero)
+					arg_ty : compiler.entity = get_type_of(stmt)
+					cls : cls_ptr = std.stack.allocate(cls_info_t)
+					_ : void = classify_type(arg_ty, cls)
+					f_csz : compiler.entity = compiler.entity_of(cls_info_t.size_bytes)
+					f_cal : compiler.entity = compiler.entity_of(cls_info_t.align_bytes)
+					f_ce0 : compiler.entity = compiler.entity_of(cls_info_t.eb0)
+					f_ce1 : compiler.entity = compiler.entity_of(cls_info_t.eb1)
+					f_cfr : compiler.entity = compiler.entity_of(cls_info_t.is_frame)
+					asz : compiler.pointer_sized = std.pointers.load_field(cls, f_csz)
+					aal : compiler.pointer_sized = std.pointers.load_field(cls, f_cal)
+					ae0 : compiler.pointer_sized = std.pointers.load_field(cls, f_ce0)
+					ae1 : compiler.pointer_sized = std.pointers.load_field(cls, f_ce1)
+					afr : compiler.pointer_sized = std.pointers.load_field(cls, f_cfr)
+					is_fr : machine.u1 = std.integer.is_not_equal(afr, zero)
+
+					// Scalar / pointer / SIMD vector `va_arg`:
+					scalar_va : block = {
+						is_x : machine.u1 = is_sse_scalar_or_vec(arg_ty)
+						off_field : compiler.pointer_sized = pick_word(is_x, four, zero)
+						max_off : compiler.pointer_sized = pick_word(is_x, %160, %40)
+						reg_step : compiler.pointer_sized = pick_word(is_x, sixteen, eight)
+						pk : compiler.pointer_sized = get_ptr_kind(arg_ty)
+						is_v : machine.u1 = std.integer.is_equal(pk, pk_vec)
+						gt8 : machine.u1 = std.integer.is_greater(asz, eight)
+						wide_v : machine.u1 = std.logical_and(is_v, gt8)
+						ovf_al : compiler.pointer_sized = pick_word(wide_v, sixteen, eight)
+						ovf_step : compiler.pointer_sized = pick_word(wide_v, sixteen, eight)
+
+						slot_p : compiler.entity = make_stack_alloc(root, stmt, ent_bp, eight)
+						lbl_ovf : compiler.entity = compiler.builder.create_call(root, stmt, ent_void, ent_lbl)
+						lbl_done : compiler.entity = compiler.builder.create_call(root, stmt, ent_void, ent_lbl)
+						// Insert check & reg path before `lbl_ovf`.
+						p_off : compiler.entity = make_ptr_offset_const(root, lbl_ovf, ap, off_field)
+						cur_off : compiler.entity = make_ptr_load(root, lbl_ovf, p_off, ent_u32)
+						max_rt : compiler.entity = make_rt_int(root, lbl_ovf, ent_u32, max_off)
+						too_big : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_u1, ent_gt)
+						_ : compiler.entity = compiler.builder.append_argument(too_big, cur_off)
+						_ : compiler.entity = compiler.builder.append_argument(too_big, max_rt)
+						j_ovf : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_void, ent_jif)
+						_ : compiler.entity = compiler.builder.append_argument(j_ovf, too_big)
+						_ : compiler.entity = compiler.builder.append_argument(j_ovf, lbl_ovf)
+						p_rsa : compiler.entity = make_ptr_offset_const(root, lbl_ovf, ap, sixteen)
+						rsa : compiler.entity = make_ptr_load(root, lbl_ovf, p_rsa, ent_bp)
+						off_u64 : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_u64, ent_widen)
+						_ : compiler.entity = compiler.builder.append_argument(off_u64, cur_off)
+						off_i64 : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_pd, ent_re)
+						_ : compiler.entity = compiler.builder.append_argument(off_i64, off_u64)
+						el_reg : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_bp, ent_off)
+						_ : compiler.entity = compiler.builder.append_argument(el_reg, rsa)
+						_ : compiler.entity = compiler.builder.append_argument(el_reg, off_i64)
+						_ : compiler.entity = make_ptr_store(root, lbl_ovf, slot_p, el_reg, ent_bp)
+						step_rt : compiler.entity = make_rt_int(root, lbl_ovf, ent_u32, reg_step)
+						nxt_off : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_u32, ent_add)
+						_ : compiler.entity = compiler.builder.append_argument(nxt_off, cur_off)
+						_ : compiler.entity = compiler.builder.append_argument(nxt_off, step_rt)
+						_ : compiler.entity = make_ptr_store(root, lbl_ovf, p_off, nxt_off, ent_u32)
+						j_done : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_void, ent_jmp)
+						_ : compiler.entity = compiler.builder.append_argument(j_done, lbl_done)
+						// Insert overflow path between `lbl_ovf` and `lbl_done`.
+						p_ovf : compiler.entity = make_ptr_offset_const(root, lbl_done, ap, eight)
+						ov0 : compiler.entity = make_ptr_load(root, lbl_done, p_ovf, ent_bp)
+						ov_al : compiler.entity = make_align_ptr(root, lbl_done, ov0, ovf_al)
+						_ : compiler.entity = make_ptr_store(root, lbl_done, slot_p, ov_al, ent_bp)
+						ov_nxt : compiler.entity = make_ptr_offset_const(root, lbl_done, ov_al, ovf_step)
+						_ : compiler.entity = make_ptr_store(root, lbl_done, p_ovf, ov_nxt, ent_bp)
+						// Load value after `lbl_done` (before `stmt`).
+						src_p : compiler.entity = make_ptr_load(root, stmt, slot_p, ent_bp)
+						is_f32 : machine.u1 = is_scalar_f32(arg_ty)
+						ld_f32_b : block = {
+							d_v : compiler.entity = make_ptr_load(root, stmt, src_p, ent_f64)
+							f_v : compiler.entity = compiler.builder.create_call(root, stmt, arg_ty, ent_fcvt)
+							_ : compiler.entity = compiler.builder.append_argument(f_v, d_v)
+							_ : _ = compiler.block_result(f_v)
+						}
+						ld_norm_b : block = {
+							lv : compiler.entity = make_ptr_load(root, stmt, src_p, arg_ty)
+							_ : _ = compiler.block_result(lv)
+						}
+						res_v : compiler.entity = std.if(is_f32, ld_f32_b, ld_norm_b)
+						_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, res_v)
+						_ : machine.u1 = compiler.builder.remove_statement(root, stmt)
+						_ : _ = compiler.block_result(nothing)
+					}
+
+					// Frame-backed aggregate / wide-scalar `va_arg`:
+					frame_va : block = {
+						is_empty : machine.u1 = std.integer.is_equal(asz, zero)
+						emp_va : block = {
+							_ : machine.u1 = compiler.builder.remove_statement(root, stmt)
+							_ : _ = compiler.block_result(nothing)
+						}
+						non_emp_va : block = {
+							padded : compiler.pointer_sized = align_up(asz, eight)
+							is_mem : machine.u1 = std.integer.is_equal(ae0, cls_mem)
+							mem_va : block = {
+								p_ovf : compiler.entity = make_ptr_offset_const(root, stmt, ap, eight)
+								ov0 : compiler.entity = make_ptr_load(root, stmt, p_ovf, ent_bp)
+								ov_al : compiler.entity = make_align_ptr(root, stmt, ov0, aal)
+								ov_nxt : compiler.entity = make_ptr_offset_const(root, stmt, ov_al, padded)
+								_ : compiler.entity = make_ptr_store(root, stmt, p_ovf, ov_nxt, ent_bp)
+								res_v : compiler.entity = make_ptr_load(root, stmt, ov_al, arg_ty)
+								_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, res_v)
+								_ : machine.u1 = compiler.builder.remove_statement(root, stmt)
+								_ : _ = compiler.block_result(nothing)
+							}
+							reg_va : block = {
+								has_e1 : machine.u1 = std.integer.is_not_equal(ae1, cls_none)
+								over8_va : machine.u1 = std.integer.is_greater(asz, eight)
+								words : compiler.pointer_sized = pick_word(over8_va, two, one)
+								buf_ty : compiler.entity = compiler.builder.array_type(ent_u64, words)
+								dst : compiler.entity = make_stack_alloc(root, stmt, buf_ty, aal)
+								e0_int : machine.u1 = std.integer.is_equal(ae0, cls_int)
+								e0_sse : machine.u1 = std.integer.is_equal(ae0, cls_sse)
+								e1_int : machine.u1 = std.integer.is_equal(ae1, cls_int)
+								e1_sse : machine.u1 = std.integer.is_equal(ae1, cls_sse)
+								gp0 : compiler.pointer_sized = pick_word(e0_int, eight, zero)
+								gp1 : compiler.pointer_sized = pick_word(e1_int, eight, zero)
+								need_gp : compiler.pointer_sized = std.integer.add(gp0, gp1)
+								fp0 : compiler.pointer_sized = pick_word(e0_sse, sixteen, zero)
+								fp1 : compiler.pointer_sized = pick_word(e1_sse, sixteen, zero)
+								need_fp : compiler.pointer_sized = std.integer.add(fp0, fp1)
+
+								lbl_ovf : compiler.entity = compiler.builder.create_call(root, stmt, ent_void, ent_lbl)
+								lbl_done : compiler.entity = compiler.builder.create_call(root, stmt, ent_void, ent_lbl)
+								// Bounds checks before `lbl_ovf`.
+								has_gp : machine.u1 = std.integer.is_greater(need_gp, zero)
+								chk_gp_b : block = {
+									max_gp : compiler.pointer_sized = std.integer.subtract(%48, need_gp)
+									cur_gp : compiler.entity = make_ptr_load(root, lbl_ovf, ap, ent_u32)
+									lim_rt : compiler.entity = make_rt_int(root, lbl_ovf, ent_u32, max_gp)
+									over : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_u1, ent_gt)
+									_ : compiler.entity = compiler.builder.append_argument(over, cur_gp)
+									_ : compiler.entity = compiler.builder.append_argument(over, lim_rt)
+									jo : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_void, ent_jif)
+									_ : compiler.entity = compiler.builder.append_argument(jo, over)
+									_ : compiler.entity = compiler.builder.append_argument(jo, lbl_ovf)
+									_ : _ = compiler.block_result(nothing)
+								}
+								nop_va : block = { _ : _ = compiler.block_result(nothing) }
+								_ : void = std.if(has_gp, chk_gp_b, nop_va)
+								has_fp : machine.u1 = std.integer.is_greater(need_fp, zero)
+								chk_fp_b : block = {
+									max_fp : compiler.pointer_sized = std.integer.subtract(%176, need_fp)
+									p_fp : compiler.entity = make_ptr_offset_const(root, lbl_ovf, ap, four)
+									cur_fp : compiler.entity = make_ptr_load(root, lbl_ovf, p_fp, ent_u32)
+									lim_rt : compiler.entity = make_rt_int(root, lbl_ovf, ent_u32, max_fp)
+									over : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_u1, ent_gt)
+									_ : compiler.entity = compiler.builder.append_argument(over, cur_fp)
+									_ : compiler.entity = compiler.builder.append_argument(over, lim_rt)
+									jo : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_void, ent_jif)
+									_ : compiler.entity = compiler.builder.append_argument(jo, over)
+									_ : compiler.entity = compiler.builder.append_argument(jo, lbl_ovf)
+									_ : _ = compiler.block_result(nothing)
+								}
+								_ : void = std.if(has_fp, chk_fp_b, nop_va)
+								// Register-save-area path: copy eightbytes into `dst`.
+								_ : void = emit_va_reg_eb_copy(root, lbl_ovf, ap, dst, zero, ae0)
+								cp_e1_b : block = {
+									_ : void = emit_va_reg_eb_copy(root, lbl_ovf, ap, dst, eight, ae1)
+									_ : _ = compiler.block_result(nothing)
+								}
+								_ : void = std.if(has_e1, cp_e1_b, nop_va)
+								jd : compiler.entity = compiler.builder.create_call(root, lbl_ovf, ent_void, ent_jmp)
+								_ : compiler.entity = compiler.builder.append_argument(jd, lbl_done)
+								// Overflow path: copy exact `arg_ty` from `overflow_arg_area` into `dst`.
+								p_ovf : compiler.entity = make_ptr_offset_const(root, lbl_done, ap, eight)
+								ov0 : compiler.entity = make_ptr_load(root, lbl_done, p_ovf, ent_bp)
+								ov_al : compiler.entity = make_align_ptr(root, lbl_done, ov0, aal)
+								ov_nxt : compiler.entity = make_ptr_offset_const(root, lbl_done, ov_al, padded)
+								_ : compiler.entity = make_ptr_store(root, lbl_done, p_ovf, ov_nxt, ent_bp)
+								tmp_v : compiler.entity = make_ptr_load(root, lbl_done, ov_al, arg_ty)
+								_ : compiler.entity = make_ptr_store(root, lbl_done, dst, tmp_v, ent_void)
+								// Joined load after `lbl_done`.
+								res_v : compiler.entity = make_ptr_load(root, stmt, dst, arg_ty)
+								_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, res_v)
+								_ : machine.u1 = compiler.builder.remove_statement(root, stmt)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(is_mem, mem_va, reg_va)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(is_empty, emp_va, non_emp_va)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_fr, frame_va, scalar_va)
+					_ : _ = compiler.block_result(nothing)
+				}
+				// `std.variadic.end(ap)`: no-op on System V AMD64.
+				end_b : block = {
+					_ : machine.u1 = compiler.builder.remove_statement(root, stmt)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_arg, arg_b, end_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is_copy, copy_b, ncopy_b)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(is_start, start_b, nstart_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// --- call site lowering (arguments, alignment, returns, strict `tail`) ---
+
+	// Appends `words` `u64` loads from `buf` to `stk_arr`, aligning the stack slot offset to `align_bytes` when `align_bytes > 8`.
+	append_buf_stack_words : (root: compiler.entity, before: compiler.entity, buf: compiler.entity, words: compiler.pointer_sized, align_bytes: compiler.pointer_sized, stk_arr: ent_vec_ptr, stk_len: word_ptr, zero_c: ent_ptr) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		three : compiler.pointer_sized = 3
+		eight : compiler.pointer_sized = 8
+		ent_u64 : compiler.entity = compiler.entity_of(machine.u64)
+		need_al : machine.u1 = std.integer.is_greater(align_bytes, eight)
+		al_b : block = {
+			align_words : compiler.pointer_sized = std.integer.shift_right(align_bytes, three)
+			cur_n : compiler.pointer_sized = std.pointers.load(stk_len)
+			target_n : compiler.pointer_sized = align_up(cur_n, align_words)
+			p_cond : block = {
+				n : compiler.pointer_sized = std.pointers.load(stk_len)
+				more : machine.u1 = std.integer.is_less(n, target_n)
+				_ : _ = compiler.block_result(more)
+			}
+			p_step : block = {
+				z_use : compiler.entity = ensure_zero_u64(root, before, zero_c)
+				_ : void = ent_push(stk_arr, stk_len, z_use)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.while(p_cond, p_step)
+			_ : _ = compiler.block_result(nothing)
+		}
+		no_al : block = { _ : _ = compiler.block_result(nothing) }
+		_ : void = std.if(need_al, al_b, no_al)
+
+		wi_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(wi_c, zero)
+		w_cond : block = {
+			w : compiler.pointer_sized = std.pointers.load(wi_c)
+			more : machine.u1 = std.integer.is_less(w, words)
+			_ : _ = compiler.block_result(more)
+		}
+		w_step : block = {
+			w : compiler.pointer_sized = std.pointers.load(wi_c)
+			off : compiler.pointer_sized = std.integer.multiply(w, eight)
+			wp : compiler.entity = make_ptr_offset_const(root, before, buf, off)
+			wv : compiler.entity = make_ptr_load(root, before, wp, ent_u64)
+			_ : void = ent_push(stk_arr, stk_len, wv)
+			nw : compiler.pointer_sized = std.integer.add(w, one)
+			_ : compiler.pointer_sized = std.pointers.store(wi_c, nw)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.while(w_cond, w_step)
+		_ : _ = compiler.return(nothing)
+	}
+
+	append_ent_list : (stmt: compiler.entity, arr: ent_vec_ptr, count: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		k_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(k_c, zero)
+		cond_b : block = {
+			k : compiler.pointer_sized = std.pointers.load(k_c)
+			m : machine.u1 = std.integer.is_less(k, count)
+			_ : _ = compiler.block_result(m)
+		}
+		step_b : block = {
+			k : compiler.pointer_sized = std.pointers.load(k_c)
+			el : compiler.entity = ent_at(arr, k)
+			_ : compiler.entity = compiler.builder.append_argument(stmt, el)
+			nk : compiler.pointer_sized = std.integer.add(k, one)
+			_ : compiler.pointer_sized = std.pointers.store(k_c, nk)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	lower_call_stmt : (ctx: ctx_ptr, stmt: compiler.entity, after_stmt: compiler.entity, callee: compiler.entity) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		six : compiler.pointer_sized = 6
+		seven : compiler.pointer_sized = 7
+		eight : compiler.pointer_sized = 8
+		sixteen : compiler.pointer_sized = 16
+		pk_fnp : compiler.pointer_sized = 2
+		pk_vec : compiler.pointer_sized = 3
+		sev_err : compiler.byte = 2
+		f_root : compiler.entity = compiler.entity_of(fn_ctx_t.root)
+		f_rrk : compiler.entity = compiler.entity_of(fn_ctx_t.ret_kind)
+		root : compiler.entity = std.pointers.load_field(ctx, f_root)
+
+		// Distinguish direct calls, indirect function-pointer calls, and intrinsics/emitters.
+		callee_ty : compiler.entity = get_type_of(callee)
+		pk : compiler.pointer_sized = get_ptr_kind(callee_ty)
+		is_ind : machine.u1 = std.integer.is_equal(pk, pk_fnp)
+		not_ind : machine.u1 = std.logical_not(is_ind)
+		is_int : machine.u1 = is_intrinsic_callee(callee)
+		skip_int : machine.u1 = std.logical_and(not_ind, is_int)
+
+		// Respect per-callee / per-function-pointer `ABI-Override`.
+		ind_fn_ty : compiler.entity = get_ptr_pointee(callee_ty)
+		abi_target : compiler.entity = pick_entity(is_ind, ind_fn_ty, callee)
+		has_custom_abi : machine.u1 = compiler.attributes.has_effective(abi_target, compiler.attributes.core.id_abi)
+		skip_all : machine.u1 = std.logical_or(skip_int, has_custom_abi)
+		do_call : block = {
+			ent_void : compiler.entity = compiler.entity_of(void)
+			ent_u32 : compiler.entity = compiler.entity_of(machine.u32)
+			ent_u64 : compiler.entity = compiler.entity_of(machine.u64)
+			ent_re : compiler.entity = compiler.entity_of(std.reinterpret_bits)
+			ent_widen : compiler.entity = compiler.entity_of(std.numbers.widen)
+
+			ci : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+			ac_f : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+			argc : compiler.pointer_sized = compiler.field_of(ci, ac_f)
+			ret_ty : compiler.entity = get_type_of(stmt)
+			ret_cls : cls_ptr = std.stack.allocate(cls_info_t)
+			_ : void = classify_type(ret_ty, ret_cls)
+			f_csz : compiler.entity = compiler.entity_of(cls_info_t.size_bytes)
+			f_cal : compiler.entity = compiler.entity_of(cls_info_t.align_bytes)
+			f_ce0 : compiler.entity = compiler.entity_of(cls_info_t.eb0)
+			f_ce1 : compiler.entity = compiler.entity_of(cls_info_t.eb1)
+			f_crk : compiler.entity = compiler.entity_of(cls_info_t.ret_kind)
+			f_cfr : compiler.entity = compiler.entity_of(cls_info_t.is_frame)
+			f_cnt : compiler.entity = compiler.entity_of(cls_info_t.non_trivial)
+			ret_sz : compiler.pointer_sized = std.pointers.load_field(ret_cls, f_csz)
+			ret_al : compiler.pointer_sized = std.pointers.load_field(ret_cls, f_cal)
+			ret_e0 : compiler.pointer_sized = std.pointers.load_field(ret_cls, f_ce0)
+			ret_e1 : compiler.pointer_sized = std.pointers.load_field(ret_cls, f_ce1)
+			ret_rk : compiler.pointer_sized = std.pointers.load_field(ret_cls, f_crk)
+			ret_fr : compiler.pointer_sized = std.pointers.load_field(ret_cls, f_cfr)
+			ret_is_fr : machine.u1 = std.integer.is_not_equal(ret_fr, zero)
+
+			// Fast-path check: skip pure-scalar calls that fit within 6 GPR + 8 XMM registers and have scalar/void return.
+			need_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			init_n : compiler.pointer_sized = pick_word(ret_is_fr, one, zero)
+			_ : compiler.pointer_sized = std.pointers.store(need_c, init_n)
+			cg_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			cx_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			ci_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(cg_c, zero)
+			_ : compiler.pointer_sized = std.pointers.store(cx_c, zero)
+			_ : compiler.pointer_sized = std.pointers.store(ci_c, zero)
+			arg_cls : cls_ptr = std.stack.allocate(cls_info_t)
+			chk_c : block = {
+				i : compiler.pointer_sized = std.pointers.load(ci_c)
+				n : compiler.pointer_sized = std.pointers.load(need_c)
+				c0 : machine.u1 = std.integer.is_less(i, argc)
+				c1 : machine.u1 = std.integer.is_equal(n, zero)
+				go : machine.u1 = std.logical_and(c0, c1)
+				_ : _ = compiler.block_result(go)
+			}
+			chk_s : block = {
+				i : compiler.pointer_sized = std.pointers.load(ci_c)
+				a : compiler.entity = compiler.builder.argument_at(stmt, i)
+				at : compiler.entity = get_type_of(a)
+				_ : void = classify_type(at, arg_cls)
+				afr : compiler.pointer_sized = std.pointers.load_field(arg_cls, f_cfr)
+				is_f : machine.u1 = std.integer.is_not_equal(afr, zero)
+				is_x : machine.u1 = is_sse_scalar_or_vec(at)
+				g : compiler.pointer_sized = std.pointers.load(cg_c)
+				x : compiler.pointer_sized = std.pointers.load(cx_c)
+				g_inc : compiler.pointer_sized = pick_word(is_x, zero, one)
+				x_inc : compiler.pointer_sized = pick_word(is_x, one, zero)
+				ng : compiler.pointer_sized = std.integer.add(g, g_inc)
+				nx : compiler.pointer_sized = std.integer.add(x, x_inc)
+				_ : compiler.pointer_sized = std.pointers.store(cg_c, ng)
+				_ : compiler.pointer_sized = std.pointers.store(cx_c, nx)
+				ov_g : machine.u1 = std.integer.is_greater(ng, six)
+				ov_x : machine.u1 = std.integer.is_greater(nx, eight)
+				ov_any : machine.u1 = std.logical_or(ov_g, ov_x)
+				hit : machine.u1 = std.logical_or(is_f, ov_any)
+				hit_w : compiler.pointer_sized = pick_word(hit, one, zero)
+				_ : compiler.pointer_sized = std.pointers.store(need_c, hit_w)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(ci_c, ni)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.while(chk_c, chk_s)
+
+			need_w : compiler.pointer_sized = std.pointers.load(need_c)
+			need_rw : machine.u1 = std.integer.is_not_equal(need_w, zero)
+			rw_b : block = {
+				is_tail : machine.u1 = has_flag(stmt, compiler.attributes.flag_bits.tail_flag)
+				// Snapshot original call arguments before mutating `stmt`.
+				orig_args : ent_vec_ptr = std.stack.allocate(ent_vec_t)
+				_ : void = ent_vec_init(orig_args)
+				si_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(si_c, zero)
+				sc_b : block = {
+					i : compiler.pointer_sized = std.pointers.load(si_c)
+					m : machine.u1 = std.integer.is_less(i, argc)
+					_ : _ = compiler.block_result(m)
+				}
+				ss_b : block = {
+					i : compiler.pointer_sized = std.pointers.load(si_c)
+					a : compiler.entity = compiler.builder.argument_at(stmt, i)
+					_ : void = ent_set(orig_args, i, a)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(si_c, ni)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.while(sc_b, ss_b)
+
+				gpr_arr : ent_vec_ptr = std.stack.allocate(ent_vec_t)
+				xmm_arr : ent_vec_ptr = std.stack.allocate(ent_vec_t)
+				stk_arr : ent_vec_ptr = std.stack.allocate(ent_vec_t)
+				_ : void = ent_vec_init(gpr_arr)
+				_ : void = ent_vec_init(xmm_arr)
+				_ : void = ent_vec_init(stk_arr)
+				gpr_len : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				xmm_len : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				stk_len : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				zero_c : ent_ptr = std.stack.allocate(compiler.entity)
+				has_byval_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(gpr_len, zero)
+				_ : compiler.pointer_sized = std.pointers.store(xmm_len, zero)
+				_ : compiler.pointer_sized = std.pointers.store(stk_len, zero)
+				_ : compiler.entity = std.pointers.store(zero_c, compiler.invalid_entity)
+				_ : compiler.pointer_sized = std.pointers.store(has_byval_c, zero)
+
+				// Hidden `sret` destination pointer occupies GPR 0 (`rdi`), or GPR 1 after `this` when `CxxMemberFunction` + `cxx_member_sret_after_this != 0`.
+				sret_buf_c : ent_ptr = std.stack.allocate(compiler.entity)
+				_ : compiler.entity = std.pointers.store(sret_buf_c, compiler.invalid_entity)
+				u64_zero_c : compiler.u64 = 0
+				is_sret_call : machine.u1 = std.integer.is_equal(ret_rk, ret_sret)
+				csret_after_cfg : machine.u1 = std.integer.is_not_equal(machine.cxx_abi.cxx_member_sret_after_this, u64_zero_c)
+				cal_is_mem : machine.u1 = has_flag(abi_target, compiler.attributes.flag_bits.cxx_member_function_flag)
+				has_arg0 : machine.u1 = std.integer.is_greater(argc, zero)
+				cm0 : machine.u1 = std.logical_and(is_sret_call, csret_after_cfg)
+				cm1 : machine.u1 = std.logical_and(cal_is_mem, has_arg0)
+				call_sret_after : machine.u1 = std.logical_and(cm0, cm1)
+				not_call_sret_after : machine.u1 = std.logical_not(call_sret_after)
+				call_sret_first : machine.u1 = std.logical_and(is_sret_call, not_call_sret_after)
+				mk_sret_b : block = {
+					sb : compiler.entity = make_stack_alloc(root, stmt, ret_ty, ret_al)
+					_ : compiler.entity = std.pointers.store(sret_buf_c, sb)
+					_ : void = ent_push(gpr_arr, gpr_len, sb)
+					_ : _ = compiler.block_result(nothing)
+				}
+				mk_sret_after_b : block = {
+					a0 : compiler.entity = ent_at(orig_args, zero)
+					_ : void = ent_push(gpr_arr, gpr_len, a0)
+					sb : compiler.entity = make_stack_alloc(root, stmt, ret_ty, ret_al)
+					_ : compiler.entity = std.pointers.store(sret_buf_c, sb)
+					_ : void = ent_push(gpr_arr, gpr_len, sb)
+					_ : _ = compiler.block_result(nothing)
+				}
+				nop_c : block = { _ : _ = compiler.block_result(nothing) }
+				_ : void = std.if(call_sret_first, mk_sret_b, nop_c)
+				_ : void = std.if(call_sret_after, mk_sret_after_b, nop_c)
+
+				// Classify and lower each argument into `gpr_arr`, `xmm_arr`, or `stk_arr`.
+				ai_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				start_ai : compiler.pointer_sized = pick_word(call_sret_after, one, zero)
+				_ : compiler.pointer_sized = std.pointers.store(ai_c, start_ai)
+				ac_b : block = {
+					i : compiler.pointer_sized = std.pointers.load(ai_c)
+					m : machine.u1 = std.integer.is_less(i, argc)
+					_ : _ = compiler.block_result(m)
+				}
+				as_b : block = {
+					i : compiler.pointer_sized = std.pointers.load(ai_c)
+					arg : compiler.entity = ent_at(orig_args, i)
+					at : compiler.entity = get_type_of(arg)
+					_ : void = classify_type(at, arg_cls)
+					asz : compiler.pointer_sized = std.pointers.load_field(arg_cls, f_csz)
+					aal : compiler.pointer_sized = std.pointers.load_field(arg_cls, f_cal)
+					ae0 : compiler.pointer_sized = std.pointers.load_field(arg_cls, f_ce0)
+					ae1 : compiler.pointer_sized = std.pointers.load_field(arg_cls, f_ce1)
+					afr : compiler.pointer_sized = std.pointers.load_field(arg_cls, f_cfr)
+					ant : compiler.pointer_sized = std.pointers.load_field(arg_cls, f_cnt)
+					is_fr : machine.u1 = std.integer.is_not_equal(afr, zero)
+					is_nt : machine.u1 = std.integer.is_not_equal(ant, zero)
+					gn : compiler.pointer_sized = std.pointers.load(gpr_len)
+					xn : compiler.pointer_sized = std.pointers.load(xmm_len)
+
+					// Scalar / pointer / SIMD vector argument:
+					sc_arg_b : block = {
+						is_x : machine.u1 = is_sse_scalar_or_vec(at)
+						xmm_a : block = {
+							fits : machine.u1 = std.integer.is_less(xn, eight)
+							fit_a : block = {
+								_ : void = ent_push(xmm_arr, xmm_len, arg)
+								_ : _ = compiler.block_result(nothing)
+							}
+							ov_a : block = {
+								pk_a : compiler.pointer_sized = get_ptr_kind(at)
+								is_v : machine.u1 = std.integer.is_equal(pk_a, pk_vec)
+								gt8 : machine.u1 = std.integer.is_greater(asz, eight)
+								wide_v : machine.u1 = std.logical_and(is_v, gt8)
+								vec_ov : block = {
+									b_ty : compiler.entity = compiler.builder.array_type(ent_u64, two)
+									vbuf : compiler.entity = make_stack_alloc(root, stmt, b_ty, sixteen)
+									_ : compiler.entity = make_ptr_store(root, stmt, vbuf, arg, at)
+									_ : void = append_buf_stack_words(root, stmt, vbuf, two, sixteen, stk_arr, stk_len, zero_c)
+									_ : _ = compiler.block_result(nothing)
+								}
+								flt_ov : block = {
+									is_f32 : machine.u1 = is_scalar_f32(at)
+									f32_ov_b : block = {
+										r32 : compiler.entity = compiler.builder.create_call(root, stmt, ent_u32, ent_re)
+										_ : compiler.entity = compiler.builder.append_argument(r32, arg)
+										r64 : compiler.entity = compiler.builder.create_call(root, stmt, ent_u64, ent_widen)
+										_ : compiler.entity = compiler.builder.append_argument(r64, r32)
+										_ : _ = compiler.block_result(r64)
+									}
+									f64_ov_b : block = {
+										r64 : compiler.entity = compiler.builder.create_call(root, stmt, ent_u64, ent_re)
+										_ : compiler.entity = compiler.builder.append_argument(r64, arg)
+										_ : _ = compiler.block_result(r64)
+									}
+									w_u64 : compiler.entity = std.if(is_f32, f32_ov_b, f64_ov_b)
+									_ : void = ent_push(stk_arr, stk_len, w_u64)
+									_ : _ = compiler.block_result(nothing)
+								}
+								_ : void = std.if(wide_v, vec_ov, flt_ov)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(fits, fit_a, ov_a)
+							_ : _ = compiler.block_result(nothing)
+						}
+						gpr_a : block = {
+							fits : machine.u1 = std.integer.is_less(gn, six)
+							fit_a : block = {
+								_ : void = ent_push(gpr_arr, gpr_len, arg)
+								_ : _ = compiler.block_result(nothing)
+							}
+							ov_a : block = {
+								_ : void = ent_push(stk_arr, stk_len, arg)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(fits, fit_a, ov_a)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(is_x, xmm_a, gpr_a)
+						_ : _ = compiler.block_result(nothing)
+					}
+
+					// Frame-backed aggregate or wide-scalar argument:
+					fr_arg_b : block = {
+						nt_a : block = {
+							_ : compiler.pointer_sized = std.pointers.store(has_byval_c, one)
+							moved_slot : compiler.entity = unwrap_moved_load_slot(arg)
+							has_slot : machine.u1 = std.integer.is_not_equal(moved_slot, compiler.invalid_entity)
+							use_slot_b : block = { _ : _ = compiler.block_result(moved_slot) }
+							spill_slot_b : block = {
+								sp : compiler.entity = make_stack_alloc(root, stmt, at, aal)
+								_ : compiler.entity = make_ptr_store(root, stmt, sp, arg, ent_void)
+								_ : _ = compiler.block_result(sp)
+							}
+							tmp_p : compiler.entity = std.if(has_slot, use_slot_b, spill_slot_b)
+							fits : machine.u1 = std.integer.is_less(gn, six)
+							nt_push_g : block = {
+								_ : void = ent_push(gpr_arr, gpr_len, tmp_p)
+								_ : _ = compiler.block_result(nothing)
+							}
+							nt_push_s : block = {
+								_ : void = ent_push(stk_arr, stk_len, tmp_p)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(fits, nt_push_g, nt_push_s)
+							_ : _ = compiler.block_result(nothing)
+						}
+						rm_a : block = {
+							is_empty : machine.u1 = std.integer.is_equal(asz, zero)
+							emp_a : block = { _ : _ = compiler.block_result(nothing) }
+							nemp_a : block = {
+								e0_int : machine.u1 = std.integer.is_equal(ae0, cls_int)
+								e0_sse : machine.u1 = std.integer.is_equal(ae0, cls_sse)
+								e1_int : machine.u1 = std.integer.is_equal(ae1, cls_int)
+								e1_sse : machine.u1 = std.integer.is_equal(ae1, cls_sse)
+								g0 : compiler.pointer_sized = pick_word(e0_int, one, zero)
+								g1 : compiler.pointer_sized = pick_word(e1_int, one, zero)
+								x0 : compiler.pointer_sized = pick_word(e0_sse, one, zero)
+								x1 : compiler.pointer_sized = pick_word(e1_sse, one, zero)
+								need_g : compiler.pointer_sized = std.integer.add(g0, g1)
+								need_x : compiler.pointer_sized = std.integer.add(x0, x1)
+								not_mem : machine.u1 = std.integer.is_not_equal(ae0, cls_mem)
+								end_g : compiler.pointer_sized = std.integer.add(gn, need_g)
+								end_x : compiler.pointer_sized = std.integer.add(xn, need_x)
+								ok_g : machine.u1 = std.integer.is_less_equal(end_g, six)
+								ok_x : machine.u1 = std.integer.is_less_equal(end_x, eight)
+								ok_gx : machine.u1 = std.logical_and(ok_g, ok_x)
+								use_regs : machine.u1 = std.logical_and(not_mem, ok_gx)
+								sz_p7 : compiler.pointer_sized = std.integer.add(asz, seven)
+								words : compiler.pointer_sized = std.integer.shift_right(sz_p7, three)
+								buf_ty : compiler.entity = compiler.builder.array_type(ent_u64, words)
+								buf : compiler.entity = make_stack_alloc(root, stmt, buf_ty, aal)
+								_ : compiler.entity = make_ptr_store(root, stmt, buf, arg, ent_void)
+								reg_a : block = {
+									over8 : machine.u1 = std.integer.is_greater(asz, eight)
+									e0_b : compiler.pointer_sized = pick_word(over8, eight, asz)
+									t0 : compiler.entity = eb_scalar_type(ae0, e0_b)
+									v0 : compiler.entity = make_ptr_load(root, stmt, buf, t0)
+									p0_x : block = {
+										_ : void = ent_push(xmm_arr, xmm_len, v0)
+										_ : _ = compiler.block_result(nothing)
+									}
+									p0_g : block = {
+										_ : void = ent_push(gpr_arr, gpr_len, v0)
+										_ : _ = compiler.block_result(nothing)
+									}
+									_ : void = std.if(e0_sse, p0_x, p0_g)
+									has_e1 : machine.u1 = std.integer.is_not_equal(ae1, cls_none)
+									do_e1 : block = {
+										e1_b : compiler.pointer_sized = std.integer.subtract(asz, eight)
+										t1 : compiler.entity = eb_scalar_type(ae1, e1_b)
+										b1 : compiler.entity = make_ptr_offset_const(root, stmt, buf, eight)
+										v1 : compiler.entity = make_ptr_load(root, stmt, b1, t1)
+										p1_x : block = {
+											_ : void = ent_push(xmm_arr, xmm_len, v1)
+											_ : _ = compiler.block_result(nothing)
+										}
+										p1_g : block = {
+											_ : void = ent_push(gpr_arr, gpr_len, v1)
+											_ : _ = compiler.block_result(nothing)
+										}
+										_ : void = std.if(e1_sse, p1_x, p1_g)
+										_ : _ = compiler.block_result(nothing)
+									}
+									_ : void = std.if(has_e1, do_e1, nop_c)
+									_ : _ = compiler.block_result(nothing)
+								}
+								mem_a : block = {
+									_ : void = append_buf_stack_words(root, stmt, buf, words, aal, stk_arr, stk_len, zero_c)
+									_ : _ = compiler.block_result(nothing)
+								}
+								_ : void = std.if(use_regs, reg_a, mem_a)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(is_empty, emp_a, nemp_a)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(is_nt, nt_a, rm_a)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_fr, fr_arg_b, sc_arg_b)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(ai_c, ni)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.while(ac_b, as_b)
+
+				// Strict `B-Tail` check: reject explicit `tail` if stack words, indirect-byval, or frame-backed return post-processing is needed.
+				sn : compiler.pointer_sized = std.pointers.load(stk_len)
+				hbv : compiler.pointer_sized = std.pointers.load(has_byval_c)
+				caller_rk : compiler.pointer_sized = std.pointers.load_field(ctx, f_rrk)
+				caller_sret : machine.u1 = std.integer.is_equal(caller_rk, ret_sret)
+				has_stk : machine.u1 = std.integer.is_greater(sn, zero)
+				has_bv : machine.u1 = std.integer.is_not_equal(hbv, zero)
+				bad_t0 : machine.u1 = std.logical_or(has_stk, has_bv)
+				bad_t1 : machine.u1 = std.logical_or(ret_is_fr, caller_sret)
+				bad_t_any : machine.u1 = std.logical_or(bad_t0, bad_t1)
+				bad_tail : machine.u1 = std.logical_and(is_tail, bad_t_any)
+				tail_err_b : block = {
+					_ : compiler.entity = compiler.builder.report_diagnostic(sev_err, s_tail_msg, s_tail_help, stmt)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(bad_tail, tail_err_b, nop_c)
+
+				// Rebuild `stmt`'s argument list: `[gpr_arr..., xmm_arr..., (pad to 6 GPRs if stk_len > 0), stk_arr...]`.
+				_ : compiler.entity = compiler.builder.clear_arguments(stmt)
+				gn_f : compiler.pointer_sized = std.pointers.load(gpr_len)
+				xn_f : compiler.pointer_sized = std.pointers.load(xmm_len)
+				_ : void = append_ent_list(stmt, gpr_arr, gn_f)
+				_ : void = append_ent_list(stmt, xmm_arr, xn_f)
+				stk_emit_b : block = {
+					need_pad : machine.u1 = std.integer.is_less(gn_f, six)
+					pad_b : block = {
+						z_use : compiler.entity = ensure_zero_u64(root, stmt, zero_c)
+						pk_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+						_ : compiler.pointer_sized = std.pointers.store(pk_c, gn_f)
+						pc_b : block = {
+							k : compiler.pointer_sized = std.pointers.load(pk_c)
+							m : machine.u1 = std.integer.is_less(k, six)
+							_ : _ = compiler.block_result(m)
+						}
+						ps_b : block = {
+							k : compiler.pointer_sized = std.pointers.load(pk_c)
+							_ : compiler.entity = compiler.builder.append_argument(stmt, z_use)
+							nk : compiler.pointer_sized = std.integer.add(k, one)
+							_ : compiler.pointer_sized = std.pointers.store(pk_c, nk)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.while(pc_b, ps_b)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(need_pad, pad_b, nop_c)
+					_ : void = append_ent_list(stmt, stk_arr, sn)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(has_stk, stk_emit_b, nop_c)
+
+				// Rewrite call return type and insert post-call reconstruction for frame-backed returns.
+				ret_rw_b : block = {
+					is_empty_r : machine.u1 = std.integer.is_equal(ret_sz, zero)
+					emp_r : block = {
+						_ : compiler.entity = compiler.builder.set_type_entity(stmt, ent_void)
+						_ : _ = compiler.block_result(nothing)
+					}
+					nemp_r : block = {
+						sret_r : block = {
+							_ : compiler.entity = compiler.builder.set_type_entity(stmt, ent_void)
+							sbuf : compiler.entity = std.pointers.load(sret_buf_c)
+							ld : compiler.entity = make_ptr_load(root, after_stmt, sbuf, ret_ty)
+							_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, ld)
+							_ : _ = compiler.block_result(nothing)
+						}
+						nsret_r : block = {
+							is_x1 : machine.u1 = std.integer.is_equal(ret_rk, ret_x87)
+							is_x2 : machine.u1 = std.integer.is_equal(ret_rk, ret_complex_x87)
+							is_x87 : machine.u1 = std.logical_or(is_x1, is_x2)
+							x87_r : block = {
+								_ : compiler.entity = compiler.builder.set_type_entity(stmt, ent_void)
+								xbuf : compiler.entity = make_stack_alloc(root, after_stmt, ret_ty, ret_al)
+								ent_pop1 : compiler.entity = compiler.entity_of(x64_wide.pop_x87_return)
+								ent_pop2 : compiler.entity = compiler.entity_of(x64_wide.pop_complex_x87_return)
+								pop_fn : compiler.entity = pick_entity(is_x2, ent_pop2, ent_pop1)
+								pc : compiler.entity = compiler.builder.create_call(root, after_stmt, ent_void, pop_fn)
+								_ : compiler.entity = compiler.builder.append_argument(pc, xbuf)
+								ld : compiler.entity = make_ptr_load(root, after_stmt, xbuf, ret_ty)
+								_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, ld)
+								_ : _ = compiler.block_result(nothing)
+							}
+							regs_r : block = {
+								has_e1 : machine.u1 = std.integer.is_not_equal(ret_e1, cls_none)
+								over8 : machine.u1 = std.integer.is_greater(ret_sz, eight)
+								words : compiler.pointer_sized = pick_word(over8, two, one)
+								buf_ty : compiler.entity = compiler.builder.array_type(ent_u64, words)
+								e0_b : compiler.pointer_sized = pick_word(over8, eight, ret_sz)
+								t0 : compiler.entity = eb_scalar_type(ret_e0, e0_b)
+								// Create `buf` and `ld` first, replace downstream uses of `stmt` with `ld`, then insert `get_ret_*` + stores so `stmt` isn't self-replaced.
+								buf : compiler.entity = make_stack_alloc(root, after_stmt, buf_ty, ret_al)
+								ld : compiler.entity = make_ptr_load(root, after_stmt, buf, ret_ty)
+								_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, ld)
+								_ : compiler.entity = compiler.builder.set_type_entity(stmt, t0)
+								two_reg_r : block = {
+									e1_b : compiler.pointer_sized = std.integer.subtract(ret_sz, eight)
+									t1 : compiler.entity = eb_scalar_type(ret_e1, e1_b)
+									e0_sse : machine.u1 = std.integer.is_equal(ret_e0, cls_sse)
+									e1_sse : machine.u1 = std.integer.is_equal(ret_e1, cls_sse)
+									small4 : machine.u1 = std.integer.is_less_equal(e1_b, four)
+									g_rdx : compiler.entity = compiler.entity_of(abi_sysv.get_ret_rdx)
+									g_rax : compiler.entity = compiler.entity_of(abi_sysv.get_ret_rax)
+									g_x1_64 : compiler.entity = compiler.entity_of(abi_sysv.get_ret_xmm1_f64)
+									g_x1_32 : compiler.entity = compiler.entity_of(abi_sysv.get_ret_xmm1_f32)
+									g_x0_64 : compiler.entity = compiler.entity_of(abi_sysv.get_ret_xmm0_f64)
+									g_x0_32 : compiler.entity = compiler.entity_of(abi_sysv.get_ret_xmm0_f32)
+									x1_fn : compiler.entity = pick_entity(small4, g_x1_32, g_x1_64)
+									x0_fn : compiler.entity = pick_entity(small4, g_x0_32, g_x0_64)
+									sse_fn : compiler.entity = pick_entity(e0_sse, x1_fn, x0_fn)
+									int_fn : compiler.entity = pick_entity(e0_sse, g_rax, g_rdx)
+									get_fn : compiler.entity = pick_entity(e1_sse, sse_fn, int_fn)
+									// Place `v1 = get_ret_*()` right before `buf` (immediately after `stmt`) so `stmt` spans `v1` and cannot be allocated in `rdx`/`xmm1`.
+									v1 : compiler.entity = compiler.builder.create_call(root, buf, t1, get_fn)
+									_ : compiler.entity = make_ptr_store(root, ld, buf, stmt, t0)
+									b1 : compiler.entity = make_ptr_offset_const(root, ld, buf, eight)
+									_ : compiler.entity = make_ptr_store(root, ld, b1, v1, t1)
+									_ : _ = compiler.block_result(nothing)
+								}
+								one_reg_r : block = {
+									_ : compiler.entity = make_ptr_store(root, ld, buf, stmt, t0)
+									_ : _ = compiler.block_result(nothing)
+								}
+								_ : void = std.if(has_e1, two_reg_r, one_reg_r)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(is_x87, x87_r, regs_r)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(is_sret_call, sret_r, nsret_r)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_empty_r, emp_r, nemp_r)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(ret_is_fr, ret_rw_b, nop_c)
+				_ : void = ent_vec_free(orig_args)
+				_ : void = ent_vec_free(gpr_arr)
+				_ : void = ent_vec_free(xmm_arr)
+				_ : void = ent_vec_free(stk_arr)
+				_ : _ = compiler.block_result(nothing)
+			}
+			skip_rw : block = { _ : _ = compiler.block_result(nothing) }
+			_ : void = std.if(need_rw, rw_b, skip_rw)
+			_ : _ = compiler.block_result(nothing)
+		}
+		skip_b : block = { _ : _ = compiler.block_result(nothing) }
+		_ : void = std.if(skip_all, skip_b, do_call)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// --- top-level pass entry point ------------------------------------------
+
+	run : (root: compiler.entity) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		already : machine.u1 = has_flag(root, compiler.attributes.flag_bits.abi_lowered_flag)
+		done_b : block = { _ : _ = compiler.block_result(nothing) }
+		go_b : block = {
+			ctx : ctx_ptr = std.stack.allocate(fn_ctx_t)
+			f_root : compiler.entity = compiler.entity_of(fn_ctx_t.root)
+			f_sret : compiler.entity = compiler.entity_of(fn_ctx_t.sret_param)
+			f_vasave : compiler.entity = compiler.entity_of(fn_ctx_t.va_save_buf)
+			f_rt : compiler.entity = compiler.entity_of(fn_ctx_t.ret_type)
+			f_rsz : compiler.entity = compiler.entity_of(fn_ctx_t.ret_size)
+			f_ral : compiler.entity = compiler.entity_of(fn_ctx_t.ret_align)
+			f_re0 : compiler.entity = compiler.entity_of(fn_ctx_t.ret_eb0)
+			f_re1 : compiler.entity = compiler.entity_of(fn_ctx_t.ret_eb1)
+			f_rrk : compiler.entity = compiler.entity_of(fn_ctx_t.ret_kind)
+			f_rfr : compiler.entity = compiler.entity_of(fn_ctx_t.ret_is_frame)
+			f_lc : compiler.entity = compiler.entity_of(fn_ctx_t.lower_callee)
+			f_isva : compiler.entity = compiler.entity_of(fn_ctx_t.is_variadic)
+			f_vgp : compiler.entity = compiler.entity_of(fn_ctx_t.va_gp_init)
+			f_vfp : compiler.entity = compiler.entity_of(fn_ctx_t.va_fp_init)
+			f_vov : compiler.entity = compiler.entity_of(fn_ctx_t.va_overflow_bytes)
+
+			_ : compiler.entity = std.pointers.store_field(ctx, f_root, root)
+			_ : compiler.entity = std.pointers.store_field(ctx, f_sret, compiler.invalid_entity)
+			_ : compiler.entity = std.pointers.store_field(ctx, f_vasave, compiler.invalid_entity)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_vgp, zero)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_vfp, zero)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_vov, zero)
+
+			// Inspect enclosing function ABI / naked / variadic flags and return type.
+			src : compiler.entity = get_lowered_source(root)
+			src_inv : machine.u1 = compiler.handle_equal(src, compiler.invalid_entity)
+			has_src : machine.u1 = std.logical_not(src_inv)
+			abi_y_b : block = {
+				h : machine.u1 = compiler.attributes.has_effective(src, compiler.attributes.core.id_abi)
+				_ : _ = compiler.block_result(h)
+			}
+			abi_n_b : block = {
+				f0 : machine.u1 = 0
+				_ : _ = compiler.block_result(f0)
+			}
+			custom_abi : machine.u1 = std.if(has_src, abi_y_b, abi_n_b)
+			src_ty_raw : compiler.entity = get_type_of(src)
+			src_ty : compiler.entity = pick_entity(has_src, src_ty_raw, compiler.invalid_entity)
+			naked_src_raw : machine.u1 = has_flag(src, compiler.attributes.flag_bits.naked_flag)
+			naked0 : machine.u1 = std.logical_and(has_src, naked_src_raw)
+			naked1 : machine.u1 = has_flag(src_ty, compiler.attributes.flag_bits.naked_flag)
+			is_naked : machine.u1 = std.logical_or(naked0, naked1)
+			skip_callee : machine.u1 = std.logical_or(custom_abi, is_naked)
+			do_callee : machine.u1 = std.logical_not(skip_callee)
+			do_callee_w : compiler.pointer_sized = pick_word(do_callee, one, zero)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_lc, do_callee_w)
+			is_va : machine.u1 = has_flag(root, compiler.attributes.flag_bits.runtime_variadic)
+			is_va_w : compiler.pointer_sized = pick_word(is_va, one, zero)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_isva, is_va_w)
+
+			ret_ty : compiler.entity = get_sig_return_type(root)
+			_ : compiler.entity = std.pointers.store_field(ctx, f_rt, ret_ty)
+			rcls : cls_ptr = std.stack.allocate(cls_info_t)
+			_ : void = classify_type(ret_ty, rcls)
+			f_csz : compiler.entity = compiler.entity_of(cls_info_t.size_bytes)
+			f_cal : compiler.entity = compiler.entity_of(cls_info_t.align_bytes)
+			f_ce0 : compiler.entity = compiler.entity_of(cls_info_t.eb0)
+			f_ce1 : compiler.entity = compiler.entity_of(cls_info_t.eb1)
+			f_crk : compiler.entity = compiler.entity_of(cls_info_t.ret_kind)
+			f_cfr : compiler.entity = compiler.entity_of(cls_info_t.is_frame)
+			r_sz : compiler.pointer_sized = std.pointers.load_field(rcls, f_csz)
+			r_al : compiler.pointer_sized = std.pointers.load_field(rcls, f_cal)
+			r_e0 : compiler.pointer_sized = std.pointers.load_field(rcls, f_ce0)
+			r_e1 : compiler.pointer_sized = std.pointers.load_field(rcls, f_ce1)
+			r_rk : compiler.pointer_sized = std.pointers.load_field(rcls, f_crk)
+			r_fr : compiler.pointer_sized = std.pointers.load_field(rcls, f_cfr)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_rsz, r_sz)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_ral, r_al)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_re0, r_e0)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_re1, r_e1)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_rrk, r_rk)
+			_ : compiler.pointer_sized = std.pointers.store_field(ctx, f_rfr, r_fr)
+
+			// Phase 1: Lower callee parameters and variadic save area (inserted before original statement 0).
+			cal_do_b : block = {
+				_ : void = lower_callee_signature(ctx)
+				_ : _ = compiler.block_result(nothing)
+			}
+			nop_r : block = { _ : _ = compiler.block_result(nothing) }
+			_ : void = std.if(do_callee, cal_do_b, nop_r)
+
+			// Phase 2: Walk statements backwards so inserting before/after `stmt` never invalidates earlier indices.
+			stmt_count : compiler.pointer_sized = get_block_count(root)
+			idx_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(idx_c, stmt_count)
+			s_cond : block = {
+				rem : compiler.pointer_sized = std.pointers.load(idx_c)
+				more : machine.u1 = std.integer.is_greater(rem, zero)
+				_ : _ = compiler.block_result(more)
+			}
+			s_step : block = {
+				rem : compiler.pointer_sized = std.pointers.load(idx_c)
+				i : compiler.pointer_sized = std.integer.subtract(rem, one)
+				_ : compiler.pointer_sized = std.pointers.store(idx_c, i)
+				stmt : compiler.entity = compiler.builder.statement_at(root, i)
+				has_call : machine.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+				call_b : block = {
+					ci : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+					cf : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.callee)
+					callee : compiler.entity = compiler.field_of(ci, cf)
+					is_ret : machine.u1 = is_return_callee(callee)
+					ret_b : block = {
+						ret_do : block = {
+							_ : void = lower_return_stmt(ctx, stmt)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(do_callee, ret_do, nop_r)
+						_ : _ = compiler.block_result(nothing)
+					}
+					nret_b : block = {
+						vak : compiler.pointer_sized = variadic_op_kind(callee)
+						is_va_op : machine.u1 = std.integer.is_not_equal(vak, zero)
+						va_b : block = {
+							_ : void = lower_variadic_stmt(ctx, stmt, vak)
+							_ : _ = compiler.block_result(nothing)
+						}
+						nva_b : block = {
+							after_stmt : compiler.entity = compiler.builder.statement_at(root, rem)
+							_ : void = lower_call_stmt(ctx, stmt, after_stmt, callee)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(is_va_op, va_b, nva_b)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_ret, ret_b, nret_b)
+					_ : _ = compiler.block_result(nothing)
+				}
+				ncall_b : block = { _ : _ = compiler.block_result(nothing) }
+				_ : void = std.if(has_call, call_b, ncall_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.while(s_cond, s_step)
+
+			_ : compiler.entity = compiler.builder.apply_flag(root, compiler.attributes.flag_bits.abi_lowered_flag)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(already, done_b, go_b)
+		_ : _ = compiler.return(nothing)
+	}
+}
+
+export compiler_impl : namespace = {
+	// Signals to `lower_abi` that pure register-sized scalar/pointer/vector functions within register arg limits need no rewriting.
+	lower_abi_scalar_passthrough : compiler.pointer_sized = 1
+
+	// Pure-DOIR System V AMD64 ABI lowering hook invoked by the `lower_abi` compiler pass before `assign_registers`.
+	lower_abi : (root: compiler.entity) -> void = {
+		nothing : void = void()
+		_ : void = sysv_lower.run(root)
+		_ : _ = compiler.return(nothing)
+	}
+}

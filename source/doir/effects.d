@@ -37,12 +37,14 @@ module doir.effects;
 static import doir.core.builders;
 static import doir.core.components.ast;
 static import doir.core.components.effects;
+static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.engine.logs;
 static import doir.query;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
+static import ecrs.storage;
 static import fp.dynarray;
 static import fp.hashtable;
 static import fp.lifecycle;
@@ -447,7 +449,11 @@ bool freezeLevel(ref doir.query.QueryEngine engine, ecrs.registry.EntityId root)
 		return false;
 	}
 	if (bytes) visited[0 .. bytes] = 0;
-	bool grew = fp.dynarray.pushBack(pending, root);
+	bool grew = fp.dynarray.pushBack(pending, root)
+		&& collectLoggedOwned!(doir.core.components.effects.FlagsLog)(*engine.store, root, pending)
+		&& collectLoggedOwned!(doir.core.components.effects.OverloadsLog)(*engine.store, root, pending)
+		&& collectLoggedOwned!(doir.core.components.effects.OnLog)(*engine.store, root, pending)
+		&& collectLoggedOwned!(doir.core.components.effects.AlignmentLog)(*engine.store, root, pending);
 	while (grew && fp.dynarray.size(pending) > 0) {
 		immutable entity = *fp.dynarray.back(pending);
 		cast(void) fp.dynarray.removeLast(pending);
@@ -469,6 +475,19 @@ bool freezeLevel(ref doir.query.QueryEngine engine, ecrs.registry.EntityId root)
 	return grew;
 }
 
+private bool collectLoggedOwned(LogComponent)(ref const ecrs.context.Context store, ecrs.registry.EntityId root, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) pending) {
+	immutable compId = ecrs.registry.componentId!LogComponent();
+	if (compId == fp.pointer.notFound) return true;
+	auto storage = ecrs.context.getStorage(store, compId);
+	if (storage is null) return true;
+	foreach (entity; ecrs.storage.slotOwnersOf(*storage)) {
+		if (entity == ecrs.registry.invalidEntity) continue;
+		if (doir.core.modifiers.rootOf(store, entity) != root) continue;
+		if (!fp.dynarray.pushBack(pending, entity)) return false;
+	}
+	return true;
+}
+
 
 version(unittest) {
 	static import diagnose;
@@ -480,7 +499,7 @@ version(unittest) {
 	private __gshared int modifierRuns, readRuns;
 	private __gshared ulong modifierFlags = doir.core.components.ast.Flags.ReadOnly;
 
-	// The modifier line `std.pointers.read_only(t)` at position `at`, a comptime evaluation keyed by ⟨entity, position⟩.
+	// The modifier line `std.types.read_only(t)` at position `at`, a comptime evaluation keyed by ⟨entity, position⟩.
 	private struct Modifier {
 		struct Key {
 			mixin ecrs.relation.Relates!"target";
@@ -551,7 +570,7 @@ version(unittest) {
 	auto engine = doir.query.create(store);
 	scope(exit) doir.query.free(engine);
 
-	// t : type = {} ; x : _ = read(t) ; _ : _ = std.pointers.read_only(t) ; y : _ = read(t)
+	// t : type = {} ; x : _ = read(t) ; _ : _ = std.types.read_only(t) ; y : _ = read(t)
 	auto root = doir.core.builders.createRoot(store);
 	immutable target = doir.core.builders.pushAggregate(root, doir.core.strings.StringId(0), doir.core.strings.StringId(1)).block;
 	assert(doir.core.builders.addFlags(store, target, doir.core.components.ast.Flags.Export), "doir.core.builders.addFlags(store, t, doir.core.component...");

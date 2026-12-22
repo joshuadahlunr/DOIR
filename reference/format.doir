@@ -1,6 +1,6 @@
 // An executable format's starter template (`O-Format`, `O-Section`, `O-Bundle`): the required section roles and writer hook, with optional bundling commented out.
 // Copy this file when adding a new output format, and pair it in a backends file with an architecture (`reference/architecture.doir`), an ABI (`reference/abi.doir`) and an operating system (`reference/operating_system.doir`).
-// Formats in this repository include `format.flat.doir`, `format.hex.doir`, `format.elf.doir`, `format.pe.doir`, `format.mizu.doir` and `format.jit.doir`.
+// Formats in this repository include `format.flat.doir`, `format.hex.doir`, `format.elf.doir`, `format.mizu.doir`, `format.c.doir` and `format.jit.doir`.
 // A format names no architecture or operating system; format-specific parameters such as `output_path` or `elf_machine` are defined beside the paste in the backends file (`A-Res`).
 // Its signatures name only level-0 entities (`L-Mono`).
 

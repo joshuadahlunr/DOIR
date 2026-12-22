@@ -5,14 +5,13 @@ Verifies:
 1. `O-Bundle` (x86-64 Linux ELF + Mizu bytecode in one container): unpacks both
    slices, executes ELF natively and Mizu via `doir run`, verifies byte-for-byte
    identity with single-target builds, and checks `T-Split` stderr sharing metrics.
-2. Executable cross-ABI `T-Bridge` + `T-Order` + `T-Device`: System V x86-64 Linux
-   ELF host calls a 6-argument Win64-ABI x86-64 flat-binary kernel (sharing a
-   `T-Device` helper level), mutating host stack memory across the bridge barrier
-   and verifying native execution on Linux x86-64 (`exit == 42`).
-3. Dual-target Linux x86-64 ELF + Windows x86-64 PE32+ (`format.pe.doir` +
-   `abi.x86_64.win64.doir` + `os.windows.doir`): executes Linux ELF natively and
-   verifies the PE32+ executable with `llvm-readobj`, `llvm-objdump`, and
-   structural PE/COFF checks (headers, sections, `.thunk`, `.idata`, `kernel32.dll!ExitProcess`).
+2. Executable `T-Bridge` + `T-Order` + `T-Device`: System V x86-64 Linux ELF host
+   calls a 6-argument freestanding x86-64 flat-binary kernel (sharing a `T-Device`
+   helper level), mutating host stack memory across the bridge barrier and verifying
+   native execution on Linux x86-64 (`exit == 42`).
+3. Dual-target Linux x86-64 ELF + Linux x86-32 ELF (`abi.x86_32.sysv.doir` +
+   `format.elf.doir`): executes x86-64 ELF natively and verifies ELF32 header and
+   machine (`EM_386`) structure of the second slice.
 4. `O-Artifact` cross-target output path collision rejection.
 5. Multi-target rejection diagnostics (`T-Bridge`, `T-Live`, `O-Bundle`).
 """
@@ -65,67 +64,14 @@ def parse_bundle(data: bytes) -> list[tuple[int, bytes]]:
 	return slices
 
 
-def check_pe32_plus_structure(pe_bytes: bytes, exe_path: pathlib.Path) -> None:
-	if pe_bytes[:2] != b"MZ":
-		raise AssertionError("missing MZ DOS signature")
-	(e_lfanew,) = struct.unpack_from("<I", pe_bytes, 0x3C)
-	if pe_bytes[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
-		raise AssertionError(f"missing PE signature at 0x{e_lfanew:x}")
-	machine, num_sections, _, _, _, opt_size, chars = struct.unpack_from("<HHIIIHH", pe_bytes, e_lfanew + 4)
-	if machine != 0x8664:
-		raise AssertionError(f"expected AMD64 (0x8664), got 0x{machine:x}")
-	if opt_size != 240:
-		raise AssertionError(f"expected OptionalHeader size 240, got {opt_size}")
-	if (chars & 0x0002) == 0:
-		raise AssertionError("IMAGE_FILE_EXECUTABLE_IMAGE not set")
-	opt_off = e_lfanew + 24
-	(magic,) = struct.unpack_from("<H", pe_bytes, opt_off)
-	if magic != 0x020B:
-		raise AssertionError(f"expected PE32+ magic 0x020B, got 0x{magic:x}")
-	(entry_rva,) = struct.unpack_from("<I", pe_bytes, opt_off + 16)
-	(image_base,) = struct.unpack_from("<Q", pe_bytes, opt_off + 24)
-	sec_align, file_align = struct.unpack_from("<II", pe_bytes, opt_off + 32)
-	if entry_rva != 0x1000 or image_base != 0x140000000 or sec_align != 0x1000 or file_align != 0x200:
-		raise AssertionError(
-			f"unexpected PE32+ geometry: entry=0x{entry_rva:x} base=0x{image_base:x} "
-			f"sec_align=0x{sec_align:x} file_align=0x{file_align:x}"
-		)
-	if num_sections < 3:
-		raise AssertionError(f"expected at least 3 sections (.text, .thunk, .idata), got {num_sections}")
-
-	readobj = subprocess.run(
-		["llvm-readobj", "--file-headers", "--sections", "--coff-imports", str(exe_path)],
-		capture_output=True,
-		text=True,
-		check=False,
-	)
-	if readobj.returncode != 0:
-		raise AssertionError(f"llvm-readobj failed:\n{readobj.stderr}\n{readobj.stdout}")
-	for expected in (
-		"Format: COFF-x86-64",
-		"IMAGE_FILE_MACHINE_AMD64 (0x8664)",
-		"Magic: 0x20B",
-		"IMAGE_SUBSYSTEM_WINDOWS_CUI (0x3)",
-		"Name: .text",
-		"Name: .thunk",
-		"Name: .idata",
-		"Name: kernel32.dll",
-		"Symbol: ExitProcess",
-	):
-		if expected not in readobj.stdout:
-			raise AssertionError(f"llvm-readobj missing {expected!r}:\n{readobj.stdout}")
-
-	objdump = subprocess.run(
-		["llvm-objdump", "-d", str(exe_path)],
-		capture_output=True,
-		text=True,
-		check=False,
-	)
-	if objdump.returncode != 0:
-		raise AssertionError(f"llvm-objdump failed:\n{objdump.stderr}")
-	for expected_insn in ("subq\t$0x20, %rsp", "0x30(%rbp)", "0x38(%rbp)"):
-		if expected_insn not in objdump.stdout:
-			raise AssertionError(f"Win64 disassembly missing {expected_insn!r}:\n{objdump.stdout}")
+def check_elf32_structure(elf_bytes: bytes) -> None:
+	if len(elf_bytes) < 52 or elf_bytes[:4] != b"\x7fELF":
+		raise AssertionError("missing ELF magic in x86-32 slice")
+	if elf_bytes[4] != 1 or elf_bytes[5] != 1:
+		raise AssertionError(f"expected ELF32 little-endian, got class={elf_bytes[4]} data={elf_bytes[5]}")
+	e_type, e_machine = struct.unpack_from("<HH", elf_bytes, 16)
+	if e_type != 2 or e_machine != 3:
+		raise AssertionError(f"expected ET_EXEC (2) + EM_386 (3), got type={e_type} machine={e_machine}")
 
 
 def test_o_bundle_elf_and_mizu() -> None:
@@ -142,29 +88,29 @@ def test_o_bundle_elf_and_mizu() -> None:
 		r_fmizu = rel(ROOT / "formats/format.mizu.doir", tmp)
 
 		program_body = """shared_magic : compiler.pointer_sized = 12345
-fib : (n: std.numbers.i64) -> std.numbers.i64 = {
-	two : std.numbers.i64 = 2
-	one : std.numbers.i64 = 1
-	two_r : std.numbers.i64 = std.comptime_to_runtime(two)
-	one_r : std.numbers.i64 = std.comptime_to_runtime(one)
+fib : (n: std.i64) -> std.i64 = {
+	two : std.i64 = 2
+	one : std.i64 = 1
+	two_r : std.i64 = std.comptime_to_runtime(two)
+	one_r : std.i64 = std.comptime_to_runtime(one)
 	base : std.u1 = std.integer.is_less(n, two_r)
 	then_blk : block = {
 		_ : _ = std.block_result(n)
 	}
 	else_blk : block = {
-		n1 : std.numbers.i64 = std.integer.subtract(n, one_r)
-		n2 : std.numbers.i64 = std.integer.subtract(n, two_r)
-		a : std.numbers.i64 = fib(n1)
-		b : std.numbers.i64 = fib(n2)
-		sum : std.numbers.i64 = std.integer.add(a, b)
+		n1 : std.i64 = std.integer.subtract(n, one_r)
+		n2 : std.i64 = std.integer.subtract(n, two_r)
+		a : std.i64 = fib(n1)
+		b : std.i64 = fib(n2)
+		sum : std.i64 = std.integer.add(a, b)
 		_ : _ = std.block_result(sum)
 	}
-	out : std.numbers.i64 = std.if(base, then_blk, else_blk)
+	out : std.i64 = std.if(base, then_blk, else_blk)
 	_ : _ = std.return(out)
 }
-ten : std.numbers.i64 = 10
-ten_r : std.numbers.i64 = std.comptime_to_runtime(ten)
-ans : std.numbers.i64 = fib(ten_r)
+ten : std.i64 = 10
+ten_r : std.i64 = std.comptime_to_runtime(ten)
+ans : std.i64 = fib(ten_r)
 code : std.u8 = std.numbers.truncate(ans)
 _ : void = std.os.process.exit(code)
 """
@@ -366,12 +312,11 @@ export targets : namespace = {{
 
 
 def test_executable_cross_abi_bridge_and_t_order() -> None:
-	"""Test 2: Executable SysV ELF host -> Win64 flat-binary kernel via T-Bridge, T-Order, and T-Device."""
+	"""Test 2: Executable SysV ELF host -> freestanding x86-64 flat-binary kernel via T-Bridge, T-Order, and T-Device."""
 	with tempfile.TemporaryDirectory(prefix="doir_bridge_") as raw_tmp:
 		tmp = pathlib.Path(raw_tmp)
 		r_x86 = rel(ROOT / "architectures/architecture.x86.doir", tmp)
 		r_sysv = rel(ROOT / "abis/abi.x86_64.sysv.doir", tmp)
-		r_win64 = rel(ROOT / "abis/abi.x86_64.win64.doir", tmp)
 		r_linux = rel(ROOT / "os/os.linux.doir", tmp)
 		r_free = rel(ROOT / "os/os.freestanding.doir", tmp)
 		r_elf = rel(ROOT / "formats/format.elf.doir", tmp)
@@ -383,14 +328,14 @@ x86_common_ns : namespace = {{
 		bridge_magic : compiler.pointer_sized = 58
 	}}
 }}
-win64_kernel_backend : namespace = {{
+flat_kernel_backend : namespace = {{
 	arch_path : compiler.byte_pointer = "{r_x86}"
 	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
-	abi_path : compiler.byte_pointer = "{r_win64}"
+	abi_path : compiler.byte_pointer = "{r_sysv}"
 	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
 	os_path : compiler.byte_pointer = "{r_free}"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)
-	output_path : compiler.byte_pointer = "win64_kernel.bin"
+	output_path : compiler.byte_pointer = "flat_kernel.bin"
 	format_path : compiler.byte_pointer = "{r_flat}"
 	_ : compiler.pointer_sized = compiler.paste_file(format_path)
 }}
@@ -410,8 +355,8 @@ linux_host_backend : namespace = {{
 	_ : compiler.pointer_sized = compiler.paste_file(format_path)
 	export compiler_impl : namespace = {{
 		bridges : namespace = {{
-			win64_kernel : namespace = {{
-				// Marshals 6 integer arguments from System V host into Win64 ABI (`rcx, rdx, r8, r9`, 2 stack args, 32B shadow space) and calls the embedded Win64 kernel bytes.
+			flat_kernel : namespace = {{
+				// Marshals 6 integer arguments from host into System V regs (`rdi, rsi, rdx, rcx, r8, r9`) and calls the embedded flat kernel bytes.
 				call_t : type = (function: compiler.entity, call: compiler.entity)
 				_ : type = compiler.never_comptime(call_t)
 				call : call_t = {{
@@ -421,24 +366,15 @@ linux_host_backend : namespace = {{
 					three : compiler.pointer_sized = 3
 					four : compiler.pointer_sized = 4
 					five : compiler.pointer_sized = 5
-					shadow : compiler.pointer_sized = 32
-					clean : compiler.pointer_sized = 48
 					op_e9 : compiler.pointer_sized = 0xE9
 					op_e8 : compiler.pointer_sized = 0xE8
-					// Jump over embedded Win64 kernel bytes placed inline in `.text`.
+					// Jump over embedded flat kernel bytes placed inline in `.text`.
 					k_size : compiler.pointer_sized = compiler.artifacts.size(zero)
 					_ : compiler.pointer_sized = x64.emit_byte(op_e9)
 					_ : compiler.pointer_sized = x64.emit_u32(k_size)
 					k_start : compiler.pointer_sized = compiler.position(object.code)
 					_ : compiler.section = compiler.artifacts.copy(object.code, zero)
-					// Push 6th and 5th args onto stack (16 bytes -> preserves 16B alignment).
-					a5 : compiler.entity = compiler.argument(call, five)
-					r5 : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, a5)
-					_ : compiler.pointer_sized = x64.push_r(r5)
-					a4 : compiler.entity = compiler.argument(call, four)
-					r4 : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, a4)
-					_ : compiler.pointer_sized = x64.push_r(r4)
-					// Push args 0..3 and pop into Win64 positional regs `rcx, rdx, r8, r9` conflict-free.
+					// Push args 0..5 and pop into System V regs `rdi, rsi, rdx, rcx, r8, r9` conflict-free.
 					a0 : compiler.entity = compiler.argument(call, zero)
 					r0 : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, a0)
 					_ : compiler.pointer_sized = x64.push_r(r0)
@@ -451,18 +387,23 @@ linux_host_backend : namespace = {{
 					a3 : compiler.entity = compiler.argument(call, three)
 					r3 : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, a3)
 					_ : compiler.pointer_sized = x64.push_r(r3)
+					a4 : compiler.entity = compiler.argument(call, four)
+					r4 : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, a4)
+					_ : compiler.pointer_sized = x64.push_r(r4)
+					a5 : compiler.entity = compiler.argument(call, five)
+					r5 : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, a5)
+					_ : compiler.pointer_sized = x64.push_r(r5)
 					_ : compiler.pointer_sized = x64.pop_r(machine.r9)
 					_ : compiler.pointer_sized = x64.pop_r(machine.r8)
-					_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
 					_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
-					// Allocate 32-byte Win64 shadow space and call embedded Win64 entry.
-					_ : compiler.pointer_sized = x64.sub_rsp(shadow)
+					_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+					_ : compiler.pointer_sized = x64.pop_r(machine.rsi)
+					_ : compiler.pointer_sized = x64.pop_r(machine.rdi)
 					_ : compiler.pointer_sized = x64.emit_byte(op_e8)
 					rel_pos : compiler.pointer_sized = compiler.position(object.code)
 					next_rip : compiler.pointer_sized = std.integer.add(rel_pos, four)
 					disp : compiler.pointer_sized = std.integer.subtract(k_start, next_rip)
 					_ : compiler.pointer_sized = x64.emit_u32(disp)
-					_ : compiler.pointer_sized = x64.add_rsp(clean)
 					out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
 					_ : compiler.pointer_sized = x64.mov_rr(out, machine.rax)
 				}}
@@ -474,54 +415,54 @@ empty_passes : compiler.byte_pointer = ""
 export targets : namespace = {{
 	export x86_common : compiler.level = compiler.levels.make(x86_common_ns)
 	export linux_host : compiler.level = compiler.levels.make(linux_host_backend)
-	export win64_kernel : compiler.level = compiler.levels.make(win64_kernel_backend)
+	export flat_kernel : compiler.level = compiler.levels.make(flat_kernel_backend)
 	_ : compiler.level = compiler.levels.lower_to(linux_host, x86_common, empty_passes)
-	_ : compiler.level = compiler.levels.lower_to(win64_kernel, x86_common, empty_passes)
+	_ : compiler.level = compiler.levels.lower_to(flat_kernel, x86_common, empty_passes)
 	_ : compiler.level = compiler.levels.lower_to(linux_host, compiler.levels.builtin, linux_host_backend.machine.schedule)
-	_ : compiler.level = compiler.levels.lower_to(win64_kernel, compiler.levels.builtin, win64_kernel_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(flat_kernel, compiler.levels.builtin, flat_kernel_backend.machine.schedule)
 	_ : compiler.level = compiler.levels.lower_to(std.level, linux_host, linux_host_backend.machine.std_schedule)
-	_ : compiler.level = compiler.levels.lower_to(std.level, win64_kernel, win64_kernel_backend.machine.std_schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, flat_kernel, flat_kernel_backend.machine.std_schedule)
 	_ : compiler.level = compiler.levels.set_host(linux_host)
 }}
 """)
 
 		(tmp / "prog_bridge.doir").write_text("""// backends: backends_bridge.doir
-i64_ptr : type = std.types.pointer(std.numbers.i64)
-// Compiled with Win64 ABI (`abi.x86_64.win64.doir`), taking 4 reg args + 2 stack args at `[rbp+48]`/`[rbp+56]`.
-mutate_and_sum : (cell: i64_ptr, a: std.numbers.i64, b: std.numbers.i64, c: std.numbers.i64, d: std.numbers.i64, e: std.numbers.i64) -> std.numbers.i64 = {
-	s1 : std.numbers.i64 = std.integer.add(a, b)
-	s2 : std.numbers.i64 = std.integer.add(s1, c)
-	s3 : std.numbers.i64 = std.integer.add(s2, d)
-	delta : std.numbers.i64 = std.integer.add(s3, e)
-	old : std.numbers.i64 = std.pointers.load(cell)
-	updated : std.numbers.i64 = std.integer.add(old, delta)
-	_ : std.numbers.i64 = std.pointers.store(cell, updated)
+i64_ptr : type = std.types.pointer(std.i64)
+// Compiled into freestanding flat kernel (`flat_kernel.bin`), taking 6 register args.
+mutate_and_sum : (cell: i64_ptr, a: std.i64, b: std.i64, c: std.i64, d: std.i64, e: std.i64) -> std.i64 = {
+	s1 : std.i64 = std.integer.add(a, b)
+	s2 : std.i64 = std.integer.add(s1, c)
+	s3 : std.i64 = std.integer.add(s2, d)
+	delta : std.i64 = std.integer.add(s3, e)
+	old : std.i64 = std.pointers.load(cell)
+	updated : std.i64 = std.integer.add(old, delta)
+	_ : std.i64 = std.pointers.store(cell, updated)
 	_ : _ = std.return(delta)
 }
-_ : _ = std.targets.compile_for(mutate_and_sum, targets.win64_kernel)
+_ : _ = std.targets.compile_for(mutate_and_sum, targets.flat_kernel)
 
-slot : i64_ptr = std.stack.allocate(std.numbers.i64)
-c100 : std.numbers.i64 = 100
-c1 : std.numbers.i64 = 1
-c2 : std.numbers.i64 = 2
-c3 : std.numbers.i64 = 3
-c4 : std.numbers.i64 = 4
-c5 : std.numbers.i64 = 5
-c58 : std.numbers.i64 = 58
-v100 : std.numbers.i64 = std.comptime_to_runtime(c100)
-v1 : std.numbers.i64 = std.comptime_to_runtime(c1)
-v2 : std.numbers.i64 = std.comptime_to_runtime(c2)
-v3 : std.numbers.i64 = std.comptime_to_runtime(c3)
-v4 : std.numbers.i64 = std.comptime_to_runtime(c4)
-v5 : std.numbers.i64 = std.comptime_to_runtime(c5)
-v58 : std.numbers.i64 = std.comptime_to_runtime(c58)
+slot : i64_ptr = std.stack.allocate(std.i64)
+c100 : std.i64 = 100
+c1 : std.i64 = 1
+c2 : std.i64 = 2
+c3 : std.i64 = 3
+c4 : std.i64 = 4
+c5 : std.i64 = 5
+c58 : std.i64 = 58
+v100 : std.i64 = std.comptime_to_runtime(c100)
+v1 : std.i64 = std.comptime_to_runtime(c1)
+v2 : std.i64 = std.comptime_to_runtime(c2)
+v3 : std.i64 = std.comptime_to_runtime(c3)
+v4 : std.i64 = std.comptime_to_runtime(c4)
+v5 : std.i64 = std.comptime_to_runtime(c5)
+v58 : std.i64 = std.comptime_to_runtime(c58)
 
-// Host write -> T-Bridge Win64 call (T-Order barrier) -> Host read: 115 - 15 - 58 = 42.
-_ : std.numbers.i64 = std.pointers.store(slot, v100)
-delta : std.numbers.i64 = mutate_and_sum(slot, v1, v2, v3, v4, v5)
-after : std.numbers.i64 = std.pointers.load(slot)
-diff : std.numbers.i64 = std.integer.subtract(after, delta)
-ans : std.numbers.i64 = std.integer.subtract(diff, v58)
+// Host write -> T-Bridge flat kernel call (T-Order barrier) -> Host read: 115 - 15 - 58 = 42.
+_ : std.i64 = std.pointers.store(slot, v100)
+delta : std.i64 = mutate_and_sum(slot, v1, v2, v3, v4, v5)
+after : std.i64 = std.pointers.load(slot)
+diff : std.i64 = std.integer.subtract(after, delta)
+ans : std.i64 = std.integer.subtract(diff, v58)
 code : std.u8 = std.numbers.truncate(ans)
 _ : void = std.os.process.exit(code)
 """)
@@ -532,33 +473,31 @@ _ : void = std.os.process.exit(code)
 		if "doir: multi-target (2 targets):" not in res.stderr:
 			raise AssertionError(f"missing T-Split summary on stderr:\n{res.stderr}")
 		elf_path = tmp / "bridged_app"
-		kernel_path = tmp / "win64_kernel.bin"
+		kernel_path = tmp / "flat_kernel.bin"
 		if not elf_path.exists() or not kernel_path.exists():
-			raise AssertionError("cooperating build did not emit both bridged_app and win64_kernel.bin")
+			raise AssertionError("cooperating build did not emit both bridged_app and flat_kernel.bin")
 		elf_path.chmod(elf_path.stat().st_mode | stat.S_IXUSR)
 		ran = subprocess.run([str(elf_path)], capture_output=True, check=False)
 		if ran.returncode != 42:
-			raise AssertionError(f"bridged SysV->Win64 executable returned {ran.returncode}, expected 42")
+			raise AssertionError(f"bridged ELF->flat executable returned {ran.returncode}, expected 42")
 	print("multitarget_run: executable_cross_abi_bridge_and_t_order: ok")
 
 
-def test_dual_target_linux_elf_and_windows_pe() -> None:
-	"""Test 3: Dual-target Linux x86-64 ELF + Windows x86-64 PE32+ bundle."""
-	with tempfile.TemporaryDirectory(prefix="doir_elf_pe_") as raw_tmp:
+def test_dual_target_linux_elf64_and_elf32() -> None:
+	"""Test 3: Dual-target Linux x86-64 ELF + Linux x86-32 ELF bundle."""
+	with tempfile.TemporaryDirectory(prefix="doir_elf64_32_") as raw_tmp:
 		tmp = pathlib.Path(raw_tmp)
 		r_x86 = rel(ROOT / "architectures/architecture.x86.doir", tmp)
-		r_sysv = rel(ROOT / "abis/abi.x86_64.sysv.doir", tmp)
-		r_win64 = rel(ROOT / "abis/abi.x86_64.win64.doir", tmp)
+		r_sysv64 = rel(ROOT / "abis/abi.x86_64.sysv.doir", tmp)
+		r_sysv32 = rel(ROOT / "abis/abi.x86_32.sysv.doir", tmp)
 		r_linux = rel(ROOT / "os/os.linux.doir", tmp)
-		r_windows = rel(ROOT / "os/os.windows.doir", tmp)
 		r_elf = rel(ROOT / "formats/format.elf.doir", tmp)
-		r_pe = rel(ROOT / "formats/format.pe.doir", tmp)
 
 		(tmp / "backends_dual.doir").write_text(f"""
-linux_backend : namespace = {{
+linux64_backend : namespace = {{
 	arch_path : compiler.byte_pointer = "{r_x86}"
 	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
-	abi_path : compiler.byte_pointer = "{r_sysv}"
+	abi_path : compiler.byte_pointer = "{r_sysv64}"
 	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
 	os_path : compiler.byte_pointer = "{r_linux}"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)
@@ -566,21 +505,23 @@ linux_backend : namespace = {{
 	elf_osabi : compiler.pointer_sized = 0
 	elf_interpreter : compiler.byte_pointer = "/lib64/ld-linux-x86-64.so.2"
 	elf_reloc_glob_dat : compiler.pointer_sized = 6
-	output_path : compiler.byte_pointer = "app_linux"
+	output_path : compiler.byte_pointer = "app_x64"
 	format_path : compiler.byte_pointer = "{r_elf}"
 	_ : compiler.pointer_sized = compiler.paste_file(format_path)
 }}
-windows_backend : namespace = {{
+linux32_backend : namespace = {{
 	arch_path : compiler.byte_pointer = "{r_x86}"
 	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
-	abi_path : compiler.byte_pointer = "{r_win64}"
+	abi_path : compiler.byte_pointer = "{r_sysv32}"
 	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
-	os_path : compiler.byte_pointer = "{r_windows}"
+	os_path : compiler.byte_pointer = "{r_linux}"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)
-	pe_machine : compiler.pointer_sized = 0x8664
-	pe_subsystem : compiler.pointer_sized = 3
-	output_path : compiler.byte_pointer = "app_win64.exe"
-	format_path : compiler.byte_pointer = "{r_pe}"
+	elf_machine : compiler.pointer_sized = 3
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = "/lib/ld-linux.so.2"
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	output_path : compiler.byte_pointer = "app_x32"
+	format_path : compiler.byte_pointer = "{r_elf}"
 	_ : compiler.pointer_sized = compiler.paste_file(format_path)
 }}
 bundle_ns : namespace = {{
@@ -645,61 +586,59 @@ bundle_ns : namespace = {{
 	}}
 }}
 export targets : namespace = {{
-	export linux : compiler.level = compiler.levels.make(linux_backend)
-	export windows : compiler.level = compiler.levels.make(windows_backend)
+	export linux64 : compiler.level = compiler.levels.make(linux64_backend)
+	export linux32 : compiler.level = compiler.levels.make(linux32_backend)
 	export dual : compiler.level = compiler.levels.make(bundle_ns)
-	_ : compiler.level = compiler.levels.lower_to(linux, compiler.levels.builtin, linux_backend.machine.schedule)
-	_ : compiler.level = compiler.levels.lower_to(windows, compiler.levels.builtin, windows_backend.machine.schedule)
-	_ : compiler.level = compiler.levels.lower_to(std.level, linux, linux_backend.machine.std_schedule)
-	_ : compiler.level = compiler.levels.lower_to(std.level, windows, windows_backend.machine.std_schedule)
-	_ : compiler.level = compiler.levels.bundle(dual, linux, windows)
+	_ : compiler.level = compiler.levels.lower_to(linux64, compiler.levels.builtin, linux64_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(linux32, compiler.levels.builtin, linux32_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, linux64, linux64_backend.machine.std_schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, linux32, linux32_backend.machine.std_schedule)
+	_ : compiler.level = compiler.levels.bundle(dual, linux64, linux32)
 }}
 """)
 
 		(tmp / "prog_dual.doir").write_text("""// backends: backends_dual.doir
-add6 : (a: std.numbers.i64, b: std.numbers.i64, c: std.numbers.i64, d: std.numbers.i64, e: std.numbers.i64, f: std.numbers.i64) -> std.numbers.i64 = {
-	s1 : std.numbers.i64 = std.integer.add(a, b)
-	s2 : std.numbers.i64 = std.integer.add(s1, c)
-	s3 : std.numbers.i64 = std.integer.add(s2, d)
-	s4 : std.numbers.i64 = std.integer.add(s3, e)
-	s5 : std.numbers.i64 = std.integer.add(s4, f)
+add6 : (a: std.i32, b: std.i32, c: std.i32, d: std.i32, e: std.i32, f: std.i32) -> std.i32 = {
+	s1 : std.i32 = std.integer.add(a, b)
+	s2 : std.i32 = std.integer.add(s1, c)
+	s3 : std.i32 = std.integer.add(s2, d)
+	s4 : std.i32 = std.integer.add(s3, e)
+	s5 : std.i32 = std.integer.add(s4, f)
 	_ : _ = std.return(s5)
 }
-c1 : std.numbers.i64 = 1
-c2 : std.numbers.i64 = 2
-c3 : std.numbers.i64 = 3
-c4 : std.numbers.i64 = 4
-c5 : std.numbers.i64 = 10
-c6 : std.numbers.i64 = 22
-r1 : std.numbers.i64 = std.comptime_to_runtime(c1)
-r2 : std.numbers.i64 = std.comptime_to_runtime(c2)
-r3 : std.numbers.i64 = std.comptime_to_runtime(c3)
-r4 : std.numbers.i64 = std.comptime_to_runtime(c4)
-r5 : std.numbers.i64 = std.comptime_to_runtime(c5)
-r6 : std.numbers.i64 = std.comptime_to_runtime(c6)
-total : std.numbers.i64 = add6(r1, r2, r3, r4, r5, r6)
+c1 : std.i32 = 1
+c2 : std.i32 = 2
+c3 : std.i32 = 3
+c4 : std.i32 = 4
+c5 : std.i32 = 10
+c6 : std.i32 = 22
+r1 : std.i32 = std.comptime_to_runtime(c1)
+r2 : std.i32 = std.comptime_to_runtime(c2)
+r3 : std.i32 = std.comptime_to_runtime(c3)
+r4 : std.i32 = std.comptime_to_runtime(c4)
+r5 : std.i32 = std.comptime_to_runtime(c5)
+r6 : std.i32 = std.comptime_to_runtime(c6)
+total : std.i32 = add6(r1, r2, r3, r4, r5, r6)
 code : std.u8 = std.numbers.truncate(total)
 _ : void = std.os.process.exit(code)
 """)
 
 		res = run_doir(["prog_dual.doir"], tmp)
 		if res.returncode != 0:
-			raise AssertionError(f"dual ELF+PE build failed:\n{res.stderr}")
+			raise AssertionError(f"dual ELF64+ELF32 build failed:\n{res.stderr}")
 		slices = parse_bundle((tmp / "dual.bundle").read_bytes())
 		if len(slices) != 2:
 			raise AssertionError(f"expected 2 slices, got {len(slices)}")
 
-		elf_path = tmp / "slice_linux"
-		pe_path = tmp / "slice_win64.exe"
+		elf_path = tmp / "slice_linux64"
 		elf_path.write_bytes(slices[0][1])
 		elf_path.chmod(elf_path.stat().st_mode | stat.S_IXUSR)
-		pe_path.write_bytes(slices[1][1])
 
 		elf_run = subprocess.run([str(elf_path)], capture_output=True, check=False)
 		if elf_run.returncode != 42:
-			raise AssertionError(f"dual-target Linux ELF exited with {elf_run.returncode}, expected 42")
-		check_pe32_plus_structure(slices[1][1], pe_path)
-	print("multitarget_run: dual_target_linux_elf_and_windows_pe: ok")
+			raise AssertionError(f"dual-target Linux x86-64 ELF exited with {elf_run.returncode}, expected 42")
+		check_elf32_structure(slices[1][1])
+	print("multitarget_run: dual_target_linux_elf64_and_elf32: ok")
 
 
 def test_o_artifact_cross_target_collision() -> None:
@@ -708,7 +647,6 @@ def test_o_artifact_cross_target_collision() -> None:
 		tmp = pathlib.Path(raw_tmp)
 		r_x86 = rel(ROOT / "architectures/architecture.x86.doir", tmp)
 		r_sysv = rel(ROOT / "abis/abi.x86_64.sysv.doir", tmp)
-		r_win64 = rel(ROOT / "abis/abi.x86_64.win64.doir", tmp)
 		r_free = rel(ROOT / "os/os.freestanding.doir", tmp)
 		r_flat = rel(ROOT / "formats/format.flat.doir", tmp)
 
@@ -716,7 +654,7 @@ def test_o_artifact_cross_target_collision() -> None:
 b_backend : namespace = {{
 	arch_path : compiler.byte_pointer = "{r_x86}"
 	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
-	abi_path : compiler.byte_pointer = "{r_win64}"
+	abi_path : compiler.byte_pointer = "{r_sysv}"
 	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
 	os_path : compiler.byte_pointer = "{r_free}"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)
@@ -798,7 +736,7 @@ def main() -> int:
 		return 1
 	test_o_bundle_elf_and_mizu()
 	test_executable_cross_abi_bridge_and_t_order()
-	test_dual_target_linux_elf_and_windows_pe()
+	test_dual_target_linux_elf64_and_elf32()
 	test_o_artifact_cross_target_collision()
 	test_rejection_diagnostics()
 	print("multitarget_run: all 5 multi-target suites passed.")

@@ -50,7 +50,7 @@ std : namespace = {
 			flags_component : compiler.attributes.core.flags = compiler.attributes.get(target, compiler.attributes.core.id_flags)
 			bits_field : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
 			bits : compiler.u64 = compiler.field_of(flags_component, bits_field)
-			masked : compiler.u64 = std.bitwise_and(bits, flag_bit)
+			masked : compiler.u64 = std.integer.bitwise_and(bits, flag_bit)
 			zero : compiler.u64 = 0
 			is_set : u1 = std.integer.is_not_equal(masked, zero)
 			_ : _ = std.block_result(is_set)
@@ -155,6 +155,30 @@ std : namespace = {
 		export complex : modifier_t = {
 			entity : meta.entity = meta.entity_of(in)
 			out_entity : meta.entity = meta.types.complex(entity)
+			out : type = meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
+		// Marks a type non-copyable / move-only in place (`V-Move`, `M-Flag`).
+		export move_only : modifier_t = {
+			entity : meta.entity = meta.entity_of(in)
+			out_entity : meta.entity = meta.types.move_only(entity)
+			out : type = meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
+		// Marks a `{ tag, payload }` aggregate as a tagged union for structural `std.equals` (`M-Flag`).
+		export tagged_union : modifier_t = {
+			entity : meta.entity = meta.entity_of(in)
+			out_entity : meta.entity = meta.types.tagged_union(entity)
+			out : type = meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
+		// Marks a pointer type read-only in place (`M-Flag`, `MEM-Access`).
+		export read_only : modifier_t = {
+			entity : meta.entity = meta.entity_of(in)
+			out_entity : meta.entity = meta.types.read_only(entity)
 			out : type = meta.from_entity(out_entity)
 			_ : _ = std.return(out)
 		}
@@ -282,39 +306,48 @@ std : namespace = {
 			_ : _ = std.return(out)
 		}
 
-		// The type a pointer type points at; ill-formed for a non-pointer.
+		// Whether `T` is marked move-only (`V-Move`).
+		export is_move_only : shape_t = {
+			entity : meta.entity = meta.entity_of(T)
+			out : u1 = meta.types.is_move_only(entity)
+			_ : _ = std.return(out)
+		}
+
+		// Whether `T` is marked as a tagged union `{ tag, payload }` aggregate.
+		export is_tagged_union : shape_t = {
+			entity : meta.entity = meta.entity_of(T)
+			out : u1 = meta.types.is_tagged_union(entity)
+			_ : _ = std.return(out)
+		}
+
+		// Whether `T` was constructed by `std.arbitrarily_sized_integers.integer`.
+		export is_arbitrarily_sized_integer : shape_t = {
+			entity : meta.entity = meta.entity_of(T)
+			out : u1 = meta.types.is_arbitrarily_sized_integer(entity)
+			_ : _ = std.return(out)
+		}
+
+		// Alias for the memoized arbitrary-width integer type constructor (`std.arbitrarily_sized_integers.integer`).
+		export arbitrarily_sized_integer : alias = arbitrarily_sized_integers.integer
+
+		// The element type of an array or vector type, or the pointee of a pointer or function_pointer type (rule RF-Fields).
 		inner_type_t : type = (T: type) -> type
 		_ : type = compiler.always_comptime(inner_type_t)
 		_ : type = compiler.always_inline(inner_type_t)
-		export pointed_to_type : inner_type_t = {
+		export element_type : inner_type_t = {
 			entity : meta.entity = meta.entity_of(T)
-			out_entity : meta.entity = meta.types.pointed_to_type(entity)
+			out_entity : meta.entity = meta.types.element_type(entity)
 			out : type = meta.from_entity(out_entity)
 			_ : _ = std.return(out)
 		}
 
-		// The element type of an array type built by `array`, or the pointee of a pointer type (rule RF-Fields).
-		export element : inner_type_t = {
+		// The element count of an array type or lane count of a SIMD vector type; ill-formed otherwise (rules RF-Fields, SIMD-Vector).
+		element_count_t : type = (T: type) -> pointer_sized
+		_ : type = compiler.always_comptime(element_count_t)
+		_ : type = compiler.always_inline(element_count_t)
+		export element_count : element_count_t = {
 			entity : meta.entity = meta.entity_of(T)
-			out_entity : meta.entity = meta.types.element(entity)
-			out : type = meta.from_entity(out_entity)
-			_ : _ = std.return(out)
-		}
-
-		// The element count of an array type built by `array`; ill-formed otherwise.
-		array_size_t : type = (T: type) -> pointer_sized
-		_ : type = compiler.always_comptime(array_size_t)
-		_ : type = compiler.always_inline(array_size_t)
-		export array_size : array_size_t = {
-			entity : meta.entity = meta.entity_of(T)
-			out : pointer_sized = meta.types.array_size(entity)
-			_ : _ = std.return(out)
-		}
-
-		// The lane count of a SIMD vector type built by `vector`; ill-formed otherwise (`SIMD-Vector`).
-		export vector_lane_count : array_size_t = {
-			entity : meta.entity = meta.entity_of(T)
-			out : pointer_sized = meta.types.vector_lane_count(entity)
+			out : pointer_sized = meta.types.element_count(entity)
 			_ : _ = std.return(out)
 		}
 
@@ -362,13 +395,13 @@ std : namespace = {
 		field_pointer_t : type = (Tret: deduced type, Tobj: deduced type, object: Tobj, field: meta.entity) -> Tret
 		_ : type = compiler.always_inline(field_pointer_t)
 		export field_pointer : field_pointer_t = {
-			Aggregate : type = pointed_to_type(Tobj)
+			Aggregate : type = element_type(Tobj)
 			bit_offset : pointer_sized = field_offset_bits(Aggregate, field)
 			eight : pointer_sized = 8
 			zero : pointer_sized = 0
 			rem : pointer_sized = std.integer.remainder(bit_offset, eight)
 			byte_aligned : u1 = std.integer.is_equal(rem, zero)
-			msg : c_string = "field_pointer requires a byte-aligned field; use pointers.load_field or store_field for packed bitfields (RF-FieldPtr)"
+			msg : null_terminated_string = "field_pointer requires a byte-aligned field; use pointers.load_field or store_field for packed bitfields (RF-FieldPtr)"
 			_ : void = std.diagnostics.assert(byte_aligned, msg)
 			byte_offset_u : pointer_sized = std.integer.divide(bit_offset, eight)
 			byte_offset : pointer_difference = std.reinterpret_bits(byte_offset_u)
@@ -388,10 +421,30 @@ std : namespace = {
 	export pointer_sized : alias = machine.pointer_sized
 	// Signed pointer-width type (rule S-Numeric), distinct from `pointer_sized`: the result of pointer subtraction and the offset argument of `pointers.offset`.
 	export pointer_difference : alias = machine.pointer_difference
+	// Optional numeric types (rule T-Optional): absent when the machine does not provide them; ask `std.numbers.integer_available`, `std.numbers.float_available` or `std.numbers.bfloat_available`.
+	export u16 : alias = machine.u16
+	export u32 : alias = machine.u32
+	export u64 : alias = machine.u64
+	// Optional 128-bit unsigned integer (`T-Optional`, `S-Numeric`); check `std.numbers.integer_available(128, 0)` before using.
+	export u128 : alias = machine.u128
+	export i8 : alias = machine.i8
+	export i16 : alias = machine.i16
+	export i32 : alias = machine.i32
+	export i64 : alias = machine.i64
+	// Optional 128-bit signed integer (`T-Optional`, `S-Numeric`); check `std.numbers.integer_available(128, 1)` before using.
+	export i128 : alias = machine.i128
+	// Optional 16-bit half-precision float formats (`T-Optional`, `N-Float`, `S-Numeric`): IEEE binary16 (`f16`) and brain float16 (`bf16`).
+	export f16 : alias = machine.f16
+	export bf16 : alias = machine.bf16
+	// IEEE 754 binary32 and binary64 floats (`T-Optional`, `N-Float`).
+	export f32 : alias = machine.f32
+	export f64 : alias = machine.f64
+	// Optional 80-bit IEEE extended float (`x87` `long double`, 16-byte SysV storage) (`T-Optional`, `N-Float`); check `std.numbers.float_available(80)` before using.
+	export f80 : alias = machine.f80
 
 	export byte : alias = u8
 	export byte_pointer : type = types.pointer(byte)
-	export c_string : alias = byte_pointer
+	export null_terminated_string : alias = byte_pointer
 
 	// Spelled-out pointer aliases, because `Type` in the grammar is an identifier: a call like `std.types.pointer(T)` cannot appear in a type position.
 	export pointer_sized_pointer : type = types.pointer(pointer_sized)
@@ -407,16 +460,21 @@ std : namespace = {
 	// The one value of `void` (rule WF-Void): what a function without a return type returns, and what a block run only for its effects yields.
 	export nothing : void = void()
 
-	import_t : type = (path: c_string) -> pointer_sized
+	import_t : type = (path: null_terminated_string) -> pointer_sized
 	_ : type = types.always_comptime(import_t)
 	export import : import_t
+
+	// Returns the enclosing file's root scope entity for file-wide attribute, ABI, mangler, and ECRS query operations (`AT-Inherit`, `ABI-Override`, `SYM-Mangle`).
+	this_file_t : type = () -> meta.entity
+	_ : type = types.always_comptime(this_file_t)
+	export this_file : this_file_t
 
 	// Rule FP-Library: a loaded dynamic library, named by its entity.
 	// The floor's handle (rule H-Boot), so an operating system below `std` loads its libraries with the same type (rule OS-Target); always comptime, so it never reaches memory (rule MEM-Escape).
 	export library : alias = compiler.library
 
 	// Loads a library into the compiler for comptime calls, and records it as a dynamic dependency of every target the call is live for (rule FP-Library).
-	// `paths` holds one or more `c_string`s, tried in order at comptime and again when the program starts; the first that loads is the library.
+	// `paths` holds one or more `null_terminated_string`s, tried in order at comptime and again when the program starts; the first that loads is the library.
 	// Each is passed as written to the host's loader and to the linker; loading none is a compile error at comptime and stops the program before `main` at runtime.
 	load_library_t : type = (paths: pack) -> library
 	_ : type = types.always_comptime(load_library_t)
@@ -433,7 +491,6 @@ std : namespace = {
 		// Projects a field directly from a comptime aggregate value without touching memory (`AT-Core`, `MEM-Escape`).
 		export field_of : alias = compiler.field_of
 		// Identity equality for `entity` and other Level-0 always-comptime handles (`AT-Core`, `N-Kind`).
-		export handle_equal : alias = compiler.handle_equal
 		export entity_equal : alias = compiler.handle_equal
 
 		// Reserved Level-0 pinned ECRS core component schemas and enum/flag constants (`AT-Core`, `L-Mono`).
@@ -472,13 +529,13 @@ std : namespace = {
 			_ : _ = std.return(result)
 		}
 
-		name_of_t : type = (target: entity) -> c_string
+		name_of_t : type = (target: entity) -> null_terminated_string
 		_ : type = compiler.always_comptime(name_of_t)
 		export name_of : name_of_t = {
 			component : core.name = compiler.attributes.get(target, core.id_name)
 			text_field : entity = entity_of(core.name.text)
 			raw_text : compiler.byte_pointer = field_of(component, text_field)
-			result : c_string = compiler.retype_string(raw_text)
+			result : null_terminated_string = compiler.retype_string(raw_text)
 			_ : _ = std.return(result)
 		}
 
@@ -610,6 +667,18 @@ std : namespace = {
 			// Marks a two-field floating-point aggregate entity as a complex number type (`S-Field`, `T-Optional`).
 			export complex : modifier_t = {
 				result : entity = compiler.builder.apply_flag(target, flag_bits.complex_flag)
+				_ : _ = std.return(result)
+			}
+
+			// Marks a type entity move-only (`V-Move`).
+			export move_only : modifier_t = {
+				result : entity = compiler.builder.apply_flag(target, flag_bits.move_only_flag)
+				_ : _ = std.return(result)
+			}
+
+			// Marks a `{ tag, payload }` aggregate entity as a tagged union.
+			export tagged_union : modifier_t = {
+				result : entity = compiler.builder.apply_flag(target, flag_bits.tagged_union_flag)
 				_ : _ = std.return(result)
 			}
 
@@ -760,12 +829,30 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
-			// The entity of the type a pointer entity points at; ill-formed otherwise.
+			// Whether type entity `target` carries the move-only flag (`V-Move`).
+			export is_move_only : shape_t = {
+				result : u1 = has_flag(target, flag_bits.move_only_flag)
+				_ : _ = std.return(result)
+			}
+
+			// Whether type entity `target` carries the tagged-union flag.
+			export is_tagged_union : shape_t = {
+				result : u1 = has_flag(target, flag_bits.tagged_union_flag)
+				_ : _ = std.return(result)
+			}
+
+			// Whether type entity `target` carries `std.arbitrarily_sized_integers.info`.
+			export is_arbitrarily_sized_integer : shape_t = {
+				result : u1 = arbitrarily_sized_integers.is_arbitrarily_sized_integer_entity(target)
+				_ : _ = std.return(result)
+			}
+
+			// The element entity of an array or vector entity, or the pointee of a pointer or function_pointer entity.
 			inner_type_t : type = (target: entity) -> entity
 			_ : type = compiler.always_comptime(inner_type_t)
-			export pointed_to_type : inner_type_t = {
+			export element_type : inner_type_t = {
 				has_pointer_info : u1 = compiler.attributes.has(target, core.id_pointer_information)
-				message : c_string = "pointed_to_type requires a pointer, function_pointer, array, or vector type (RF-Fields)"
+				message : null_terminated_string = "element_type requires a pointer, function_pointer, array, or vector type (RF-Fields)"
 				_ : void = std.diagnostics.assert(has_pointer_info, message)
 				information : core.pointer_information = compiler.attributes.get(target, core.id_pointer_information)
 				pointee_field : entity = entity_of(core.pointer_information.pointee)
@@ -773,40 +860,19 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
-			// The element entity of an array or vector entity, or the pointee of a pointer entity.
-			export element : inner_type_t = {
-				has_pointer_info : u1 = compiler.attributes.has(target, core.id_pointer_information)
-				message : c_string = "element requires an array, vector, or pointer type (RF-Fields)"
-				_ : void = std.diagnostics.assert(has_pointer_info, message)
-				information : core.pointer_information = compiler.attributes.get(target, core.id_pointer_information)
-				pointee_field : entity = entity_of(core.pointer_information.pointee)
-				result : entity = field_of(information, pointee_field)
-				_ : _ = std.return(result)
-			}
-
-			// The element count of an array entity built by `array`; ill-formed otherwise.
-			array_size_t : type = (target: entity) -> pointer_sized
-			_ : type = compiler.always_comptime(array_size_t)
-			export array_size : array_size_t = {
-				is_array_type : u1 = is_array(target)
-				message : c_string = "array_size requires an array type (RF-Fields)"
-				_ : void = std.diagnostics.assert(is_array_type, message)
+			// The element count of an array entity or lane count of a SIMD vector entity; ill-formed otherwise (rules RF-Fields, SIMD-Vector).
+			element_count_t : type = (target: entity) -> pointer_sized
+			_ : type = compiler.always_comptime(element_count_t)
+			export element_count : element_count_t = {
+				is_arr : u1 = is_array(target)
+				is_vec : u1 = is_vector(target)
+				is_counted : u1 = std.logical_or(is_arr, is_vec)
+				message : null_terminated_string = "element_count requires an array or vector type (RF-Fields, SIMD-Vector)"
+				_ : void = std.diagnostics.assert(is_counted, message)
 				information : core.pointer_information = compiler.attributes.get(target, core.id_pointer_information)
 				count_field : entity = entity_of(core.pointer_information.element_count)
 				host_length : compiler.pointer_sized = field_of(information, count_field)
 				result : pointer_sized = resize_word(host_length)
-				_ : _ = std.return(result)
-			}
-
-			// The lane count of a SIMD vector entity built by `vector`; ill-formed otherwise (`SIMD-Vector`).
-			export vector_lane_count : array_size_t = {
-				is_vector_type : u1 = is_vector(target)
-				message : c_string = "vector_lane_count requires a vector type (SIMD-Vector)"
-				_ : void = std.diagnostics.assert(is_vector_type, message)
-				information : core.pointer_information = compiler.attributes.get(target, core.id_pointer_information)
-				count_field : entity = entity_of(core.pointer_information.element_count)
-				host_lanes : compiler.pointer_sized = field_of(information, count_field)
-				result : pointer_sized = resize_word(host_lanes)
 				_ : _ = std.return(result)
 			}
 
@@ -846,7 +912,7 @@ std : namespace = {
 			_ : type = compiler.always_comptime(field_offset_t)
 			export field_offset_bits : field_offset_t = {
 				has_parent : u1 = compiler.attributes.has(field, core.id_parent)
-				parent_msg : c_string = "field_offset_bits requires a field belonging to the queried type (RF-FieldPtr)"
+				parent_msg : null_terminated_string = "field_offset_bits requires a field belonging to the queried type (RF-FieldPtr)"
 				_ : void = std.diagnostics.assert(has_parent, parent_msg)
 				parent_comp : core.parent = compiler.attributes.get(field, core.id_parent)
 				block_field : entity = entity_of(core.parent.block)
@@ -854,7 +920,7 @@ std : namespace = {
 				belongs : u1 = entity_equal(owner, target)
 				_ : void = std.diagnostics.assert(belongs, parent_msg)
 				has_layout : u1 = compiler.attributes.has(field, core.id_field_layout)
-				message : c_string = "field_offset_bits requires a laid-out aggregate field entity (RF-Fields)"
+				message : null_terminated_string = "field_offset_bits requires a laid-out aggregate field entity (RF-Fields)"
 				_ : void = std.diagnostics.assert(has_layout, message)
 				layout : core.field_layout = compiler.attributes.get(field, core.id_field_layout)
 				offset_field : entity = entity_of(core.field_layout.offset_bits)
@@ -869,7 +935,9 @@ std : namespace = {
 			export shape_t : type = (e: entity) -> u1
 			_ : type = compiler.always_comptime(shape_t)
 			export is_integer : shape_t = {
-				out : u1 = has_flag(e, flag_bits.integer)
+				prim : u1 = has_flag(e, flag_bits.integer)
+				asi : u1 = arbitrarily_sized_integers.is_arbitrarily_sized_integer_entity(e)
+				out : u1 = std.logical_or(prim, asi)
 				_ : _ = std.return(out)
 			}
 
@@ -890,7 +958,16 @@ std : namespace = {
 			}
 
 			export is_signed : shape_t = {
-				out : u1 = has_flag(e, flag_bits.signed_flag)
+				is_asi : u1 = arbitrarily_sized_integers.is_arbitrarily_sized_integer_entity(e)
+				asi_b : block = {
+					s : u1 = arbitrarily_sized_integers.is_signed_entity(e)
+					_ : _ = std.block_result(s)
+				}
+				prim_b : block = {
+					s : u1 = has_flag(e, flag_bits.signed_flag)
+					_ : _ = std.block_result(s)
+				}
+				out : u1 = std.if(is_asi, asi_b, prim_b)
 				_ : _ = std.return(out)
 			}
 
@@ -938,9 +1015,18 @@ std : namespace = {
 			_ : type = compiler.always_comptime(bits_excluding_sign_t)
 			export bits_excluding_sign : bits_excluding_sign_t = {
 				is_int : u1 = is_integer(e)
-				msg : c_string = "bits_excluding_sign requires an integer type (N-Limits)"
+				msg : null_terminated_string = "bits_excluding_sign requires an integer type (N-Limits)"
 				_ : void = std.diagnostics.assert(is_int, msg)
-				bits : pointer_sized = types.size_bits(e)
+				is_asi : u1 = arbitrarily_sized_integers.is_arbitrarily_sized_integer_entity(e)
+				asi_w : block = {
+					w : pointer_sized = arbitrarily_sized_integers.bits_of_entity(e)
+					_ : _ = std.block_result(w)
+				}
+				prim_w : block = {
+					w : pointer_sized = types.size_bits(e)
+					_ : _ = std.block_result(w)
+				}
+				bits : pointer_sized = std.if(is_asi, asi_w, prim_w)
 				signed : u1 = is_signed(e)
 				signed_case : block = {
 					one : pointer_sized = 1
@@ -955,7 +1041,7 @@ std : namespace = {
 			}
 		}
 
-		// Entity-level function flags, linker/exception metadata modifiers, and irreducible host hooks (`RF-Wrapper`, `O-Visibility`, `O-Linker`).
+		// Entity-level function-type flags, ABI overrides, and irreducible host hooks (`RF-Wrapper`, `ABI-Override`, `FP-Address`).
 		functions : namespace = {
 			export modifier_t : type = (target: entity) -> entity
 			_ : type = compiler.always_comptime(modifier_t)
@@ -986,119 +1072,31 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
-			// Reads existing `linker_metadata` on `target` or returns defaults (`O-Visibility`, `O-Linker`).
-			read_linker_metadata_t : type = (target: entity) -> core.linker_metadata
-			_ : type = compiler.always_comptime(read_linker_metadata_t)
-			read_linker_metadata : read_linker_metadata_t = {
-				has_metadata : u1 = compiler.attributes.has(target, core.id_linker_metadata)
-				existing : block = {
-					current : core.linker_metadata = compiler.attributes.get(target, core.id_linker_metadata)
-					_ : _ = std.block_result(current)
-				}
-				defaults : block = {
-					empty : compiler.byte_pointer = ""
-					zero_priority : compiler.i32 = 0
-					fresh : core.linker_metadata = core.linker_metadata(linker_binding.default_binding, linker_visibility.default_visibility, empty, empty, zero_priority)
-					_ : _ = std.block_result(fresh)
-				}
-				result : core.linker_metadata = std.if(has_metadata, existing, defaults)
+			// Marks a function (or function type) as naked, suppressing compiler-generated prologue, epilogue, and frame setup (`REG-Phys`, `B-Naked`).
+			export mark_naked : modifier_t = {
+				result : entity = compiler.builder.apply_flag(target, flag_bits.naked_flag)
 				_ : _ = std.return(result)
 			}
 
-			// Marks `target` as a weak linker symbol (`STB_WEAK`, `O-Visibility`).
-			export set_weak : modifier_t = {
-				current : core.linker_metadata = read_linker_metadata(target)
-				visibility_field : entity = entity_of(core.linker_metadata.visibility)
-				group_field : entity = entity_of(core.linker_metadata.section_group)
-				version_field : entity = entity_of(core.linker_metadata.symbol_version)
-				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
-				visibility_value : compiler.byte = field_of(current, visibility_field)
-				section_group_value : compiler.byte_pointer = field_of(current, group_field)
-				version_value : compiler.byte_pointer = field_of(current, version_field)
-				priority_value : compiler.i32 = field_of(current, priority_field)
-				updated : core.linker_metadata = core.linker_metadata(linker_binding.weak, visibility_value, section_group_value, version_value, priority_value)
-				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
+			// Marks a function, function type, or namespace as no-red-zone, forbidding stack writes below the active stack pointer (`REG-Phys`).
+			export mark_no_red_zone : modifier_t = {
+				result : entity = compiler.builder.apply_flag(target, flag_bits.no_red_zone_flag)
+				_ : _ = std.return(result)
+			}
+
+			// Overrides the calling-convention ABI namespace on a namespace, function, prototype, or function type (`ABI-Override`, `ABI-Ptr`).
+			set_abi_t : type = (target: entity, abi_namespace: entity) -> entity
+			_ : type = compiler.always_comptime(set_abi_t)
+			export set_abi : set_abi_t = {
+				abi_attr : core.abi = core.abi(abi_namespace)
+				_ : core.abi = compiler.attributes.set(target, core.id_abi, abi_attr)
 				_ : _ = std.return(target)
 			}
 
-			// Sets ELF/COFF symbol visibility on `target` (`default_visibility`, `hidden`, or `protected`, `O-Visibility`).
-			set_visibility_t : type = (target: entity, visibility_value: compiler.byte) -> entity
-			_ : type = compiler.always_comptime(set_visibility_t)
-			export set_visibility : set_visibility_t = {
-				current : core.linker_metadata = read_linker_metadata(target)
-				binding_field : entity = entity_of(core.linker_metadata.binding)
-				group_field : entity = entity_of(core.linker_metadata.section_group)
-				version_field : entity = entity_of(core.linker_metadata.symbol_version)
-				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
-				binding_value : compiler.byte = field_of(current, binding_field)
-				section_group_value : compiler.byte_pointer = field_of(current, group_field)
-				version_value : compiler.byte_pointer = field_of(current, version_field)
-				priority_value : compiler.i32 = field_of(current, priority_field)
-				updated : core.linker_metadata = core.linker_metadata(binding_value, visibility_value, section_group_value, version_value, priority_value)
-				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
-				_ : _ = std.return(target)
-			}
-
-			// Sets an optional ELF symbol version tag (such as `"GLIBC_2.2.5"`) on `target` (`O-Visibility`).
-			set_string_metadata_t : type = (target: entity, text: c_string) -> entity
-			_ : type = compiler.always_comptime(set_string_metadata_t)
-			export set_symbol_version : set_string_metadata_t = {
-				current : core.linker_metadata = read_linker_metadata(target)
-				binding_field : entity = entity_of(core.linker_metadata.binding)
-				visibility_field : entity = entity_of(core.linker_metadata.visibility)
-				group_field : entity = entity_of(core.linker_metadata.section_group)
-				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
-				binding_value : compiler.byte = field_of(current, binding_field)
-				visibility_value : compiler.byte = field_of(current, visibility_field)
-				section_group_value : compiler.byte_pointer = field_of(current, group_field)
-				priority_value : compiler.i32 = field_of(current, priority_field)
-				host_version : compiler.byte_pointer = compiler.retype_string(text)
-				updated : core.linker_metadata = core.linker_metadata(binding_value, visibility_value, section_group_value, host_version, priority_value)
-				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
-				_ : _ = std.return(target)
-			}
-
-			// Places `target` into a COMDAT / section group for `--gc-sections` deduplication (`O-Linker`).
-			export set_section_group : set_string_metadata_t = {
-				current : core.linker_metadata = read_linker_metadata(target)
-				binding_field : entity = entity_of(core.linker_metadata.binding)
-				visibility_field : entity = entity_of(core.linker_metadata.visibility)
-				version_field : entity = entity_of(core.linker_metadata.symbol_version)
-				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
-				binding_value : compiler.byte = field_of(current, binding_field)
-				visibility_value : compiler.byte = field_of(current, visibility_field)
-				version_value : compiler.byte_pointer = field_of(current, version_field)
-				priority_value : compiler.i32 = field_of(current, priority_field)
-				host_group : compiler.byte_pointer = compiler.retype_string(text)
-				updated : core.linker_metadata = core.linker_metadata(binding_value, visibility_value, host_group, version_value, priority_value)
-				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
-				_ : _ = std.return(target)
-			}
-
-			// Registers `target` in `.init_array` (positive priority) or `.fini_array` (negative priority) (`O-Linker`).
-			set_initialization_priority_t : type = (target: entity, priority: compiler.i32) -> entity
-			_ : type = compiler.always_comptime(set_initialization_priority_t)
-			export set_initialization_priority : set_initialization_priority_t = {
-				current : core.linker_metadata = read_linker_metadata(target)
-				binding_field : entity = entity_of(core.linker_metadata.binding)
-				visibility_field : entity = entity_of(core.linker_metadata.visibility)
-				group_field : entity = entity_of(core.linker_metadata.section_group)
-				version_field : entity = entity_of(core.linker_metadata.symbol_version)
-				binding_value : compiler.byte = field_of(current, binding_field)
-				visibility_value : compiler.byte = field_of(current, visibility_field)
-				section_group_value : compiler.byte_pointer = field_of(current, group_field)
-				version_value : compiler.byte_pointer = field_of(current, version_field)
-				updated : core.linker_metadata = core.linker_metadata(binding_value, visibility_value, section_group_value, version_value, priority)
-				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
-				_ : _ = std.return(target)
-			}
-
-			// Attaches an `.eh_frame` CIE personality routine entity to `target` (`AT-Core`, `O-Linker`).
-			set_exception_personality_t : type = (target: entity, personality_function: entity) -> entity
-			_ : type = compiler.always_comptime(set_exception_personality_t)
-			export set_exception_personality : set_exception_personality_t = {
-				personality : core.exception_personality = core.exception_personality(personality_function)
-				_ : core.exception_personality = compiler.attributes.set(target, core.id_exception_personality, personality)
+			// Resets `target` to the target's default calling-convention ABI, blocking inheritance from enclosing namespaces (`ABI-Override`).
+			export reset_abi : modifier_t = {
+				abi_attr : core.abi = core.abi(compiler.invalid_entity)
+				_ : core.abi = compiler.attributes.set(target, core.id_abi, abi_attr)
 				_ : _ = std.return(target)
 			}
 
@@ -1107,10 +1105,6 @@ std : namespace = {
 			address_t : type = (function: entity) -> entity
 			_ : type = compiler.always_comptime(address_t)
 			export address : address_t
-
-			set_symbol_name_t : type = (function: entity, new_name: c_string) -> entity
-			_ : type = compiler.always_comptime(set_symbol_name_t)
-			export set_symbol_name : set_symbol_name_t
 
 			// The entity form of `std.functions.bind_arguments` (rule FP-Bind): every element of `arguments` is an entity, bound in order to the function's leading parameters.
 			bind_arguments_t : type = (function: entity, arguments: pack) -> entity
@@ -1130,6 +1124,288 @@ std : namespace = {
 			add_overload_t : type = (overloads: entity, function: entity) -> entity
 			_ : type = compiler.always_comptime(add_overload_t)
 			export add_overload : add_overload_t
+		}
+
+		// Entity-level linker, visibility, mangling, and exception-unwinding modifiers working uniformly on functions, statics, and namespaces (`M-SymbolName`, `O-Visibility`, `O-Linker`, `SYM-Mangle`).
+		symbols : namespace = {
+			export modifier_t : type = (target: entity) -> entity
+			_ : type = compiler.always_comptime(modifier_t)
+
+			// Reads existing `linker_metadata` on `target` or returns defaults (`O-Visibility`, `O-Linker`).
+			read_linker_metadata_t : type = (target: entity) -> core.linker_metadata
+			_ : type = compiler.always_comptime(read_linker_metadata_t)
+			read_linker_metadata : read_linker_metadata_t = {
+				has_metadata : u1 = compiler.attributes.has(target, core.id_linker_metadata)
+				existing : block = {
+					current : core.linker_metadata = compiler.attributes.get(target, core.id_linker_metadata)
+					_ : _ = std.block_result(current)
+				}
+				defaults : block = {
+					empty : compiler.byte_pointer = ""
+					zero_priority : compiler.i32 = 0
+					zero_used : compiler.byte = 0
+					fresh : core.linker_metadata = core.linker_metadata(linker_binding.default_binding, linker_visibility.default_visibility, empty, empty, zero_priority, empty, empty, zero_used)
+					_ : _ = std.block_result(fresh)
+				}
+				result : core.linker_metadata = std.if(has_metadata, existing, defaults)
+				_ : _ = std.return(result)
+			}
+
+			set_symbol_name_t : type = (symbol: entity, new_name: null_terminated_string) -> entity
+			_ : type = compiler.always_comptime(set_symbol_name_t)
+			export set_symbol_name : set_symbol_name_t
+
+			// Marks `target` as a weak linker symbol (`STB_WEAK`, `O-Visibility`).
+			export set_weak : modifier_t = {
+				current : core.linker_metadata = read_linker_metadata(target)
+				visibility_field : entity = entity_of(core.linker_metadata.visibility)
+				group_field : entity = entity_of(core.linker_metadata.section_group)
+				version_field : entity = entity_of(core.linker_metadata.symbol_version)
+				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
+				section_field : entity = entity_of(core.linker_metadata.section_name)
+				alias_field : entity = entity_of(core.linker_metadata.alias_target)
+				used_field : entity = entity_of(core.linker_metadata.is_used)
+				visibility_value : compiler.byte = field_of(current, visibility_field)
+				section_group_value : compiler.byte_pointer = field_of(current, group_field)
+				version_value : compiler.byte_pointer = field_of(current, version_field)
+				priority_value : compiler.i32 = field_of(current, priority_field)
+				section_value : compiler.byte_pointer = field_of(current, section_field)
+				alias_value : compiler.byte_pointer = field_of(current, alias_field)
+				used_value : compiler.byte = field_of(current, used_field)
+				updated : core.linker_metadata = core.linker_metadata(linker_binding.weak, visibility_value, section_group_value, version_value, priority_value, section_value, alias_value, used_value)
+				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
+				_ : _ = std.return(target)
+			}
+
+			// Marks `target` as an explicit strong linker symbol, overriding an inherited `weak` namespace (`O-Visibility`, `AT-Inherit`).
+			export set_strong : modifier_t = {
+				current : core.linker_metadata = read_linker_metadata(target)
+				visibility_field : entity = entity_of(core.linker_metadata.visibility)
+				group_field : entity = entity_of(core.linker_metadata.section_group)
+				version_field : entity = entity_of(core.linker_metadata.symbol_version)
+				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
+				section_field : entity = entity_of(core.linker_metadata.section_name)
+				alias_field : entity = entity_of(core.linker_metadata.alias_target)
+				used_field : entity = entity_of(core.linker_metadata.is_used)
+				visibility_value : compiler.byte = field_of(current, visibility_field)
+				section_group_value : compiler.byte_pointer = field_of(current, group_field)
+				version_value : compiler.byte_pointer = field_of(current, version_field)
+				priority_value : compiler.i32 = field_of(current, priority_field)
+				section_value : compiler.byte_pointer = field_of(current, section_field)
+				alias_value : compiler.byte_pointer = field_of(current, alias_field)
+				used_value : compiler.byte = field_of(current, used_field)
+				updated : core.linker_metadata = core.linker_metadata(linker_binding.strong, visibility_value, section_group_value, version_value, priority_value, section_value, alias_value, used_value)
+				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
+				_ : _ = std.return(target)
+			}
+
+			// Marks `target` as guaranteed not to throw or unwind (elides unwind landing pads).
+			export mark_no_unwind : modifier_t = {
+				result : entity = compiler.builder.apply_flag(target, flag_bits.no_unwind_flag)
+				_ : _ = std.return(result)
+			}
+
+			// Sets ELF symbol visibility on `target` (`0` = default, `1` = hidden, `2` = protected; `O-Visibility`, `AT-Inherit`).
+			set_visibility_t : type = (target: entity, visibility_value: u8) -> entity
+			_ : type = compiler.always_comptime(set_visibility_t)
+			export set_visibility : set_visibility_t = {
+				current : core.linker_metadata = read_linker_metadata(target)
+				binding_field : entity = entity_of(core.linker_metadata.binding)
+				group_field : entity = entity_of(core.linker_metadata.section_group)
+				version_field : entity = entity_of(core.linker_metadata.symbol_version)
+				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
+				section_field : entity = entity_of(core.linker_metadata.section_name)
+				alias_field : entity = entity_of(core.linker_metadata.alias_target)
+				used_field : entity = entity_of(core.linker_metadata.is_used)
+				binding_value : compiler.byte = field_of(current, binding_field)
+				section_group_value : compiler.byte_pointer = field_of(current, group_field)
+				version_value : compiler.byte_pointer = field_of(current, version_field)
+				priority_value : compiler.i32 = field_of(current, priority_field)
+				section_value : compiler.byte_pointer = field_of(current, section_field)
+				alias_value : compiler.byte_pointer = field_of(current, alias_field)
+				used_value : compiler.byte = field_of(current, used_field)
+				host_visibility : compiler.byte = resize_word(visibility_value)
+				is_def : u1 = std.integer.is_equal(host_visibility, linker_visibility.default_visibility)
+				explicit_blk : block = {
+					_ : _ = std.block_result(linker_visibility.explicit_default)
+				}
+				keep_blk : block = {
+					_ : _ = std.block_result(host_visibility)
+				}
+				stored_visibility : compiler.byte = std.if(is_def, explicit_blk, keep_blk)
+				updated : core.linker_metadata = core.linker_metadata(binding_value, stored_visibility, section_group_value, version_value, priority_value, section_value, alias_value, used_value)
+				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
+				_ : _ = std.return(target)
+			}
+
+			// Sets an optional ELF symbol version tag (such as `"GLIBC_2.2.5"`) on `target` (`O-Visibility`).
+			set_string_metadata_t : type = (target: entity, text: null_terminated_string) -> entity
+			_ : type = compiler.always_comptime(set_string_metadata_t)
+			export set_symbol_version : set_string_metadata_t = {
+				current : core.linker_metadata = read_linker_metadata(target)
+				binding_field : entity = entity_of(core.linker_metadata.binding)
+				visibility_field : entity = entity_of(core.linker_metadata.visibility)
+				group_field : entity = entity_of(core.linker_metadata.section_group)
+				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
+				section_field : entity = entity_of(core.linker_metadata.section_name)
+				alias_field : entity = entity_of(core.linker_metadata.alias_target)
+				used_field : entity = entity_of(core.linker_metadata.is_used)
+				binding_value : compiler.byte = field_of(current, binding_field)
+				visibility_value : compiler.byte = field_of(current, visibility_field)
+				section_group_value : compiler.byte_pointer = field_of(current, group_field)
+				priority_value : compiler.i32 = field_of(current, priority_field)
+				section_value : compiler.byte_pointer = field_of(current, section_field)
+				alias_value : compiler.byte_pointer = field_of(current, alias_field)
+				used_value : compiler.byte = field_of(current, used_field)
+				host_version : compiler.byte_pointer = compiler.retype_string(text)
+				updated : core.linker_metadata = core.linker_metadata(binding_value, visibility_value, section_group_value, host_version, priority_value, section_value, alias_value, used_value)
+				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
+				_ : _ = std.return(target)
+			}
+
+			// Places `target` into a COMDAT / section group for `--gc-sections` deduplication (`O-Linker`).
+			export set_section_group : set_string_metadata_t = {
+				current : core.linker_metadata = read_linker_metadata(target)
+				binding_field : entity = entity_of(core.linker_metadata.binding)
+				visibility_field : entity = entity_of(core.linker_metadata.visibility)
+				version_field : entity = entity_of(core.linker_metadata.symbol_version)
+				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
+				section_field : entity = entity_of(core.linker_metadata.section_name)
+				alias_field : entity = entity_of(core.linker_metadata.alias_target)
+				used_field : entity = entity_of(core.linker_metadata.is_used)
+				binding_value : compiler.byte = field_of(current, binding_field)
+				visibility_value : compiler.byte = field_of(current, visibility_field)
+				version_value : compiler.byte_pointer = field_of(current, version_field)
+				priority_value : compiler.i32 = field_of(current, priority_field)
+				section_value : compiler.byte_pointer = field_of(current, section_field)
+				alias_value : compiler.byte_pointer = field_of(current, alias_field)
+				used_value : compiler.byte = field_of(current, used_field)
+				host_group : compiler.byte_pointer = compiler.retype_string(text)
+				updated : core.linker_metadata = core.linker_metadata(binding_value, visibility_value, host_group, version_value, priority_value, section_value, alias_value, used_value)
+				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
+				_ : _ = std.return(target)
+			}
+
+			// Places `target` (function, static, or namespace) into the custom output `section` created by `compiler.sections.make` (`O-Section`, `AT-Inherit`).
+			set_section_t : type = (target: entity, section: compiler.section) -> entity
+			_ : type = compiler.always_comptime(set_section_t)
+			export set_section : set_section_t = {
+				current : core.linker_metadata = read_linker_metadata(target)
+				binding_field : entity = entity_of(core.linker_metadata.binding)
+				visibility_field : entity = entity_of(core.linker_metadata.visibility)
+				group_field : entity = entity_of(core.linker_metadata.section_group)
+				version_field : entity = entity_of(core.linker_metadata.symbol_version)
+				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
+				alias_field : entity = entity_of(core.linker_metadata.alias_target)
+				used_field : entity = entity_of(core.linker_metadata.is_used)
+				binding_value : compiler.byte = field_of(current, binding_field)
+				visibility_value : compiler.byte = field_of(current, visibility_field)
+				section_group_value : compiler.byte_pointer = field_of(current, group_field)
+				version_value : compiler.byte_pointer = field_of(current, version_field)
+				priority_value : compiler.i32 = field_of(current, priority_field)
+				alias_value : compiler.byte_pointer = field_of(current, alias_field)
+				used_value : compiler.byte = field_of(current, used_field)
+				host_section : compiler.byte_pointer = compiler.sections.name(section)
+				updated : core.linker_metadata = core.linker_metadata(binding_value, visibility_value, section_group_value, version_value, priority_value, host_section, alias_value, used_value)
+				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
+				_ : _ = std.return(target)
+			}
+
+			// Registers `target` in `.init_array` (positive priority) or `.fini_array` (negative priority) (`O-Linker`).
+			set_initialization_priority_t : type = (Tpriority: deduced type, target: entity, priority: Tpriority) -> entity
+			_ : type = compiler.always_comptime(set_initialization_priority_t)
+			export set_initialization_priority : set_initialization_priority_t = {
+				current : core.linker_metadata = read_linker_metadata(target)
+				binding_field : entity = entity_of(core.linker_metadata.binding)
+				visibility_field : entity = entity_of(core.linker_metadata.visibility)
+				group_field : entity = entity_of(core.linker_metadata.section_group)
+				version_field : entity = entity_of(core.linker_metadata.symbol_version)
+				section_field : entity = entity_of(core.linker_metadata.section_name)
+				alias_field : entity = entity_of(core.linker_metadata.alias_target)
+				used_field : entity = entity_of(core.linker_metadata.is_used)
+				binding_value : compiler.byte = field_of(current, binding_field)
+				visibility_value : compiler.byte = field_of(current, visibility_field)
+				section_group_value : compiler.byte_pointer = field_of(current, group_field)
+				version_value : compiler.byte_pointer = field_of(current, version_field)
+				section_value : compiler.byte_pointer = field_of(current, section_field)
+				alias_value : compiler.byte_pointer = field_of(current, alias_field)
+				used_value : compiler.byte = field_of(current, used_field)
+				host_priority : compiler.i32 = resize_word(priority)
+				updated : core.linker_metadata = core.linker_metadata(binding_value, visibility_value, section_group_value, version_value, host_priority, section_value, alias_value, used_value)
+				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
+				_ : _ = std.return(target)
+			}
+
+			// Emits `target` as a linker alias sharing the address and section of the symbol named `text` (`O-Linker`).
+			export set_alias : set_string_metadata_t = {
+				current : core.linker_metadata = read_linker_metadata(target)
+				binding_field : entity = entity_of(core.linker_metadata.binding)
+				visibility_field : entity = entity_of(core.linker_metadata.visibility)
+				group_field : entity = entity_of(core.linker_metadata.section_group)
+				version_field : entity = entity_of(core.linker_metadata.symbol_version)
+				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
+				section_field : entity = entity_of(core.linker_metadata.section_name)
+				used_field : entity = entity_of(core.linker_metadata.is_used)
+				binding_value : compiler.byte = field_of(current, binding_field)
+				visibility_value : compiler.byte = field_of(current, visibility_field)
+				section_group_value : compiler.byte_pointer = field_of(current, group_field)
+				version_value : compiler.byte_pointer = field_of(current, version_field)
+				priority_value : compiler.i32 = field_of(current, priority_field)
+				section_value : compiler.byte_pointer = field_of(current, section_field)
+				used_value : compiler.byte = field_of(current, used_field)
+				host_alias : compiler.byte_pointer = compiler.retype_string(text)
+				updated : core.linker_metadata = core.linker_metadata(binding_value, visibility_value, section_group_value, version_value, priority_value, section_value, host_alias, used_value)
+				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
+				_ : _ = std.return(target)
+			}
+
+			// Marks `target` (function, static, or namespace) as used so dead-code stripping retains it (`O-Linker`).
+			export mark_used : modifier_t = {
+				current : core.linker_metadata = read_linker_metadata(target)
+				binding_field : entity = entity_of(core.linker_metadata.binding)
+				visibility_field : entity = entity_of(core.linker_metadata.visibility)
+				group_field : entity = entity_of(core.linker_metadata.section_group)
+				version_field : entity = entity_of(core.linker_metadata.symbol_version)
+				priority_field : entity = entity_of(core.linker_metadata.initialization_priority)
+				section_field : entity = entity_of(core.linker_metadata.section_name)
+				alias_field : entity = entity_of(core.linker_metadata.alias_target)
+				binding_value : compiler.byte = field_of(current, binding_field)
+				visibility_value : compiler.byte = field_of(current, visibility_field)
+				section_group_value : compiler.byte_pointer = field_of(current, group_field)
+				version_value : compiler.byte_pointer = field_of(current, version_field)
+				priority_value : compiler.i32 = field_of(current, priority_field)
+				section_value : compiler.byte_pointer = field_of(current, section_field)
+				alias_value : compiler.byte_pointer = field_of(current, alias_field)
+				one_used : compiler.byte = 1
+				updated : core.linker_metadata = core.linker_metadata(binding_value, visibility_value, section_group_value, version_value, priority_value, section_value, alias_value, one_used)
+				_ : core.linker_metadata = compiler.attributes.set(target, core.id_linker_metadata, updated)
+				_ : _ = std.return(target)
+			}
+
+			// Attaches an `.eh_frame` CIE personality routine entity to `target` (`AT-Core`, `O-Linker`).
+			set_exception_personality_t : type = (target: entity, personality_function: entity) -> entity
+			_ : type = compiler.always_comptime(set_exception_personality_t)
+			export set_exception_personality : set_exception_personality_t = {
+				personality : core.exception_personality = core.exception_personality(personality_function)
+				_ : core.exception_personality = compiler.attributes.set(target, core.id_exception_personality, personality)
+				_ : _ = std.return(target)
+			}
+
+			// Attaches a pure-DOIR symbol mangler function or namespace exporting `mangle` to `target` (`SYM-Mangle`).
+			set_mangler_t : type = (target: entity, mangler: entity) -> entity
+			_ : type = compiler.always_comptime(set_mangler_t)
+			export set_mangler : set_mangler_t = {
+				mangler_attr : core.mangler = core.mangler(mangler, compiler.attributes.mangler_mode.hook)
+				_ : core.mangler = compiler.attributes.set(target, core.id_mangler, mangler_attr)
+				_ : _ = std.return(target)
+			}
+
+			// Resets `target` to emit its plain declaration `Name`, blocking any inherited mangler hook (`SYM-Mangle`).
+			export set_unmangled : modifier_t = {
+				mangler_attr : core.mangler = core.mangler(compiler.invalid_entity, compiler.attributes.mangler_mode.unmangled)
+				_ : core.mangler = compiler.attributes.set(target, core.id_mangler, mangler_attr)
+				_ : _ = std.return(target)
+			}
 		}
 
 		// Entity-level modifiers for external static data symbols (`I-Extern`, `MEM-TLS`, `FP-Load`).
@@ -1180,7 +1456,7 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
-			id_of_name_t : type = (name: c_string) -> pointer_sized
+			id_of_name_t : type = (name: null_terminated_string) -> pointer_sized
 			_ : type = compiler.always_comptime(id_of_name_t)
 			export id_of_name : id_of_name_t = {
 				host_name : compiler.byte_pointer = compiler.retype_string(name)
@@ -1189,11 +1465,24 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
+			set_inheritable_t : type = (attribute_type: entity) -> entity
+			_ : type = compiler.always_comptime(set_inheritable_t)
+			export set_inheritable : set_inheritable_t = {
+				result : entity = compiler.attributes.set_inheritable(attribute_type)
+				_ : _ = std.return(result)
+			}
+
 			has_t : type = (target: entity, attribute: entity) -> u1
 			_ : type = compiler.always_comptime(has_t)
 			export has : has_t = {
 				host_id : compiler.pointer_sized = compiler.attributes.id_of_type(attribute)
 				result : u1 = compiler.attributes.has(target, host_id)
+				_ : _ = std.return(result)
+			}
+
+			export has_effective : has_t = {
+				host_id : compiler.pointer_sized = compiler.attributes.id_of_type(attribute)
+				result : u1 = compiler.attributes.has_effective(target, host_id)
 				_ : _ = std.return(result)
 			}
 
@@ -1218,6 +1507,12 @@ std : namespace = {
 			export get : get_t = {
 				host_id : compiler.pointer_sized = compiler.attributes.id_of_type(attribute)
 				result : T = compiler.attributes.get(target, host_id)
+				_ : _ = std.return(result)
+			}
+
+			export get_effective : get_t = {
+				host_id : compiler.pointer_sized = compiler.attributes.id_of_type(attribute)
+				result : T = compiler.attributes.get_effective(target, host_id)
 				_ : _ = std.return(result)
 			}
 
@@ -1248,9 +1543,9 @@ std : namespace = {
 			}
 		}
 
-		// Programmatic IR builder and store-rewriting surface wrapping Level-0 `compiler.builder` with target-width `std` types (`IR-Build`, `IR-Invariants`, `IR-Clone`, `L-Bind`, `OPT-Block`).
+		// Programmatic IR inspection, construction, and store-rewriting surface wrapping Level-0 `compiler.builder` with target-width `std` types (`IR-Build`, `IR-Invariants`, `IR-Clone`, `L-Bind`, `OPT-Block`).
 		builder : namespace = {
-			create_scope_t : type = (parent: entity, insert_before: entity, name: c_string) -> entity
+			create_scope_t : type = (parent: entity, insert_before: entity, name: null_terminated_string) -> entity
 			_ : type = compiler.always_comptime(create_scope_t)
 			_ : type = compiler.always_inline(create_scope_t)
 			export create_block : create_scope_t = {
@@ -1269,7 +1564,7 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
-			create_function_type_t : type = (parent: entity, insert_before: entity, name: c_string, return_type: entity) -> entity
+			create_function_type_t : type = (parent: entity, insert_before: entity, name: null_terminated_string, return_type: entity) -> entity
 			_ : type = compiler.always_comptime(create_function_type_t)
 			_ : type = compiler.always_inline(create_function_type_t)
 			export create_function_type : create_function_type_t = {
@@ -1278,7 +1573,7 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
-			create_parameter_t : type = (function_type: entity, name: c_string, parameter_type: entity) -> entity
+			create_parameter_t : type = (function_type: entity, name: null_terminated_string, parameter_type: entity) -> entity
 			_ : type = compiler.always_comptime(create_parameter_t)
 			_ : type = compiler.always_inline(create_parameter_t)
 			export create_parameter : create_parameter_t = {
@@ -1287,7 +1582,7 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
-			create_typed_declaration_t : type = (parent: entity, insert_before: entity, name: c_string, declaration_type: entity) -> entity
+			create_typed_declaration_t : type = (parent: entity, insert_before: entity, name: null_terminated_string, declaration_type: entity) -> entity
 			_ : type = compiler.always_comptime(create_typed_declaration_t)
 			_ : type = compiler.always_inline(create_typed_declaration_t)
 			export create_function : create_typed_declaration_t = {
@@ -1306,11 +1601,21 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
-			export create_integer_constant : alias = compiler.builder.create_integer_constant
-			export create_float_constant : alias = compiler.builder.create_float_constant
-			export create_constant : alias = compiler.builder.create_integer_constant
+			create_bits_constant_t : type = (Tbits: deduced type, block: entity, insert_before: entity, type_entity: entity, bits: Tbits) -> entity
+			_ : type = compiler.always_comptime(create_bits_constant_t)
+			_ : type = compiler.always_inline(create_bits_constant_t)
+			export create_integer_constant : create_bits_constant_t = {
+				host_bits : compiler.u64 = resize_word(bits)
+				result : entity = compiler.builder.create_integer_constant(block, insert_before, type_entity, host_bits)
+				_ : _ = std.return(result)
+			}
+			export create_float_constant : create_bits_constant_t = {
+				host_bits : compiler.u64 = resize_word(bits)
+				result : entity = compiler.builder.create_float_constant(block, insert_before, type_entity, host_bits)
+				_ : _ = std.return(result)
+			}
 
-			create_byte_constant_t : type = (block: entity, insert_before: entity, type_entity: entity, data: c_string, length: pointer_sized) -> entity
+			create_byte_constant_t : type = (block: entity, insert_before: entity, type_entity: entity, data: null_terminated_string, length: pointer_sized) -> entity
 			_ : type = compiler.always_comptime(create_byte_constant_t)
 			_ : type = compiler.always_inline(create_byte_constant_t)
 			export create_byte_constant : create_byte_constant_t = {
@@ -1331,7 +1636,6 @@ std : namespace = {
 				result : entity = compiler.builder.statement_at(owner, host_index)
 				_ : _ = std.return(result)
 			}
-			export statement : alias = statement_at
 			export argument_at : indexed_t = {
 				host_index : compiler.pointer_sized = resize_word(index)
 				result : entity = compiler.builder.argument_at(owner, host_index)
@@ -1366,9 +1670,17 @@ std : namespace = {
 
 			export move_statement : alias = compiler.builder.move_statement
 			export remove_statement : alias = compiler.builder.remove_statement
-			export apply_flag : alias = compiler.builder.apply_flag
 
-			set_source_location_t : type = (target: entity, file: c_string, byte_start: pointer_sized, byte_end: pointer_sized) -> entity
+			apply_flag_t : type = (Tbits: deduced type, target: entity, flag_bit: Tbits) -> entity
+			_ : type = compiler.always_comptime(apply_flag_t)
+			_ : type = compiler.always_inline(apply_flag_t)
+			export apply_flag : apply_flag_t = {
+				host_bits : compiler.u64 = resize_word(flag_bit)
+				result : entity = compiler.builder.apply_flag(target, host_bits)
+				_ : _ = std.return(result)
+			}
+
+			set_source_location_t : type = (target: entity, file: null_terminated_string, byte_start: pointer_sized, byte_end: pointer_sized) -> entity
 			_ : type = compiler.always_comptime(set_source_location_t)
 			_ : type = compiler.always_inline(set_source_location_t)
 			export set_source_location : set_source_location_t = {
@@ -1389,19 +1701,53 @@ std : namespace = {
 				result : entity = compiler.builder.extra_successor_at(statement, host_index)
 				_ : _ = std.return(result)
 			}
-		}
 
-		// Compatibility IR inspection and rewriting namespace wrapping Level-0 `compiler.attributes` and `std.meta.builder` (`L-Bind`, `L-Sema`, `L-Lower`).
-		export ir : namespace = {
+			use_count_t : type = (target: entity) -> pointer_sized
+			_ : type = compiler.always_comptime(use_count_t)
+			_ : type = compiler.always_inline(use_count_t)
+			export use_count : use_count_t = {
+				host_count : compiler.pointer_sized = compiler.builder.use_count(target)
+				result : pointer_sized = resize_word(host_count)
+				_ : _ = std.return(result)
+			}
+
+			export use_at : indexed_t = {
+				host_index : compiler.pointer_sized = resize_word(index)
+				result : entity = compiler.builder.use_at(owner, host_index)
+				_ : _ = std.return(result)
+			}
+
+			report_diagnostic_t : type = (severity: u8, message: null_terminated_string, help: null_terminated_string, target: entity) -> entity
+			_ : type = compiler.always_comptime(report_diagnostic_t)
+			_ : type = compiler.always_inline(report_diagnostic_t)
+			export report_diagnostic : report_diagnostic_t = {
+				host_severity : compiler.byte = resize_word(severity)
+				host_message : compiler.byte_pointer = compiler.retype_string(message)
+				host_help : compiler.byte_pointer = compiler.retype_string(help)
+				result : entity = compiler.builder.report_diagnostic(host_severity, host_message, host_help, target)
+				_ : _ = std.return(result)
+			}
+
+			export verify : alias = compiler.builder.verify
+			export clear_arguments : alias = compiler.builder.clear_arguments
+			export clear_parameters : alias = compiler.builder.clear_parameters
+			export append_parameter : alias = compiler.builder.append_parameter
+			export set_return_type : alias = compiler.builder.set_return_type
+			export create_entity_constant : alias = compiler.builder.create_entity_constant
+			export set_lowered_from : alias = compiler.builder.set_lowered_from
+			export set_type_entity : alias = compiler.builder.set_type_entity
+			export array_type : indexed_t = {
+				host_count : compiler.pointer_sized = resize_word(index)
+				result : entity = compiler.builder.array_type(owner, host_count)
+				_ : _ = std.return(result)
+			}
+
+			// IR inspection helpers over Level-0 `compiler.attributes` (`L-Bind`, `L-Sema`, `L-Lower`).
 			predicate_t : type = (e: entity) -> u1
 			_ : type = compiler.always_comptime(predicate_t)
 			_ : type = compiler.always_inline(predicate_t)
 			export is_call : predicate_t = {
 				result : u1 = compiler.attributes.has(e, core.id_call_information)
-				_ : _ = std.return(result)
-			}
-			export has_body : predicate_t = {
-				result : u1 = compiler.attributes.has(e, core.id_block)
 				_ : _ = std.return(result)
 			}
 			export is_block : predicate_t = {
@@ -1443,23 +1789,6 @@ std : namespace = {
 				result : pointer_sized = resize_word(raw_bits)
 				_ : _ = std.return(result)
 			}
-
-			create_constant_t : type = (block: entity, insert_before: entity, type_entity: entity, bits: pointer_sized) -> entity
-			_ : type = compiler.always_comptime(create_constant_t)
-			_ : type = compiler.always_inline(create_constant_t)
-			export create_constant : create_constant_t = {
-				host_bits : compiler.u64 = resize_word(bits)
-				result : entity = compiler.builder.create_integer_constant(block, insert_before, type_entity, host_bits)
-				_ : _ = std.return(result)
-			}
-
-			export statement : alias = builder.statement_at
-			export replace_callee : alias = builder.replace_callee
-			export replace_argument : alias = builder.replace_argument
-			export replace_uses : alias = builder.replace_uses
-			export create_call : alias = builder.create_call
-			export append_argument : alias = builder.append_argument
-			export remove_statement : alias = builder.remove_statement
 		}
 	}
 
@@ -1530,79 +1859,41 @@ std : namespace = {
 			_ : _ = std.return(out)
 		}
 
-		// Renames `function`'s symbol in place, like every modifier (rule M-SymbolName); the result names the same function.
-		set_symbol_name_t : type = (T: deduced type, function: T, new_name: c_string) -> T
-		_ : type = types.always_comptime(set_symbol_name_t)
-		_ : type = functions.always_inline(set_symbol_name_t)
-		export set_symbol_name : set_symbol_name_t = {
-			function_entity : meta.entity = meta.entity_of(function)
-			out_entity : meta.entity = meta.functions.set_symbol_name(function_entity, new_name)
-			out : T = meta.from_entity(out_entity)
-			_ : _ = std.return(out)
+		// Overrides the calling-convention ABI namespace on a namespace, function, prototype, or function type in place (`ABI-Override`, `ABI-Ptr`).
+		set_abi_t : type = (T: deduced type, Tabi: deduced type, target: T, abi_namespace: Tabi) -> T
+		_ : type = types.always_comptime(set_abi_t)
+		_ : type = functions.always_inline(set_abi_t)
+		export set_abi : set_abi_t = {
+			target_entity : meta.entity = meta.entity_of(target)
+			abi_entity : meta.entity = meta.entity_of(abi_namespace)
+			out_entity : meta.entity = meta.functions.set_abi(target_entity, abi_entity)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
 		}
 
-		// Symbol visibility constants for `set_visibility` (`O-Visibility`).
-		export visibility_default : alias = compiler.attributes.linker_visibility.default_visibility
-		export visibility_hidden : alias = compiler.attributes.linker_visibility.hidden
-		export visibility_protected : alias = compiler.attributes.linker_visibility.protected
-
-		// Marks `function` as a weak native symbol (`STB_WEAK`) in place (`O-Visibility`).
+		// Resets `function` (or namespace/type) to the target's default ABI, blocking inheritance (`ABI-Override`).
 		function_unary_t : type = (T: deduced type, function: T) -> T
 		_ : type = types.always_comptime(function_unary_t)
 		_ : type = functions.always_inline(function_unary_t)
-		export set_weak : function_unary_t = {
+		export reset_abi : function_unary_t = {
 			function_entity : meta.entity = meta.entity_of(function)
-			out_entity : meta.entity = meta.functions.set_weak(function_entity)
+			out_entity : meta.entity = meta.functions.reset_abi(function_entity)
 			result : T = meta.from_entity(out_entity)
 			_ : _ = std.return(result)
 		}
 
-		// Overrides `function`'s native symbol visibility (`visibility_default`, `visibility_hidden`, or `visibility_protected`) in place (`O-Visibility`).
-		set_visibility_t : type = (T: deduced type, function: T, visibility: compiler.byte) -> T
-		_ : type = types.always_comptime(set_visibility_t)
-		_ : type = functions.always_inline(set_visibility_t)
-		export set_visibility : set_visibility_t = {
+		// Marks a function or function type as naked, suppressing compiler-generated prologue, epilogue, and frame setup (`REG-Phys`, `B-Naked`).
+		export mark_naked : function_unary_t = {
 			function_entity : meta.entity = meta.entity_of(function)
-			out_entity : meta.entity = meta.functions.set_visibility(function_entity, visibility)
+			out_entity : meta.entity = meta.functions.mark_naked(function_entity)
 			result : T = meta.from_entity(out_entity)
 			_ : _ = std.return(result)
 		}
 
-		// Attaches an ELF symbol version tag (such as `"GLIBC_2.2.5"`) to `function` in place (`O-Visibility`).
-		export set_symbol_version : set_symbol_name_t = {
+		// Marks a function, function type, or namespace as no-red-zone, forbidding stack writes below the active stack pointer (`REG-Phys`).
+		export mark_no_red_zone : function_unary_t = {
 			function_entity : meta.entity = meta.entity_of(function)
-			out_entity : meta.entity = meta.functions.set_symbol_version(function_entity, new_name)
-			result : T = meta.from_entity(out_entity)
-			_ : _ = std.return(result)
-		}
-
-		// Places `function` in a COMDAT / section group in place (`O-Linker`).
-		export set_section_group : set_symbol_name_t = {
-			function_entity : meta.entity = meta.entity_of(function)
-			out_entity : meta.entity = meta.functions.set_section_group(function_entity, new_name)
-			result : T = meta.from_entity(out_entity)
-			_ : _ = std.return(result)
-		}
-
-		// Registers `function` in `.init_array` (positive priority) or `.fini_array` (negative priority) in place (`O-Linker`).
-		set_initialization_priority_t : type = (T: deduced type, function: T, priority: compiler.i32) -> T
-		_ : type = types.always_comptime(set_initialization_priority_t)
-		_ : type = functions.always_inline(set_initialization_priority_t)
-		export set_initialization_priority : set_initialization_priority_t = {
-			function_entity : meta.entity = meta.entity_of(function)
-			out_entity : meta.entity = meta.functions.set_initialization_priority(function_entity, priority)
-			result : T = meta.from_entity(out_entity)
-			_ : _ = std.return(result)
-		}
-
-		// Attaches an `.eh_frame` CIE personality routine `personality` to `function` in place (`AT-Core`, `O-Linker`).
-		set_exception_personality_t : type = (T: deduced type, Tpersonality: deduced type, function: T, personality: Tpersonality) -> T
-		_ : type = types.always_comptime(set_exception_personality_t)
-		_ : type = functions.always_inline(set_exception_personality_t)
-		export set_exception_personality : set_exception_personality_t = {
-			function_entity : meta.entity = meta.entity_of(function)
-			personality_entity : meta.entity = meta.entity_of(personality)
-			out_entity : meta.entity = meta.functions.set_exception_personality(function_entity, personality_entity)
+			out_entity : meta.entity = meta.functions.mark_no_red_zone(function_entity)
 			result : T = meta.from_entity(out_entity)
 			_ : _ = std.return(result)
 		}
@@ -1636,6 +1927,150 @@ std : namespace = {
 		// Calling-convention hooks live in compiler_impl (rule T-Sig).
 	}
 
+	// Linker, visibility, mangling, and exception-unwinding modifiers working uniformly on functions, statics, and namespaces (`M-SymbolName`, `O-Visibility`, `O-Linker`, `SYM-Mangle`).
+	symbols : namespace = {
+		// Symbol visibility constants for `set_visibility` (`O-Visibility`).
+		export visibility_default : u8 = 0
+		export visibility_hidden : u8 = 1
+		export visibility_protected : u8 = 2
+
+		symbol_unary_t : type = (T: deduced type, symbol: T) -> T
+		_ : type = types.always_comptime(symbol_unary_t)
+		_ : type = functions.always_inline(symbol_unary_t)
+
+		// Renames `symbol`'s ABI symbol in place, like every modifier (rule M-SymbolName); the result names the same declaration.
+		set_symbol_name_t : type = (T: deduced type, symbol: T, new_name: null_terminated_string) -> T
+		_ : type = types.always_comptime(set_symbol_name_t)
+		_ : type = functions.always_inline(set_symbol_name_t)
+		export set_symbol_name : set_symbol_name_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.set_symbol_name(symbol_entity, new_name)
+			out : T = meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
+		// Marks `symbol` (or namespace) as a weak native symbol (`STB_WEAK`) in place (`O-Visibility`).
+		export set_weak : symbol_unary_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.set_weak(symbol_entity)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Marks `symbol` (or namespace) as an explicit strong symbol, overriding an inherited `weak` namespace (`O-Visibility`, `AT-Inherit`).
+		export set_strong : symbol_unary_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.set_strong(symbol_entity)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Marks `symbol` (or namespace) as guaranteed not to unwind/throw (elides unwind landing pads).
+		export mark_no_unwind : symbol_unary_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.mark_no_unwind(symbol_entity)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Overrides `symbol`'s native symbol visibility (`visibility_default`, `visibility_hidden`, or `visibility_protected`) in place (`O-Visibility`).
+		set_visibility_t : type = (T: deduced type, symbol: T, visibility: u8) -> T
+		_ : type = types.always_comptime(set_visibility_t)
+		_ : type = functions.always_inline(set_visibility_t)
+		export set_visibility : set_visibility_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.set_visibility(symbol_entity, visibility)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Attaches an ELF symbol version tag (such as `"GLIBC_2.2.5"`) to `symbol` in place (`O-Visibility`).
+		export set_symbol_version : set_symbol_name_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.set_symbol_version(symbol_entity, new_name)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Places `symbol` in a COMDAT / section group in place (`O-Linker`).
+		export set_section_group : set_symbol_name_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.set_section_group(symbol_entity, new_name)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Places `symbol` (function, static, or namespace) in the custom output `section` created by `compiler.sections.make` (`O-Section`, `AT-Inherit`).
+		set_section_t : type = (T: deduced type, symbol: T, section: compiler.section) -> T
+		_ : type = types.always_comptime(set_section_t)
+		_ : type = functions.always_inline(set_section_t)
+		export set_section : set_section_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.set_section(symbol_entity, section)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Registers `symbol` in `.init_array` (positive priority) or `.fini_array` (negative priority) in place (`O-Linker`).
+		set_initialization_priority_t : type = (T: deduced type, Tpriority: deduced type, symbol: T, priority: Tpriority) -> T
+		_ : type = types.always_comptime(set_initialization_priority_t)
+		_ : type = functions.always_inline(set_initialization_priority_t)
+		export set_initialization_priority : set_initialization_priority_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.set_initialization_priority(symbol_entity, priority)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Attaches an `.eh_frame` CIE personality routine `personality` to `symbol` (or namespace) in place (`AT-Core`, `O-Linker`).
+		set_exception_personality_t : type = (T: deduced type, Tpersonality: deduced type, symbol: T, personality: Tpersonality) -> T
+		_ : type = types.always_comptime(set_exception_personality_t)
+		_ : type = functions.always_inline(set_exception_personality_t)
+		export set_exception_personality : set_exception_personality_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			personality_entity : meta.entity = meta.entity_of(personality)
+			out_entity : meta.entity = meta.symbols.set_exception_personality(symbol_entity, personality_entity)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Attaches a pure-DOIR symbol mangler function or namespace exporting `mangle` to `symbol` (or namespace) in place (`SYM-Mangle`).
+		set_mangler_t : type = (T: deduced type, Tmangler: deduced type, symbol: T, mangler: Tmangler) -> T
+		_ : type = types.always_comptime(set_mangler_t)
+		_ : type = functions.always_inline(set_mangler_t)
+		export set_mangler : set_mangler_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			mangler_entity : meta.entity = meta.entity_of(mangler)
+			out_entity : meta.entity = meta.symbols.set_mangler(symbol_entity, mangler_entity)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Emits `symbol` as a linker alias sharing the address and section of `new_name` in place (`O-Linker`).
+		export set_alias : set_symbol_name_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.set_alias(symbol_entity, new_name)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Marks `symbol` (or namespace) as used so dead-code stripping retains it (`O-Linker`).
+		export mark_used : symbol_unary_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.mark_used(symbol_entity)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+
+		// Resets `symbol` (or namespace) to emit its plain declaration `Name`, blocking any inherited mangler hook (`SYM-Mangle`).
+		export set_unmangled : symbol_unary_t = {
+			symbol_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.symbols.set_unmangled(symbol_entity)
+			result : T = meta.from_entity(out_entity)
+			_ : _ = std.return(result)
+		}
+	}
+
 	// The level `std`'s own file is (rule T-Value), so a backends file can lower it onto each backend without `std` naming any (rule L-Lower).
 	export level : compiler.level = compiler.levels.this_file()
 
@@ -1654,33 +2089,9 @@ std : namespace = {
 		}
 	}
 
-	// The number types and the questions about them (rules N-Limits, N-Convert, N-FloatConvert, T-Optional).
+	// Numeric type queries, limits, target availability, and conversions (rules N-Limits, N-Convert, N-FloatConvert, T-Optional).
+	// The numeric types themselves (`u1`, `u8`, `u16`, ..., `f80`, `pointer_sized`, `pointer_difference`) live directly in `std`.
 	numbers : namespace = {
-		export u1 : alias = machine.u1
-		export u8 : alias = machine.u8
-		export pointer_sized : alias = machine.pointer_sized
-		export pointer_difference : alias = machine.pointer_difference
-		// Optional (rule T-Optional): absent when the machine does not provide them; ask `integer_available`, `float_available` or `bfloat_available`.
-		export u16 : alias = machine.u16
-		export u32 : alias = machine.u32
-		export u64 : alias = machine.u64
-		// Optional 128-bit unsigned integer (`T-Optional`, `S-Numeric`); check `integer_available(128, 0)` before using.
-		export u128 : alias = machine.u128
-		export i8 : alias = machine.i8
-		export i16 : alias = machine.i16
-		export i32 : alias = machine.i32
-		export i64 : alias = machine.i64
-		// Optional 128-bit signed integer (`T-Optional`, `S-Numeric`); check `integer_available(128, 1)` before using.
-		export i128 : alias = machine.i128
-		// Optional 16-bit half-precision float formats (`T-Optional`, `N-Float`, `S-Numeric`): IEEE binary16 (`f16`) and brain float16 (`bf16`).
-		export f16 : alias = machine.f16
-		export bf16 : alias = machine.bf16
-		// IEEE 754 binary32 and binary64 floats (`T-Optional`, `N-Float`).
-		export f32 : alias = machine.f32
-		export f64 : alias = machine.f64
-		// Optional 80-bit IEEE extended float (`x87` `long double`, 16-byte SysV storage) (`T-Optional`, `N-Float`); check `float_available(80)` before using.
-		export f80 : alias = machine.f80
-
 		shape_t : type = (T: type) -> std.u1
 		_ : type = std.types.always_comptime(shape_t)
 		_ : type = std.functions.always_inline(shape_t)
@@ -1721,47 +2132,68 @@ std : namespace = {
 			_ : _ = std.return(out)
 		}
 
-		limit_t : type = (T: type) -> T
-		_ : type = std.types.always_comptime(limit_t)
-		_ : type = std.functions.always_inline(limit_t)
-		export min_value : limit_t = {
-			is_int : std.u1 = is_integer(T)
-			msg : std.c_string = "min_value requires an integer type (N-Limits)"
-			_ : void = std.diagnostics.assert(is_int, msg)
-			signed : std.u1 = is_signed(T)
-			signed_case : block = {
-				top : std.pointer_sized = bits_excluding_sign(T)
-				top_t : T = resize_word(top)
-				one : T = 1
-				lowest : T = std.shift_left(one, top_t)
-				_ : _ = std.block_result(lowest)
+		int_limit_t : type = (T: type) -> T
+		_ : type = std.functions.always_inline(int_limit_t)
+		export min_value : int_limit_t = {
+			is_asi : std.u1 = std.types.is_arbitrarily_sized_integer(T)
+			asi_case : block = {
+				v : T = std.arbitrarily_sized_integers.min_value(T)
+				_ : _ = std.block_result(v)
 			}
-			unsigned_case : block = {
-				zero : T = 0
-				_ : _ = std.block_result(zero)
+			plain_case : block = {
+				is_int : std.u1 = is_integer(T)
+				msg : std.null_terminated_string = "min_value requires an integer type (N-Limits)"
+				_ : void = std.diagnostics.assert(is_int, msg)
+				signed : std.u1 = is_signed(T)
+				signed_case : block = {
+					top : std.pointer_sized = bits_excluding_sign(T)
+					top_t : T = resize_word(top)
+					one : T = 1
+					lowest : T = std.integer.shift_left(one, top_t)
+					_ : _ = std.block_result(lowest)
+				}
+				unsigned_case : block = {
+					zero : T = 0
+					_ : _ = std.block_result(zero)
+				}
+				v : T = std.if(signed, signed_case, unsigned_case)
+				_ : _ = std.block_result(v)
 			}
-			out : T = std.if(signed, signed_case, unsigned_case)
+			out : T = std.if(is_asi, asi_case, plain_case)
 			_ : _ = std.return(out)
 		}
 
-		export max_value : limit_t = {
-			is_int : std.u1 = is_integer(T)
-			msg : std.c_string = "max_value requires an integer type (N-Limits)"
-			_ : void = std.diagnostics.assert(is_int, msg)
-			zero : T = 0
-			all_ones : T = std.bitwise_not(zero)
-			signed : std.u1 = is_signed(T)
-			signed_case : block = {
-				lo : T = min_value(T)
-				hi : T = std.bitwise_xor(all_ones, lo)
-				_ : _ = std.block_result(hi)
+		export max_value : int_limit_t = {
+			is_asi : std.u1 = std.types.is_arbitrarily_sized_integer(T)
+			asi_case : block = {
+				v : T = std.arbitrarily_sized_integers.max_value(T)
+				_ : _ = std.block_result(v)
 			}
-			unsigned_case : block = {
-				_ : _ = std.block_result(all_ones)
+			plain_case : block = {
+				is_int : std.u1 = is_integer(T)
+				msg : std.null_terminated_string = "max_value requires an integer type (N-Limits)"
+				_ : void = std.diagnostics.assert(is_int, msg)
+				zero : T = 0
+				all_ones : T = std.integer.bitwise_not(zero)
+				signed : std.u1 = is_signed(T)
+				signed_case : block = {
+					lo : T = min_value(T)
+					hi : T = std.integer.bitwise_xor(all_ones, lo)
+					_ : _ = std.block_result(hi)
+				}
+				unsigned_case : block = {
+					_ : _ = std.block_result(all_ones)
+				}
+				v : T = std.if(signed, signed_case, unsigned_case)
+				_ : _ = std.block_result(v)
 			}
-			out : T = std.if(signed, signed_case, unsigned_case)
+			out : T = std.if(is_asi, asi_case, plain_case)
 			_ : _ = std.return(out)
 		}
+
+		limit_t : type = (T: type) -> T
+		_ : type = std.types.always_comptime(limit_t)
+		_ : type = std.functions.always_inline(limit_t)
 
 		// Builds a float constant from host bit patterns (`f16`, `bf16`, `f32`, `f64`) without requiring target `u16`/`u32`/`u64` (`N-Limits`, `C-Splice`, `T-Optional`).
 		float_from_host_bits_t : type = (T: type, bits_f16: compiler.u16, bits_bf16: compiler.u16, bits_f32: compiler.u32, bits_f64: compiler.u64) -> T
@@ -1769,7 +2201,7 @@ std : namespace = {
 		_ : type = std.functions.always_inline(float_from_host_bits_t)
 		float_from_host_bits : float_from_host_bits_t = {
 			flt : std.u1 = is_float(T)
-			flt_msg : std.c_string = "not_a_number and infinity require a float type (N-Limits)"
+			flt_msg : std.null_terminated_string = "not_a_number and infinity require a float type (N-Limits)"
 			_ : void = std.diagnostics.assert(flt, flt_msg)
 			te : std.meta.entity = std.meta.entity_of(T)
 			width : compiler.pointer_sized = size_bits_host(te)
@@ -1786,7 +2218,7 @@ std : namespace = {
 			known_16_32 : std.u1 = std.logical_or(is_16, is_32)
 			known_64_80 : std.u1 = std.logical_or(is_64, is_f80)
 			known : std.u1 = std.logical_or(known_16_32, known_64_80)
-			width_msg : std.c_string = "unsupported float width; expected f16, bf16, f32, f64, or f80 (N-Float, T-Optional)"
+			width_msg : std.null_terminated_string = "unsupported float width; expected f16, bf16, f32, f64, or f80 (N-Float, T-Optional)"
 			_ : void = std.diagnostics.assert(known, width_msg)
 			case_16 : block = {
 				bf : std.u1 = is_bfloat(T)
@@ -1912,15 +2344,90 @@ std : namespace = {
 	// Host hooks: each receives its arguments as bindings, so a runtime condition needs no conversion to runtime (rules C-Valid, DG-Assert, DG-Report).
 	// The message is comptime.
 	diagnostics : namespace = {
-		assert_t : type = (condition: u1, message: c_string)
+		assert_t : type = (condition: u1, message: null_terminated_string)
 		_ : type = types.always_comptime(assert_t)
 		export assert : assert_t
 
-		report_t : type = (message: c_string, help: c_string, location: meta.source_location.location)
+		report_t : type = (message: null_terminated_string, help: null_terminated_string, location: meta.source_location.location)
 		_ : type = types.always_comptime(report_t)
 		export info : report_t
 		export warning : report_t
 		export error : report_t
+
+		// Writes `message[0..length]` + newline to stderr (when hosted) and halts (`std.halt`).
+		panic_bytes_t : type = (message: byte_pointer, length: pointer_sized) -> void
+		_ : type = functions.always_inline(panic_bytes_t)
+		_ : type = functions.mark_terminator(panic_bytes_t)
+		export panic_bytes : panic_bytes_t = {
+			u8_ptr_t : type = types.pointer(u8)
+			zpd_c : pointer_difference = 0
+			zpd_r : pointer_difference = comptime_to_runtime(zpd_c)
+			err_fd : pointer_difference = os.files.standard_error()
+			ok_fd : u1 = integer.is_greater_equal(err_fd, zpd_r)
+			write_b : block = {
+				_ : pointer_difference = os.files.write_all(err_fd, message, length)
+				one_c : pointer_sized = 1
+				one_r : pointer_sized = comptime_to_runtime(one_c)
+				nl_c : u8 = 10
+				nl_r : u8 = comptime_to_runtime(nl_c)
+				nl_slot : u8_ptr_t = stack.allocate(u8)
+				_ : u8 = pointers.store(nl_slot, nl_r)
+				nl_bp : byte_pointer = reinterpret_bits(nl_slot)
+				_ : pointer_difference = os.files.write_all(err_fd, nl_bp, one_r)
+				_ : _ = block_result(nothing)
+			}
+			skip_b : block = { _ : _ = block_result(nothing) ; }
+			_ : void = std.if(ok_fd, write_b, skip_b)
+			_ : _ = halt()
+		}
+
+		// Writes null-terminated `message` + newline to stderr (when non-null and hosted) and halts (`std.halt`).
+		panic_t : type = (message: byte_pointer) -> void
+		_ : type = functions.always_inline(panic_t)
+		_ : type = functions.mark_terminator(panic_t)
+		export panic : panic_t = {
+			u8_ptr_t : type = types.pointer(u8)
+			size_ptr_t : type = types.pointer(pointer_sized)
+			is_null : u1 = pointers.is_null(message)
+			has_msg : u1 = logical_not(is_null)
+			write_b : block = {
+				len_slot : size_ptr_t = stack.allocate(pointer_sized)
+				zero_c : pointer_sized = 0
+				zero_r : pointer_sized = comptime_to_runtime(zero_c)
+				_ : pointer_sized = pointers.store(len_slot, zero_r)
+				one_c : pointer_sized = 1
+				one_r : pointer_sized = comptime_to_runtime(one_c)
+				nul_c : u8 = 0
+				nul_r : u8 = comptime_to_runtime(nul_c)
+				loop_lbl : label = place_label()
+				cur : pointer_sized = pointers.load(len_slot)
+				cur_off : pointer_difference = reinterpret_bits(cur)
+				p : byte_pointer = pointers.offset(message, cur_off)
+				u8p : u8_ptr_t = reinterpret_bits(p)
+				ch : u8 = pointers.load(u8p)
+				at_end : u1 = integer.is_equal(ch, nul_r)
+				_ : void = jump_to_if(at_end, done_lbl)
+				nxt : pointer_sized = integer.add(cur, one_r)
+				_ : pointer_sized = pointers.store(len_slot, nxt)
+				_ : void = jump_to(loop_lbl)
+				done_lbl : label = place_label()
+				final_len : pointer_sized = pointers.load(len_slot)
+				_ : _ = panic_bytes(message, final_len)
+			}
+			halt_b : block = { _ : _ = halt() ; }
+			_ : void = std.if(has_msg, write_b, halt_b)
+			_ : _ = halt()
+		}
+
+		// Runtime assertion: when `condition` is zero, panics with `message`.
+		runtime_assert_t : type = (condition: u1, message: byte_pointer) -> void
+		_ : type = functions.always_inline(runtime_assert_t)
+		export runtime_assert : runtime_assert_t = {
+			ok_b : block = { _ : _ = block_result(nothing) ; }
+			fail_b : block = { _ : _ = panic(message) ; }
+			_ : void = std.if(condition, ok_b, fail_b)
+			_ : _ = std.return(nothing)
+		}
 	}
 
 	// Typed ECRS attribute access and zero-allocation flat-slice store queries wrapping `std.meta.attributes` / Level-0 `compiler.attributes` (`AT-Type`, `AT-Set`, `AT-Query`, `AT-Core`).
@@ -1934,12 +2441,22 @@ std : namespace = {
 			_ : _ = std.return(out)
 		}
 
-		id_of_name_t : type = (name: c_string) -> pointer_sized
+		id_of_name_t : type = (name: null_terminated_string) -> pointer_sized
 		_ : type = types.always_comptime(id_of_name_t)
 		_ : type = functions.always_inline(id_of_name_t)
 		export id_of_name : id_of_name_t = {
 			out : pointer_sized = meta.attributes.id_of_name(name)
 			_ : _ = std.return(out)
+		}
+
+		// Marks user-defined attribute type `attribute` as lexically inheritable via `has_effective` / `get_effective` (`AT-Inherit`).
+		set_inheritable_t : type = (attribute: type) -> type
+		_ : type = types.always_comptime(set_inheritable_t)
+		_ : type = functions.always_inline(set_inheritable_t)
+		export set_inheritable : set_inheritable_t = {
+			ae : meta.entity = meta.entity_of(attribute)
+			_ : meta.entity = meta.attributes.set_inheritable(ae)
+			_ : _ = std.return(attribute)
 		}
 
 		// An attribute is a type: declaring it registers the component named after it, and any entity may then hold that component (rule AT-Type).
@@ -1952,6 +2469,14 @@ std : namespace = {
 			ve : meta.entity = meta.entity_of(v)
 			ae : meta.entity = meta.entity_of(attribute)
 			out : u1 = meta.attributes.has(ve, ae)
+			_ : _ = std.return(out)
+		}
+
+		// Like `has`, walking `v`'s lexical `Parent` chain when `attribute` is inheritable (`AT-Inherit`).
+		export has_effective : has_t = {
+			ve : meta.entity = meta.entity_of(v)
+			ae : meta.entity = meta.entity_of(attribute)
+			out : u1 = meta.attributes.has_effective(ve, ae)
 			_ : _ = std.return(out)
 		}
 
@@ -1986,6 +2511,14 @@ std : namespace = {
 			_ : _ = std.return(out)
 		}
 
+		// Like `get`, walking `v`'s lexical `Parent` chain when `attribute` is inheritable (`AT-Inherit`).
+		export get_effective : get_t = {
+			ve : meta.entity = meta.entity_of(v)
+			ae : meta.entity = meta.entity_of(attribute)
+			out : attribute = meta.attributes.get_effective(ve, ae)
+			_ : _ = std.return(out)
+		}
+
 		// Zero-allocation flat-slice ECRS store queries by attribute type (`AT-Query`, `AT-Core`).
 		query_count_t : type = (scope: meta.entity, attribute: type) -> pointer_sized
 		_ : type = types.always_comptime(query_count_t)
@@ -2016,14 +2549,20 @@ std : namespace = {
 	// Relabels the bits of `in` as `Tout`; ill-formed between types of different sizes (rule N-Convert).
 	export reinterpret_bits : (Tin: deduced type, in: Tin, Tout: deduced type) -> Tout
 
-	export copy : (T: type, v: T) -> T
-	// A copy after which `v` may not be read (rule V-Move); the compiler checks that at each call.
-	move_t : type = (T: type, v: T) -> T
+	export copy : (T: deduced type, v: T) -> T
+	// A copy after which `v` may not be read along any subsequent reachable control-flow path (rule V-Move); the compiler checks that with CFG-aware dataflow.
+	move_t : type = (T: deduced type, v: T) -> T
 	_ : type = functions.always_inline(move_t)
 	export move : move_t = {
-		%0 : T = copy(T, v)
+		%0 : T = copy(v)
 		_ : _ = return(%0)
 	}
+
+	// Aggregate and array/vector value projection and functional update at comptime and runtime (rule TF-Construct).
+	export extract_field : (Tagg: deduced type, Tfield: deduced type, value: Tagg, field: meta.entity) -> Tfield
+	export insert_field : (Tagg: deduced type, Tfield: deduced type, value: Tagg, field: meta.entity, new_value: Tfield) -> Tagg
+	export extract_element : (Tarr: deduced type, Telem: deduced type, value: Tarr, index: pointer_sized) -> Telem
+	export insert_element : (Tarr: deduced type, Telem: deduced type, value: Tarr, index: pointer_sized, new_value: Telem) -> Tarr
 
 	// Bridges a compile-time value into a runtime one.
 	// A comptime binding cannot be an operand of an emitted primitive, which has no body to specialize (WF-ToRuntime), so a value a runtime instruction needs has to cross the boundary explicitly, and the binding it lands in is no longer comptime.
@@ -2053,23 +2592,159 @@ std : namespace = {
 	_ : type = types.always_comptime(stage_t)
 	export is_comptime_evaluation : stage_t
 
+	// Whether `probe` compiles cleanly in the current scope and specialization, with full rollback of diagnostics and side effects (rule C-Compiles).
+	// Evaluates at compile time to 1 if `probe` compiles cleanly and 0 otherwise, so it can drive `std.if`.
+	compiles_t : type = (probe: block) -> u1
+	_ : type = types.always_comptime(compiles_t)
+	export compiles : compiles_t
+
 	// Every call passing a block is spliced into its caller (rule B-Inline).
 	// `run_block` runs a block in place; its value is what the block yields (rule B-Result).
 	export run_block : (body: block) -> _
 	// Registers `body` to run in LIFO order before every terminator leaving the current lexical block; lowered into `std.run_block` by `std.passes.lower_defers` (`B-Defer`).
 	export defer : (body: block) -> void
+	// Registers `body` to run in LIFO order only when returning from or unwinding out of the enclosing function while active, skipping normal block fallthrough and intra-function jumps (`B-Defer`).
+	export defer_on_return : (body: block) -> void
 
 	// `condition` yields a u1 and `init` and `step` yield `nothing`.
-	// A body yielding `nothing` returns void; otherwise the destination names `array(T, n)` for a comptime count or `pointer(T)` for a heap result with a size header (rule B-Loop).
-	// Emulated over `defer`, `diagnostics.assert`, `if`, `integer.add`, `integer.is_equal`, `integer.multiply`, `jump_to`, `jump_to_if`, `logical_and`, `logical_not`, `os.heap.allocate`, `os.heap.free`, `os.heap.reallocate`, `place_label`, `pointers.element_pointer`, `pointers.is_null`, `pointers.load`, `pointers.null`, `pointers.offset`, `pointers.store`, `reinterpret_bits`, `run_block`, `stack.pop`, `stack.push` and `would_overflow` (rule I-Extern).
+	// `std.while` and `std.for` stay pure: a body yielding `nothing` returns void, and otherwise the destination names a comptime-counted `array(T, n)` (rule B-Loop).
+	// Emulated over `defer`, `diagnostics.assert`, `if`, `jump_to`, `jump_to_if`, `logical_not`, `place_label`, `pointers.load`, `reinterpret_bits`, `run_block`, `stack.push` and `stack.restore` (rule I-Extern).
 	export while : (condition: block, body: block) -> _
-	// Emulated over `defer`, `diagnostics.assert`, `if`, `integer.add`, `integer.is_equal`, `integer.is_less`, `pointers.element_pointer`, `pointers.load`, `pointers.store`, `reinterpret_bits`, `run_block`, `stack.pop`, `stack.push` and `while` (rule I-Extern).
+	// Emulated over `defer`, `diagnostics.assert`, `if`, `integer.add`, `integer.is_equal`, `integer.is_less`, `pointers.element_pointer`, `pointers.load`, `pointers.store`, `reinterpret_bits`, `run_block`, `stack.push`, `stack.restore` and `while` (rule I-Extern).
 	export for : (init: block, condition: block, step: block, body: block) -> _
-	// The count stored before element 0 of a heap loop result, and the call that frees it (rule B-Loop).
-	export loop_size : (Tptr: deduced type, result: Tptr) -> pointer_sized // Emulated over `pointers.load`, `pointers.offset` and `reinterpret_bits` (rule I-Extern).
-	export free_loop_result : (Tptr: deduced type, result: Tptr) -> void // Emulated over `os.heap.free`, `if`, `pointers.is_null`, `pointers.offset` and `reinterpret_bits` (rule I-Extern).
+
+	// Explicit heap-collecting loops returning a standard heap fat pointer (`std.fat_pointers`) with disarmable `std.defer` cleanup (leak-free on `jump_to`/`return`/unwind) and fail-fast OOM returning null (`B-Loop`).
+	// Query element count with `std.fat_pointers.size(res)` and release with `std.fat_pointers.free(res)`.
+	collect_while_t : type = (Tret: deduced type, condition: block, body: block) -> Tret
+	_ : type = functions.always_inline(collect_while_t)
+	export collect_while : collect_while_t = {
+		is_ptr : u1 = std.types.is_pointer(Tret)
+		ptr_msg : null_terminated_string = "std.collect_while destination must be a pointer(T) fat pointer (B-Loop)"
+		_ : void = std.diagnostics.assert(is_ptr, ptr_msg)
+		Element : type = std.types.element_type(Tret)
+		Tret_slot_t : type = std.types.pointer(Tret)
+		u1_slot_t : type = std.types.pointer(u1)
+		z_c : pointer_sized = 0
+		one_c : pointer_sized = 1
+		init_cap_c : pointer_sized = 4
+		zero : pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+		one : pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+		init_cap : pointer_sized = std.comptime_to_runtime_if_needed(init_cap_c)
+		null_c : Tret = std.pointers.null()
+		null_res : Tret = std.comptime_to_runtime_if_needed(null_c)
+		size_slot : pointer_sized_pointer = std.stack.allocate(pointer_sized)
+		cap_slot : pointer_sized_pointer = std.stack.allocate(pointer_sized)
+		buf_slot : Tret_slot_t = std.stack.allocate(Tret)
+		oom_slot : u1_slot_t = std.stack.allocate(u1)
+		_ : pointer_sized = std.pointers.store(size_slot, zero)
+		_ : pointer_sized = std.pointers.store(cap_slot, init_cap)
+		first_buf : Tret = std.fat_pointers.allocate(init_cap)
+		_ : Tret = std.pointers.store(buf_slot, first_buf)
+		first_oom : u1 = std.pointers.is_null(first_buf)
+		_ : u1 = std.pointers.store(oom_slot, first_oom)
+		release : block = {
+			held : Tret = std.pointers.load(buf_slot)
+			_ : void = std.fat_pointers.free(held)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.defer(release)
+		keep_going : block = {
+			failed : u1 = std.pointers.load(oom_slot)
+			stop_oom : block = {
+				f_rt : u1 = std.comptime_to_runtime_if_needed(std.false)
+				_ : _ = std.block_result(f_rt)
+			}
+			check_user : block = {
+				ok : u1 = std.run_block(condition)
+				_ : _ = std.block_result(ok)
+			}
+			more : u1 = std.if(failed, stop_oom, check_user)
+			_ : _ = std.block_result(more)
+		}
+		step_collect : block = {
+			val : Element = std.run_block(body)
+			cur_size : pointer_sized = std.pointers.load(size_slot)
+			cur_cap : pointer_sized = std.pointers.load(cap_slot)
+			full : u1 = std.integer.is_equal(cur_size, cur_cap)
+			grow_blk : block = {
+				ov : u1 = std.would_overflow.add(cur_cap, cur_cap)
+				next_cap : pointer_sized = std.integer.add(cur_cap, cur_cap)
+				held : Tret = std.pointers.load(buf_slot)
+				on_ov : block = {
+					_ : void = std.fat_pointers.free(held)
+					_ : Tret = std.pointers.store(buf_slot, null_res)
+					t_rt : u1 = std.comptime_to_runtime_if_needed(std.true)
+					_ : u1 = std.pointers.store(oom_slot, t_rt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				try_grow : block = {
+					moved : Tret = std.fat_pointers.resize(held, next_cap)
+					refused : u1 = std.pointers.is_null(moved)
+					on_ref : block = {
+						_ : void = std.fat_pointers.free(held)
+						_ : Tret = std.pointers.store(buf_slot, null_res)
+						t_rt : u1 = std.comptime_to_runtime_if_needed(std.true)
+						_ : u1 = std.pointers.store(oom_slot, t_rt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					on_ok : block = {
+						_ : Tret = std.pointers.store(buf_slot, moved)
+						_ : pointer_sized = std.pointers.store(cap_slot, next_cap)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(refused, on_ref, on_ok)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(ov, on_ov, try_grow)
+				_ : _ = std.block_result(std.nothing)
+			}
+			room_blk : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(full, grow_blk, room_blk)
+			failed_now : u1 = std.pointers.load(oom_slot)
+			store_blk : block = {
+				cur_buf : Tret = std.pointers.load(buf_slot)
+				slot : Tret = std.pointers.element_pointer(cur_buf, cur_size)
+				_ : Element = std.pointers.store(slot, val)
+				next_size : pointer_sized = std.integer.add(cur_size, one)
+				_ : pointer_sized = std.pointers.store(size_slot, next_size)
+				_ : _ = std.block_result(std.nothing)
+			}
+			skip_blk : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(failed_now, skip_blk, store_blk)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(keep_going, step_collect)
+		final_oom : u1 = std.pointers.load(oom_slot)
+		on_fail : block = { _ : _ = std.block_result(null_res) ; }
+		on_done : block = {
+			final_buf : Tret = std.pointers.load(buf_slot)
+			final_size : pointer_sized = std.pointers.load(size_slot)
+			_ : void = std.fat_pointers.set_count(final_buf, final_size)
+			_ : Tret = std.pointers.store(buf_slot, null_res)
+			_ : _ = std.block_result(final_buf)
+		}
+		out : Tret = std.if(final_oom, on_fail, on_done)
+		_ : _ = std.return(out)
+	}
+
+	collect_for_t : type = (Tret: deduced type, init: block, condition: block, step: block, body: block) -> Tret
+	_ : type = functions.always_inline(collect_for_t)
+	export collect_for : collect_for_t = {
+		is_ptr : u1 = std.types.is_pointer(Tret)
+		ptr_msg : null_terminated_string = "std.collect_for destination must be a pointer(T) fat pointer (B-Loop)"
+		_ : void = std.diagnostics.assert(is_ptr, ptr_msg)
+		Element : type = std.types.element_type(Tret)
+		_ : void = std.run_block(init)
+		each : block = {
+			val : Element = std.run_block(body)
+			_ : void = std.run_block(step)
+			_ : _ = std.block_result(val)
+		}
+		out : Tret = std.collect_while(condition, each)
+		_ : _ = std.return(out)
+	}
 	// Both blocks yield the type the destination names (rules B-If, D-Return).
-	// Emulated over `defer`, `jump_to`, `jump_to_if`, `place_label`, `pointers.load`, `pointers.store`, `reinterpret_bits`, `run_block`, `stack.pop` and `stack.push` (rule I-Extern).
+	// Emulated over `defer`, `jump_to`, `jump_to_if`, `place_label`, `pointers.load`, `pointers.store`, `reinterpret_bits`, `run_block`, `stack.push` and `stack.restore` (rule I-Extern).
 	export if : (condition: u1, then: block, else: block) -> _
 
 	return_value_t : type = (T: deduced type, value: T) -> T
@@ -2092,9 +2767,43 @@ std : namespace = {
 	_ : type = functions.mark_terminator(halt_t)
 	export halt : halt_t
 
+	// Optimization and low-level execution hints (rules C-Interpret, MEM-Access).
+	// `unreachable` terminates unreachable control flow (compile error if reached at comptime; emits zero bytes natively and `__builtin_unreachable` in C11).
+	// `assume` asserts a boolean invariant (compile error if false at comptime; emits zero bytes natively).
+	// `expect` returns `value` while hinting that its likely value is `expected`.
+	// `prefetch` hints cache prefetch of `pointer` (`write`: 0=read, 1=write; `locality`: 0=NTA, 1=T2, 2=T1, 3=T0).
+	unreachable_t : type = () -> void
+	_ : type = types.never_comptime(unreachable_t)
+	_ : type = functions.mark_terminator(unreachable_t)
+	export unreachable : unreachable_t
+
+	assume_t : type = (condition: u1) -> void
+	_ : type = types.never_comptime(assume_t)
+	export assume : assume_t
+
+	export expect : (T: deduced type, value: T, expected: T) -> T
+
+	prefetch_t : type = (Tptr: deduced type, pointer: Tptr, write: u1 = 0, locality: u8 = 3) -> void
+	_ : type = types.never_comptime(prefetch_t)
+	export prefetch : prefetch_t
+
+	// Exception-unwinding cleanup landing pad primitives (`T-Optional`, `B-Defer`).
+	// Targets providing `compiler_impl.unwind_enter_landing_pad` and `compiler_impl.unwind_resume` lower these into Itanium/native cleanup pads; targets without unwinding elide them during lowering.
+	export unwind : namespace = {
+		enter_landing_pad_t : type = () -> byte_pointer
+		_ : type = types.never_comptime(enter_landing_pad_t)
+		export enter_landing_pad : enter_landing_pad_t
+
+		resume_t : type = (exception: byte_pointer) -> void
+		_ : type = types.never_comptime(resume_t)
+		_ : type = functions.mark_terminator(resume_t)
+		export resume : resume_t
+	}
+
 	pointers : namespace = {
-		load_t : type = (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue
-		store_t : type = (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue
+		// `alignment` is in bytes (0 = natural alignment of `Tvalue`, or a comptime power of two such as 1 for unaligned accesses).
+		load_t : type = (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, alignment: pointer_sized = 0) -> Tvalue
+		store_t : type = (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, alignment: pointer_sized = 0) -> Tvalue
 		// `byte_offset` is signed, so walking backwards from a payload pointer (to a header, for instance) needs no separate primitive.
 		offset_t : type = (Tptr: deduced type, pointer: Tptr, byte_offset: pointer_difference) -> Tptr
 		// A pointer to element `index`, scaled by the pointee's stride (rule RF-Fields).
@@ -2132,14 +2841,26 @@ std : namespace = {
 		null_t : type = (Tptr: deduced type) -> Tptr
 		_ : type = types.always_comptime(null_t)
 		export null : null_t
+	}
 
-		// Marks a pointer type read-only in place (`M-Flag`, `MEM-Access`).
-		export read_only : types.modifier_t = {
-			entity : meta.entity = meta.entity_of(in)
-			out_entity : meta.entity = meta.types.read_only(entity)
-			out : type = meta.from_entity(out_entity)
-			_ : _ = std.return(out)
-		}
+	// Bulk byte memory primitives (`I-Extern`, `MEM-Comptime`).
+	// Memory effects never fold at an emitted call site; inside an interpreted body they act on comptime memory.
+	memory : namespace = {
+		copy_t : type = (Tdst: deduced type, Tsrc: deduced type, destination: Tdst, source: Tsrc, count: pointer_sized) -> Tdst
+		set_t : type = (Tdst: deduced type, destination: Tdst, value: u8, count: pointer_sized) -> Tdst
+		compare_t : type = (Tleft: deduced type, Tright: deduced type, left: Tleft, right: Tright, count: pointer_sized) -> pointer_difference
+		_ : type = types.never_comptime(copy_t)
+		_ : type = types.never_comptime(set_t)
+		_ : type = types.never_comptime(compare_t)
+
+		// Copies `count` bytes from non-overlapping `source` into `destination`, returning `destination` (emulated over `pointers.{load, offset, store}`, rule I-Extern).
+		export copy : copy_t
+		// Overlap-safe copy of `count` bytes from `source` into `destination`, returning `destination` (emulated over `pointers.{load, offset, store}`, rule I-Extern).
+		export move : copy_t
+		// Fills `count` bytes starting at `destination` with `value`, returning `destination` (emulated over `pointers.{offset, store}`, rule I-Extern).
+		export set : set_t
+		// Lexicographic unsigned-byte comparison of `count` bytes, returning `< 0`, `0`, or `> 0` (emulated over `pointers.{load, offset}`, rule I-Extern).
+		export compare : compare_t
 	}
 
 	stack : namespace = {
@@ -2147,29 +2868,25 @@ std : namespace = {
 		stack_store_t : type = (T: deduced type, value: T, stack_offset: pointer_sized) -> T
 		// `alignment` is in bytes, a power of two (rule MEM-Stack).
 		push_t : type = (amount: pointer_sized, alignment: pointer_sized) -> byte_pointer
-		pop_t : type = (amount: pointer_sized) -> byte_pointer
+		restore_t : type = (pointer: byte_pointer) -> void
 		// `TF-Name` cannot write `pointer(T)` in a return position, so the caller names the pointer type it expects and `D-Return` solves it from that.
-		allocate_t : type = (T: type) -> _
-		// Allocates one `T` on the stack with explicit minimum power-of-two byte alignment `alignment_bytes` (`MEM-Stack`).
-		allocate_aligned_t : type = (T: type, alignment_bytes: pointer_sized) -> _
+		// `alignment_bytes` is an optional comptime minimum power-of-two byte alignment (`0` = natural alignment of `T`, rule MEM-Stack).
+		allocate_t : type = (T: type, alignment_bytes: pointer_sized = 0) -> _
 		// The current top of the stack; `load` and `store` take byte offsets from it (rule MEM-Stack).
 		top_t : type = () -> byte_pointer
 		// A stack address does not exist until the frame is live, so none of these fold at an emitted call site; an interpreted frame has a comptime stack (rules MEM-Stack, MEM-Comptime).
 		_ : type = types.never_comptime(stack_load_t)
 		_ : type = types.never_comptime(stack_store_t)
 		_ : type = types.never_comptime(push_t)
-		_ : type = types.never_comptime(pop_t)
+		_ : type = types.never_comptime(restore_t)
 		_ : type = types.never_comptime(allocate_t)
-		_ : type = types.never_comptime(allocate_aligned_t)
 		_ : type = types.never_comptime(top_t)
 
 		export load : stack_load_t
 		export store : stack_store_t
 		export push : push_t
-		export pop : pop_t
+		export restore : restore_t
 		export allocate : allocate_t
-		// Allocates one `T` in the active frame aligned to at least `alignment_bytes` bytes (`MEM-Stack`).
-		export allocate_aligned : allocate_aligned_t
 		export top : top_t
 	}
 
@@ -2178,14 +2895,10 @@ std : namespace = {
 	// Static storage (rules MEM-Static, MEM-String, MEM-TLS): one zero-initialized `T`, initialized read-only slot, or thread-local slot for the life of the program.
 	// Its address is comptime and may cross to runtime via `std.comptime_to_runtime`; the caller names the pointer type (rule D-Return).
 	static : namespace = {
-		allocate_t : type = (T: type) -> _
+		// `alignment_bytes` is an optional comptime minimum power-of-two byte alignment (`0` = natural alignment of `T`, rule MEM-Static).
+		allocate_t : type = (T: type, alignment_bytes: pointer_sized = 0) -> _
 		_ : type = types.always_comptime(allocate_t)
 		export allocate : allocate_t
-
-		// Allocates a zero-initialized static slot for `T` aligned to at least `alignment_bytes` bytes (`MEM-Static`).
-		allocate_aligned_t : type = (T: type, alignment_bytes: pointer_sized) -> _
-		_ : type = types.always_comptime(allocate_aligned_t)
-		export allocate_aligned : allocate_aligned_t
 
 		// Allocates read-only static storage in `object.read_only` (or `object.read_only_relocated` when relocated) (`MEM-Static`, `MEM-String`).
 		allocate_read_only_t : type = (T: deduced type, value: T) -> _
@@ -2199,9 +2912,6 @@ std : namespace = {
 
 		// Allocates per-thread storage in `object.thread_local_data` / `object.thread_local_zero` (`MEM-TLS`); each OS or Mizu thread receives an independent copy of `T`.
 		export allocate_thread_local : allocate_t
-
-		// Allocates per-thread storage for `T` aligned to at least `alignment_bytes` bytes (`MEM-TLS`).
-		export allocate_thread_local_aligned : allocate_aligned_t
 
 		// Marks a valueless external global data declaration as thread-local (`MEM-TLS`, `I-Extern`).
 		thread_local_t : type = (T: deduced type, symbol: T) -> T
@@ -2268,7 +2978,7 @@ std : namespace = {
 		export available : available_t
 
 		start_t : type = (Tptr: deduced type, ap: Tptr) -> void
-		arg_t : type = (Tptr: deduced type, ap: Tptr, T: type) -> T
+		arg_t : type = (T: deduced type, Tptr: deduced type, ap: Tptr) -> T
 		copy_t : type = (Tdst: deduced type, Tsrc: deduced type, destination: Tdst, source: Tsrc) -> void
 		end_t : type = (Tptr: deduced type, ap: Tptr) -> void
 
@@ -2287,10 +2997,10 @@ std : namespace = {
 		export end : end_t
 	}
 
-	jump_relative_t : type = (instructions_to_jump: pointer_sized) -> byte_pointer
-	jump_to_t : type = (destination: label) -> byte_pointer
-	jump_relative_if_t : type = (condition: u1, instructions_to_jump: pointer_sized) -> byte_pointer
-	jump_to_if_t : type = (condition: u1, destination: label) -> byte_pointer
+	jump_relative_t : type = (instructions_to_jump: pointer_sized) -> void
+	jump_to_t : type = (destination: label) -> void
+	jump_relative_if_t : type = (condition: u1, instructions_to_jump: pointer_sized) -> void
+	jump_to_if_t : type = (condition: u1, destination: label) -> void
 	// Dense 0-based multi-way dispatch to `targets[index]`, or `default_target` when `index >= std.packs.count(targets)` (`B-Label`, `F-Pack`, `I-Extern`, `CFG-Edge`).
 	// Emulated over `if`, `integer.add`, `integer.divide`, `integer.is_equal`, `integer.is_greater_equal`, `integer.is_less`, `integer.subtract`, `jump_to`, `jump_to_if`, and `packs.{count, get}` (rule I-Extern).
 	jump_table_t : type = (index: pointer_sized, default_target: label, targets: pack) -> void
@@ -2325,10 +3035,28 @@ std : namespace = {
 		// Emulated over `bitwise_and`, `bitwise_xor`, `if`, `integer.add`, `integer.is_less`, `integer.is_less_equal`, `integer.is_negative`, `integer.is_not_equal`, `integer.negate`, `integer.subtract`, `logical_or`, `numbers.widen`, `pointers.load`, `pointers.store`, `reinterpret_bits`, `stack.allocate` and `while` (rule I-Extern).
 		export remainder : (T: deduced type, a: T, b: T) -> T
 		export negate : (T: deduced type, v: T) -> T // Emulated over `bitwise_not` and `integer.add` (rule I-Extern).
-		export max : (T: deduced type, a: T, b: T) -> T // Emulated over `bitwise_and`, `bitwise_xor`, `integer.is_less`, `integer.negate` and `numbers.widen` (rule I-Extern).
-		export min : (T: deduced type, a: T, b: T) -> T // Emulated over `bitwise_and`, `bitwise_xor`, `integer.is_less`, `integer.negate` and `numbers.widen` (rule I-Extern).
+		export maximum : (T: deduced type, a: T, b: T) -> T // Emulated over `bitwise_and`, `bitwise_xor`, `integer.is_less`, `integer.negate` and `numbers.widen` (rule I-Extern).
+		export minimum : (T: deduced type, a: T, b: T) -> T // Emulated over `bitwise_and`, `bitwise_xor`, `integer.is_less`, `integer.negate` and `numbers.widen` (rule I-Extern).
 		export is_negative : (T: deduced type, v: T) -> u1 // Emulated over `integer.is_less` (rule I-Extern).
 		export is_positive : (T: deduced type, v: T) -> u1 // Emulated over `integer.is_less` (rule I-Extern).
+		export leading_zeros : (T: deduced type, v: T) -> T // Emulated over `bitwise_and`, `integer.add`, `integer.is_equal`, `pointers.{load, store}`, `reinterpret_bits`, `stack.allocate` and `while` (rule I-Extern).
+		export trailing_zeros : (T: deduced type, v: T) -> T // Emulated over `bitwise_and`, `integer.add`, `integer.is_equal`, `pointers.{load, store}`, `reinterpret_bits`, `shift_right`, `stack.allocate` and `while` (rule I-Extern).
+		export count_ones : (T: deduced type, v: T) -> T // Emulated over `bitwise_and`, `integer.add`, `integer.is_not_equal`, `integer.subtract`, `pointers.{load, store}`, `reinterpret_bits`, `stack.allocate` and `while` (rule I-Extern).
+		export byte_swap : (T: deduced type, v: T) -> T // Emulated over `bitwise_and`, `bitwise_or`, `integer.{add, is_less, subtract}`, `pointers.{load, store}`, `reinterpret_bits`, `shift_left`, `shift_right`, `stack.allocate` and `while` (rule I-Extern).
+		export rotate_left : (T: deduced type, v: T, amount: T) -> T // Emulated over `bitwise_or`, `if`, `integer.{is_equal, remainder, subtract}`, `reinterpret_bits`, `shift_left` and `shift_right` (rule I-Extern).
+		export rotate_right : (T: deduced type, v: T, amount: T) -> T // Emulated over `bitwise_or`, `if`, `integer.{is_equal, remainder, subtract}`, `reinterpret_bits`, `shift_left` and `shift_right` (rule I-Extern).
+		export multiply_high : (T: deduced type, a: T, b: T) -> T // Emulated over `bitwise_and`, `integer.{add, is_negative, multiply, subtract}`, `reinterpret_bits` and `shift_right` (rule I-Extern).
+		carry_borrow_t : type = (T: deduced type, a: T, b: T, carry_in: u1, carry_out: u1_pointer) -> T
+		_ : type = types.never_comptime(carry_borrow_t)
+		export add_with_carry : carry_borrow_t // Emulated over `integer.{add, is_less}`, `logical_or`, `numbers.widen`, `pointers.store` and `reinterpret_bits` (rule I-Extern).
+		export subtract_with_borrow : carry_borrow_t // Emulated over `integer.{is_less, subtract}`, `logical_or`, `numbers.widen`, `pointers.store` and `reinterpret_bits` (rule I-Extern).
+		export shift_left : (T: deduced type, a: T, b: T) -> T // Emulated over `integer.add`, `integer.is_less`, `integer.subtract`, `pointers.load`, `pointers.store`, `stack.allocate` and `while` (rule I-Extern).
+		// Emulated over `integer.bitwise_and`, `integer.bitwise_not`, `integer.bitwise_or`, `if`, `integer.add`, `integer.is_less`, `integer.is_negative`, `integer.is_not_equal`, `integer.negate`, `integer.subtract`, `logical_and`, `numbers.widen`, `pointers.load`, `pointers.store`, `integer.shift_left`, `stack.allocate` and `while` (rule I-Extern).
+		export shift_right : (T: deduced type, a: T, b: T) -> T
+		export bitwise_xor : (T: deduced type, a: T, b: T) -> T // Emulated over `integer.bitwise_and`, `integer.bitwise_not` and `integer.bitwise_or` (rule I-Extern).
+		export bitwise_or : (T: deduced type, a: T, b: T) -> T // Emulated over `integer.bitwise_and` and `integer.bitwise_not` (rule I-Extern).
+		export bitwise_and : (T: deduced type, a: T, b: T) -> T
+		export bitwise_not : (T: deduced type, v: T) -> T
 	}
 
 	float : namespace = {
@@ -2349,10 +3077,17 @@ std : namespace = {
 		// Emulated over `bitwise_and`, `bitwise_not`, `bitwise_or`, `bitwise_xor`, `if`, `integer.add`, `integer.is_equal`, `integer.is_less`, `integer.is_less_equal`, `integer.is_not_equal`, `integer.negate`, `integer.subtract`, `logical_and`, `logical_or`, `numbers.truncate`, `numbers.widen`, `pointers.load`, `pointers.store`, `reinterpret_bits`, `shift_left`, `shift_right`, `stack.allocate` and `while` (rule I-Extern).
 		export remainder : (T: deduced type, a: T, b: T) -> T
 		export negate : (T: deduced type, v: T) -> T // Emulated over `bitwise_xor` and `reinterpret_bits` (rule I-Extern).
-		export max : (T: deduced type, a: T, b: T) -> T // Emulated over `float.is_less`, `if`, `is_not_a_number` and `logical_or` (rule I-Extern).
-		export min : (T: deduced type, a: T, b: T) -> T // Emulated over `float.is_less`, `if`, `is_not_a_number` and `logical_or` (rule I-Extern).
+		export maximum : (T: deduced type, a: T, b: T) -> T // Emulated over `float.is_less`, `if`, `is_not_a_number` and `logical_or` (rule I-Extern).
+		export minimum : (T: deduced type, a: T, b: T) -> T // Emulated over `float.is_less`, `if`, `is_not_a_number` and `logical_or` (rule I-Extern).
 		export is_negative : (T: deduced type, v: T) -> u1 // Emulated over `float.is_less` (rule I-Extern).
 		export is_positive : (T: deduced type, v: T) -> u1 // Emulated over `float.is_less` (rule I-Extern).
+		export fused_multiply_add : (T: deduced type, a: T, b: T, c: T) -> T // Single-rounding `a * b + c` (emulated via Dekker/Knuth exact product and sum, rule I-Extern).
+		export abs : (T: deduced type, v: T) -> T // Clears the sign bit (emulated over `bitwise_and` and `reinterpret_bits`, rule I-Extern).
+		export copysign : (T: deduced type, magnitude: T, sign: T) -> T // Combines magnitude of `magnitude` with sign bit of `sign` (emulated over `bitwise_and`, `bitwise_or` and `reinterpret_bits`, rule I-Extern).
+		export floor : (T: deduced type, v: T) -> T // Rounds toward negative infinity (emulated over unsigned-twin IEEE 754 bit rounding, rule I-Extern).
+		export ceil : (T: deduced type, v: T) -> T // Rounds toward positive infinity (emulated over unsigned-twin IEEE 754 bit rounding, rule I-Extern).
+		export trunc : (T: deduced type, v: T) -> T // Rounds toward zero (emulated over unsigned-twin IEEE 754 bit rounding, rule I-Extern).
+		export round : (T: deduced type, v: T) -> T // Rounds to nearest integer, ties away from zero (emulated over unsigned-twin IEEE 754 bit rounding, rule I-Extern).
 	}
 
 	// The names callers use: each hands its operands to the family of their kind, and inlines to that call (rule N-Kind).
@@ -2366,226 +3101,698 @@ std : namespace = {
 	_ : type = functions.always_inline(kind_test_t)
 
 	export is_equal : kind_compare_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : u1 = float.is_equal(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : u1 = arbitrarily_sized_integers.is_equal(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : u1 = integer.is_equal(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : u1 = float.is_equal(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : u1 = integer.is_equal(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : u1 = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : u1 = std.if(is_float, on_float, on_integer)
+		out : u1 = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export is_not_equal : kind_compare_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : u1 = float.is_not_equal(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : u1 = arbitrarily_sized_integers.is_not_equal(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : u1 = integer.is_not_equal(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : u1 = float.is_not_equal(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : u1 = integer.is_not_equal(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : u1 = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : u1 = std.if(is_float, on_float, on_integer)
+		out : u1 = std.if(is_asi, on_asi, on_prim)
+		_ : _ = std.return(out)
+	}
+
+	// Internal comptime-unrolled helpers backing structural and tagged-union `std.equals`.
+	internal equals_detail : namespace = {
+		internal field_index : type = std.types.distinct_copy(std.pointer_sized)
+		_ : type = std.types.always_comptime(field_index)
+
+		internal bytes_of_t : type = (T: type) -> std.pointer_sized
+		_ : type = std.types.always_comptime(bytes_of_t)
+		internal bytes_of : bytes_of_t = {
+			bits : std.pointer_sized = std.types.size_bits(T)
+			seven : std.pointer_sized = 7
+			eight : std.pointer_sized = 8
+			padded : std.pointer_sized = std.integer.add(bits, seven)
+			out : std.pointer_sized = std.integer.divide(padded, eight)
+			_ : _ = std.return(out)
+		}
+
+		// Compares struct fields `[idx .. field_count(T))` recursively via `std.equals`, skipping padding bytes.
+		internal equal_struct_fields : (Tptr: type, left: Tptr, right: Tptr, idx: field_index) -> u1 = {
+			Element : type = std.types.element_type(Tptr)
+			idx_ps : std.pointer_sized = std.reinterpret_bits(idx)
+			fc : std.pointer_sized = std.types.field_count(Element)
+			done : u1 = std.integer.is_greater_equal(idx_ps, fc)
+			done_b : block = {
+				t_rt : u1 = std.comptime_to_runtime_if_needed(std.true)
+				_ : _ = std.block_result(t_rt)
+			}
+			step_b : block = {
+				fld : std.meta.entity = std.types.field(Element, idx_ps)
+				FT : type = std.types.field_type(Element, idx_ps)
+				Fptr : type = std.types.pointer(FT)
+				pl : Fptr = std.types.field_pointer(left, fld)
+				pr : Fptr = std.types.field_pointer(right, fld)
+				vl : FT = std.pointers.load(pl)
+				vr : FT = std.pointers.load(pr)
+				ok_f : u1 = std.equals(vl, vr)
+				one : std.pointer_sized = 1
+				nxt_ps : std.pointer_sized = std.integer.add(idx_ps, one)
+				nxt_ci : field_index = std.reinterpret_bits(nxt_ps)
+				rest_b : block = {
+					r : u1 = equal_struct_fields(Tptr, left, right, nxt_ci)
+					_ : _ = std.block_result(r)
+				}
+				stop_b : block = {
+					f_rt : u1 = std.comptime_to_runtime_if_needed(std.false)
+					_ : _ = std.block_result(f_rt)
+				}
+				res : u1 = std.if(ok_f, rest_b, stop_b)
+				_ : _ = std.block_result(res)
+			}
+			out : u1 = std.if(done, done_b, step_b)
+			_ : _ = std.return(out)
+		}
+
+		// Compares the active variant field `k == tag` of a tagged union's payload union `Pptr`.
+		internal equal_tagged_variant : (Pptr: type, TagT: type, tag_val: TagT, left_p: Pptr, right_p: Pptr, idx: field_index) -> u1 = {
+			Payload : type = std.types.element_type(Pptr)
+			idx_ps : std.pointer_sized = std.reinterpret_bits(idx)
+			fc : std.pointer_sized = std.types.field_count(Payload)
+			done : u1 = std.integer.is_greater_equal(idx_ps, fc)
+			done_b : block = {
+				t_rt : u1 = std.comptime_to_runtime_if_needed(std.true)
+				_ : _ = std.block_result(t_rt)
+			}
+			step_b : block = {
+				k_tag_c : TagT = resize_word(idx_ps)
+				k_tag : TagT = std.comptime_to_runtime_if_needed(k_tag_c)
+				matches : u1 = std.integer.is_equal(tag_val, k_tag)
+				hit_b : block = {
+					fld : std.meta.entity = std.types.field(Payload, idx_ps)
+					FT : type = std.types.field_type(Payload, idx_ps)
+					Fptr : type = std.types.pointer(FT)
+					pl : Fptr = std.types.field_pointer(left_p, fld)
+					pr : Fptr = std.types.field_pointer(right_p, fld)
+					vl : FT = std.pointers.load(pl)
+					vr : FT = std.pointers.load(pr)
+					eq_v : u1 = std.equals(vl, vr)
+					_ : _ = std.block_result(eq_v)
+				}
+				miss_b : block = {
+					one : std.pointer_sized = 1
+					nxt_ps : std.pointer_sized = std.integer.add(idx_ps, one)
+					nxt_ci : field_index = std.reinterpret_bits(nxt_ps)
+					r : u1 = equal_tagged_variant(Pptr, TagT, tag_val, left_p, right_p, nxt_ci)
+					_ : _ = std.block_result(r)
+				}
+				res : u1 = std.if(matches, hit_b, miss_b)
+				_ : _ = std.block_result(res)
+			}
+			out : u1 = std.if(done, done_b, step_b)
+			_ : _ = std.return(out)
+		}
+
+		// Compares two tagged-union values (`{ tag: TagT, payload: Payload }`) by tag and active variant payload only.
+		internal equal_tagged_union : (Tptr: type, left: Tptr, right: Tptr) -> u1 = {
+			Element : type = std.types.element_type(Tptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			f_tag : std.meta.entity = std.types.field(Element, i0)
+			TagT : type = std.types.field_type(Element, i0)
+			tag_l : TagT = std.pointers.load_field(left, f_tag)
+			tag_r : TagT = std.pointers.load_field(right, f_tag)
+			same_tag : u1 = std.integer.is_equal(tag_l, tag_r)
+			diff_b : block = {
+				f_rt : u1 = std.comptime_to_runtime_if_needed(std.false)
+				_ : _ = std.block_result(f_rt)
+			}
+			same_b : block = {
+				fc : std.pointer_sized = std.types.field_count(Element)
+				two : std.pointer_sized = 2
+				has_payload : u1 = std.integer.is_greater_equal(fc, two)
+				cmp_payload : block = {
+					f_pay : std.meta.entity = std.types.field(Element, i1)
+					PayT : type = std.types.field_type(Element, i1)
+					PayPtr : type = std.types.pointer(PayT)
+					pl : PayPtr = std.types.field_pointer(left, f_pay)
+					pr : PayPtr = std.types.field_pointer(right, f_pay)
+					z_ci : field_index = std.reinterpret_bits(i0)
+					r : u1 = equal_tagged_variant(PayPtr, TagT, tag_l, pl, pr, z_ci)
+					_ : _ = std.block_result(r)
+				}
+				tag_only : block = {
+					t_rt : u1 = std.comptime_to_runtime_if_needed(std.true)
+					_ : _ = std.block_result(t_rt)
+				}
+				res : u1 = std.if(has_payload, cmp_payload, tag_only)
+				_ : _ = std.block_result(res)
+			}
+			out : u1 = std.if(same_tag, same_b, diff_b)
+			_ : _ = std.return(out)
+		}
+	}
+
+	// Structural equality over scalars, arbitrary-width integers, pointers, arrays, structs (skipping padding), and `std.types.tagged_union` aggregates (comparing only the active variant).
+	export equals : (T: deduced type, a: T, b: T) -> u1 = {
+		is_asi : u1 = std.types.is_arbitrarily_sized_integer(T)
+		asi_b : block = {
+			eq : u1 = std.arbitrarily_sized_integers.is_equal(a, b)
+			_ : _ = std.block_result(eq)
+		}
+		non_asi_b : block = {
+			is_ptr : u1 = std.types.is_pointer(T)
+			is_fp : u1 = std.types.is_function_pointer(T)
+			any_ptr : u1 = std.logical_or(is_ptr, is_fp)
+			ptr_b : block = {
+				pa : std.pointer_sized = std.reinterpret_bits(a)
+				pb : std.pointer_sized = std.reinterpret_bits(b)
+				eq : u1 = std.integer.is_equal(pa, pb)
+				_ : _ = std.block_result(eq)
+			}
+			non_ptr_b : block = {
+				is_arr : u1 = std.types.is_array(T)
+				arr_b : block = {
+					ElemT : type = std.types.element_type(T)
+					ElemPtr : type = std.types.pointer(ElemT)
+					TPtr : type = std.types.pointer(T)
+					sa : TPtr = std.stack.allocate(T)
+					sb : TPtr = std.stack.allocate(T)
+					_ : T = std.pointers.store(sa, a)
+					_ : T = std.pointers.store(sb, b)
+					al : ElemPtr = std.reinterpret_bits(sa)
+					ar : ElemPtr = std.reinterpret_bits(sb)
+					n_c : std.pointer_sized = std.types.element_count(T)
+					n_r : std.pointer_sized = std.comptime_to_runtime_if_needed(n_c)
+					z_c : std.pointer_sized = 0
+					o_c : std.pointer_sized = 1
+					z_r : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+					o_r : std.pointer_sized = std.comptime_to_runtime_if_needed(o_c)
+					t_r : u1 = std.comptime_to_runtime_if_needed(std.true)
+					f_r : u1 = std.comptime_to_runtime_if_needed(std.false)
+					PsPtr : type = std.types.pointer(std.pointer_sized)
+					idx_s : PsPtr = std.stack.allocate(std.pointer_sized)
+					ok_s : std.u1_pointer = std.stack.allocate(u1)
+					_ : std.pointer_sized = std.pointers.store(idx_s, z_r)
+					_ : u1 = std.pointers.store(ok_s, t_r)
+					more : block = {
+						i : std.pointer_sized = std.pointers.load(idx_s)
+						ok : u1 = std.pointers.load(ok_s)
+						lt : u1 = std.integer.is_less(i, n_r)
+						go : u1 = std.logical_and(ok, lt)
+						_ : _ = std.block_result(go)
+					}
+					step : block = {
+						i : std.pointer_sized = std.pointers.load(idx_s)
+						pa : ElemPtr = std.pointers.element_pointer(al, i)
+						pb : ElemPtr = std.pointers.element_pointer(ar, i)
+						va : ElemT = std.pointers.load(pa)
+						vb : ElemT = std.pointers.load(pb)
+						eq : u1 = std.equals(va, vb)
+						keep : block = { _ : _ = std.block_result(std.nothing) ; }
+						fail : block = {
+							_ : u1 = std.pointers.store(ok_s, f_r)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(eq, keep, fail)
+						ni : std.pointer_sized = std.integer.add(i, o_r)
+						_ : std.pointer_sized = std.pointers.store(idx_s, ni)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(more, step)
+					ans : u1 = std.pointers.load(ok_s)
+					_ : _ = std.block_result(ans)
+				}
+				non_arr_b : block = {
+					has_f : u1 = std.types.has_fields(T)
+					agg_b : block = {
+						TPtr : type = std.types.pointer(T)
+						sa : TPtr = std.stack.allocate(T)
+						sb : TPtr = std.stack.allocate(T)
+						_ : T = std.pointers.store(sa, a)
+						_ : T = std.pointers.store(sb, b)
+						is_tu : u1 = std.types.is_tagged_union(T)
+						tu_b : block = {
+							r : u1 = equals_detail.equal_tagged_union(TPtr, sa, sb)
+							_ : _ = std.block_result(r)
+						}
+						non_tu_b : block = {
+							is_u : u1 = std.types.is_union(T)
+							union_b : block = {
+								sz_c : std.pointer_sized = equals_detail.bytes_of(T)
+								sz_r : std.pointer_sized = std.comptime_to_runtime_if_needed(sz_c)
+								ba : std.byte_pointer = std.reinterpret_bits(sa)
+								bb : std.byte_pointer = std.reinterpret_bits(sb)
+								cmp : std.pointer_difference = std.memory.compare(ba, bb, sz_r)
+								z_pd_c : std.pointer_difference = 0
+								z_pd_r : std.pointer_difference = std.comptime_to_runtime_if_needed(z_pd_c)
+								eq : u1 = std.integer.is_equal(cmp, z_pd_r)
+								_ : _ = std.block_result(eq)
+							}
+							struct_b : block = {
+								z_ps : std.pointer_sized = 0
+								z_ci : equals_detail.field_index = std.reinterpret_bits(z_ps)
+								r : u1 = equals_detail.equal_struct_fields(TPtr, sa, sb, z_ci)
+								_ : _ = std.block_result(r)
+							}
+							r : u1 = std.if(is_u, union_b, struct_b)
+							_ : _ = std.block_result(r)
+						}
+						r : u1 = std.if(is_tu, tu_b, non_tu_b)
+						_ : _ = std.block_result(r)
+					}
+					scalar_b : block = {
+						r : u1 = std.is_equal(a, b)
+						_ : _ = std.block_result(r)
+					}
+					r : u1 = std.if(has_f, agg_b, scalar_b)
+					_ : _ = std.block_result(r)
+				}
+				r : u1 = std.if(is_arr, arr_b, non_arr_b)
+				_ : _ = std.block_result(r)
+			}
+			r : u1 = std.if(any_ptr, ptr_b, non_ptr_b)
+			_ : _ = std.block_result(r)
+		}
+		out : u1 = std.if(is_asi, asi_b, non_asi_b)
 		_ : _ = std.return(out)
 	}
 	export is_less : kind_compare_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : u1 = float.is_less(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : u1 = arbitrarily_sized_integers.is_less(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : u1 = integer.is_less(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : u1 = float.is_less(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : u1 = integer.is_less(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : u1 = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : u1 = std.if(is_float, on_float, on_integer)
+		out : u1 = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export is_less_equal : kind_compare_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : u1 = float.is_less_equal(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : u1 = arbitrarily_sized_integers.is_less_equal(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : u1 = integer.is_less_equal(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : u1 = float.is_less_equal(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : u1 = integer.is_less_equal(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : u1 = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : u1 = std.if(is_float, on_float, on_integer)
+		out : u1 = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export is_greater : kind_compare_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : u1 = float.is_greater(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : u1 = arbitrarily_sized_integers.is_greater(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : u1 = integer.is_greater(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : u1 = float.is_greater(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : u1 = integer.is_greater(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : u1 = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : u1 = std.if(is_float, on_float, on_integer)
+		out : u1 = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export is_greater_equal : kind_compare_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : u1 = float.is_greater_equal(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : u1 = arbitrarily_sized_integers.is_greater_equal(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : u1 = integer.is_greater_equal(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : u1 = float.is_greater_equal(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : u1 = integer.is_greater_equal(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : u1 = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : u1 = std.if(is_float, on_float, on_integer)
+		out : u1 = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 
 	export add : kind_binary_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : T = float.add(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.add(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : T = integer.add(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : T = float.add(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : T = integer.add(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : T = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : T = std.if(is_float, on_float, on_integer)
+		out : T = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export subtract : kind_binary_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : T = float.subtract(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.subtract(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : T = integer.subtract(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : T = float.subtract(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : T = integer.subtract(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : T = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : T = std.if(is_float, on_float, on_integer)
+		out : T = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export multiply : kind_binary_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : T = float.multiply(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.multiply(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : T = integer.multiply(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : T = float.multiply(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : T = integer.multiply(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : T = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : T = std.if(is_float, on_float, on_integer)
+		out : T = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export divide : kind_binary_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : T = float.divide(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.divide(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : T = integer.divide(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : T = float.divide(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : T = integer.divide(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : T = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : T = std.if(is_float, on_float, on_integer)
+		out : T = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export remainder : kind_binary_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : T = float.remainder(a, b)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.remainder(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : T = integer.remainder(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : T = float.remainder(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : T = integer.remainder(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : T = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : T = std.if(is_float, on_float, on_integer)
+		out : T = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export negate : kind_unary_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : T = float.negate(v)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.negate(v)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : T = integer.negate(v)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : T = float.negate(v)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : T = integer.negate(v)
+				_ : _ = std.block_result(result)
+			}
+			result : T = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : T = std.if(is_float, on_float, on_integer)
+		out : T = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 
-	export max : kind_binary_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : T = float.max(a, b)
+	export maximum : kind_binary_t = {
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.maximum(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : T = integer.max(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : T = float.maximum(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : T = integer.maximum(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : T = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : T = std.if(is_float, on_float, on_integer)
+		out : T = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
-	export min : kind_binary_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : T = float.min(a, b)
+	export minimum : kind_binary_t = {
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.minimum(a, b)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : T = integer.min(a, b)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : T = float.minimum(a, b)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : T = integer.minimum(a, b)
+				_ : _ = std.block_result(result)
+			}
+			result : T = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : T = std.if(is_float, on_float, on_integer)
+		out : T = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export is_negative : kind_test_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : u1 = float.is_negative(v)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : u1 = arbitrarily_sized_integers.is_negative(v)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : u1 = integer.is_negative(v)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : u1 = float.is_negative(v)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : u1 = integer.is_negative(v)
+				_ : _ = std.block_result(result)
+			}
+			result : u1 = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : u1 = std.if(is_float, on_float, on_integer)
+		out : u1 = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 	export is_positive : kind_test_t = {
-		is_float : u1 = numbers.is_float(T)
-		on_float : block = {
-			result : u1 = float.is_positive(v)
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : u1 = arbitrarily_sized_integers.is_positive(v)
 			_ : _ = std.block_result(result)
 		}
-		on_integer : block = {
-			result : u1 = integer.is_positive(v)
+		on_prim : block = {
+			is_float : u1 = numbers.is_float(T)
+			on_float : block = {
+				result : u1 = float.is_positive(v)
+				_ : _ = std.block_result(result)
+			}
+			on_integer : block = {
+				result : u1 = integer.is_positive(v)
+				_ : _ = std.block_result(result)
+			}
+			result : u1 = std.if(is_float, on_float, on_integer)
 			_ : _ = std.block_result(result)
 		}
-		out : u1 = std.if(is_float, on_float, on_integer)
+		out : u1 = std.if(is_asi, on_asi, on_prim)
 		_ : _ = std.return(out)
 	}
 
-	// Emulated over `bitwise_and`, `bitwise_not`, `bitwise_or`, `bitwise_xor`, `if`, `integer.add`, `integer.is_equal`, `integer.is_less`, `integer.is_less_equal`, `integer.is_not_equal`, `integer.negate`, `integer.subtract`, `logical_and`, `logical_or`, `numbers.truncate`, `numbers.widen`, `pointers.load`, `pointers.store`, `reinterpret_bits`, `shift_left`, `shift_right`, `stack.allocate` and `while` (rule I-Extern).
+	// Emulated over `integer.bitwise_and`, `integer.bitwise_not`, `integer.bitwise_or`, `integer.bitwise_xor`, `if`, `integer.add`, `integer.is_equal`, `integer.is_less`, `integer.is_less_equal`, `integer.is_not_equal`, `integer.negate`, `integer.subtract`, `logical_and`, `logical_or`, `numbers.truncate`, `numbers.widen`, `pointers.load`, `pointers.store`, `reinterpret_bits`, `integer.shift_left`, `integer.shift_right`, `stack.allocate` and `while` (rule I-Extern).
 	export square_root : (T: deduced type, v: T) -> T
 
-	export shift_left : (T: deduced type, a: T, b: T) -> T // Emulated over `integer.add`, `integer.is_less`, `integer.subtract`, `pointers.load`, `pointers.store`, `stack.allocate` and `while` (rule I-Extern).
-	// Emulated over `bitwise_and`, `bitwise_not`, `bitwise_or`, `if`, `integer.add`, `integer.is_less`, `integer.is_negative`, `integer.is_not_equal`, `integer.negate`, `integer.subtract`, `logical_and`, `numbers.widen`, `pointers.load`, `pointers.store`, `shift_left`, `stack.allocate` and `while` (rule I-Extern).
-	export shift_right : (T: deduced type, a: T, b: T) -> T
-	export bitwise_xor : (T: deduced type, a: T, b: T) -> T // Emulated over `bitwise_and`, `bitwise_not` and `bitwise_or` (rule I-Extern).
-	export bitwise_or : (T: deduced type, a: T, b: T) -> T // Emulated over `bitwise_and` and `bitwise_not` (rule I-Extern).
-	export bitwise_and : (T: deduced type, a: T, b: T) -> T
-	export bitwise_not : (T: deduced type, v: T) -> T
+	export shift_left : kind_binary_t = {
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.shift_left(a, b)
+			_ : _ = std.block_result(result)
+		}
+		on_integer : block = {
+			result : T = integer.shift_left(a, b)
+			_ : _ = std.block_result(result)
+		}
+		out : T = std.if(is_asi, on_asi, on_integer)
+		_ : _ = std.return(out)
+	}
+	export shift_right : kind_binary_t = {
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.shift_right(a, b)
+			_ : _ = std.block_result(result)
+		}
+		on_integer : block = {
+			result : T = integer.shift_right(a, b)
+			_ : _ = std.block_result(result)
+		}
+		out : T = std.if(is_asi, on_asi, on_integer)
+		_ : _ = std.return(out)
+	}
+	export bitwise_xor : kind_binary_t = {
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.bitwise_xor(a, b)
+			_ : _ = std.block_result(result)
+		}
+		on_integer : block = {
+			result : T = integer.bitwise_xor(a, b)
+			_ : _ = std.block_result(result)
+		}
+		out : T = std.if(is_asi, on_asi, on_integer)
+		_ : _ = std.return(out)
+	}
+	export bitwise_or : kind_binary_t = {
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.bitwise_or(a, b)
+			_ : _ = std.block_result(result)
+		}
+		on_integer : block = {
+			result : T = integer.bitwise_or(a, b)
+			_ : _ = std.block_result(result)
+		}
+		out : T = std.if(is_asi, on_asi, on_integer)
+		_ : _ = std.return(out)
+	}
+	export bitwise_and : kind_binary_t = {
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.bitwise_and(a, b)
+			_ : _ = std.block_result(result)
+		}
+		on_integer : block = {
+			result : T = integer.bitwise_and(a, b)
+			_ : _ = std.block_result(result)
+		}
+		out : T = std.if(is_asi, on_asi, on_integer)
+		_ : _ = std.return(out)
+	}
+	export bitwise_not : kind_unary_t = {
+		is_asi : u1 = types.is_arbitrarily_sized_integer(T)
+		on_asi : block = {
+			result : T = arbitrarily_sized_integers.bitwise_not(v)
+			_ : _ = std.block_result(result)
+		}
+		on_integer : block = {
+			result : T = integer.bitwise_not(v)
+			_ : _ = std.block_result(result)
+		}
+		out : T = std.if(is_asi, on_asi, on_integer)
+		_ : _ = std.return(out)
+	}
 
 	export logical_not : (v: u1) -> u1 // Emulated over `bitwise_not` (rule I-Extern).
 	export logical_and : (a: u1, b: u1) -> u1 // Emulated over `bitwise_and` (rule I-Extern).
@@ -2606,9 +3813,9 @@ std : namespace = {
 
 		// Broadcasts scalar `value` into every lane of the deduced destination vector type (`SIMD-Vector`).
 		export splat : (Tvector: deduced type, Telement: deduced type, value: Telement) -> Tvector
-		// Reads lane `lane_index` (masked modulo `vector_lane_count`) from `vector` into a scalar (`SIMD-Vector`).
+		// Reads lane `lane_index` (masked modulo `element_count`) from `vector` into a scalar (`SIMD-Vector`).
 		export extract_lane : (Telement: deduced type, Tvector: deduced type, vector: Tvector, lane_index: pointer_sized) -> Telement
-		// Returns a copy of `vector` with lane `lane_index` (masked modulo `vector_lane_count`) replaced by `value` (`SIMD-Vector`).
+		// Returns a copy of `vector` with lane `lane_index` (masked modulo `element_count`) replaced by `value` (`SIMD-Vector`).
 		export insert_lane : (Tvector: deduced type, Telement: deduced type, vector: Tvector, value: Telement, lane_index: pointer_sized) -> Tvector
 		// Selects bytes from `table` using per-byte indices in `indices`, writing zero when bit 7 of an index byte is set (`SIMD-Vector`).
 		export shuffle_bytes : binary_t
@@ -2637,7 +3844,11 @@ std : namespace = {
 
 		// Lane-wise comparisons producing an all-ones or all-zeros bitmask lane per comparison (`SIMD-Vector`).
 		export is_equal : compare_t
+		export is_not_equal : compare_t
 		export is_less : compare_t
+		export is_less_equal : compare_t
+		export is_greater : compare_t
+		export is_greater_equal : compare_t
 
 		// Lane-wise integer overflow predicates mirroring `std.would_overflow`, setting overflowing lanes to all-ones (`SIMD-Vector`, `N-Overflow`).
 		export add_would_overflow : compare_t
@@ -2660,7 +3871,23 @@ std : namespace = {
 	os_path : compiler.byte_pointer = "standard.os.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)
 
+	// Always-loaded fat pointers (`std.fat_pointers`), pasted directly into `std`.
+	fat_pointers_path : compiler.byte_pointer = "standard.fat_pointers.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(fat_pointers_path)
+
 	// Pure-DOIR core `std` lowering passes (`std.passes.lower_defers`, rule B-Defer), pasted so `std` binds its own lowering passes over `compiler.attributes` and `compiler.builder`.
 	passes_path : compiler.byte_pointer = "standard.passes.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(passes_path)
+
+	// ISO C11/C23 Annex G complex arithmetic (`std.complex.*`), pasted directly into `std`.
+	complex_path : compiler.byte_pointer = "standard.complex.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(complex_path)
+
+	// Canonical non-owning contiguous slice views (`std.slices.*`), pasted directly into `std`.
+	slices_path : compiler.byte_pointer = "standard.slices.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(slices_path)
+
+	// Portable arbitrary-width two's-complement integers (`std.arbitrarily_sized_integers.*`), pasted directly into `std`.
+	arbitrarily_sized_integers_path : compiler.byte_pointer = "standard.arbitrarily_sized_integers.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arbitrarily_sized_integers_path)
 }

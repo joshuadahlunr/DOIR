@@ -1,6 +1,6 @@
 // B-Tail: `g` returns a u64 but `f` returns a u8, so a tail call cannot return g's result from f.
-g : (v: std.u8) -> std.numbers.u64 = {
-	w : std.numbers.u64 = std.numbers.widen(v)
+g : (v: std.u8) -> std.u64 = {
+	w : std.u64 = std.numbers.widen(v)
 	_ : _ = std.return(w)
 }
 f : (v: std.u8) -> std.u8 = {

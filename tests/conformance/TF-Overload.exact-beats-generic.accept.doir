@@ -14,5 +14,5 @@ seven : std.u8 = 7
 got : std.u8 = pick(seven)
 one : std.u8 = 1
 same : std.u1 = std.is_equal(got, one)
-message : std.c_string = "TF-Overload: the exact member pick_u8 should have been selected"
+message : std.null_terminated_string = "TF-Overload: the exact member pick_u8 should have been selected"
 _ : void = std.diagnostics.assert(same, message)

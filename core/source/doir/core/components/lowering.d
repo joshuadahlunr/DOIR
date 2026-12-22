@@ -59,6 +59,7 @@ struct FrameLayout {
 	ulong calleeSavedMask = 0; /// Bitmask of callee-saved general registers `0..63` saved by the prologue.
 	uint calleeSavedCount = 0; /// Number of ordered callee-saved register ids recorded in `calleeSaved`.
 	uint[maxCalleeSavedRegisters] calleeSaved = 0; /// Ordered callee-saved register ids saved by the prologue.
+	bool hasDynamicStack = false; /// True when the function uses `std.stack.push`/`restore` and must anchor its frame pointer (`MEM-Stack`).
 }
 
 /// Per-allocation signed byte offset from the function frame base for `std.stack.allocate` (`REG-Phys`, `AT-Core` ID 23, target-keyed).

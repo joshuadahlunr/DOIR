@@ -86,7 +86,7 @@ enum MemoryFault : ubyte {
 	danglingStack, /// Attempted access to a stack slot whose frame already exited (`MEM-Comptime`).
 	invalidFree, /// Attempted `heapFree` or `heapReallocate` on a non-heap or interior pointer (`MEM-Heap`).
 	invalidAlignment, /// Alignment was zero or not a power of two (`MEM-Heap`).
-	stackUnderflow, /// `stackPop` exceeded the live bytes pushed in the current frame (`MEM-Stack`).
+	stackUnderflow, /// `stackRestore` did not match a live dynamic `stack.push` block in the current frame (`MEM-Stack`).
 	unmatchedPointerDifference, /// `pointers.difference` received pointers to different allocations (`MEM-Access`).
 	escapingPointer, /// Attempted to store a comptime stack, heap, or string-literal pointer into static storage (`MEM-Escape`).
 	tlsStaticPointer, /// Attempted to store a thread-local address into static storage (`MEM-TLS`).
@@ -108,11 +108,12 @@ struct Region {
 	fp.dynarray.DynamicArray!ComptimeRelocation relocations; /// Pointer relocations stored in this region; owned.
 }
 
-/// One dynamic stack allocation entry inside a comptime call frame.
+/// One stack allocation entry inside a comptime call frame.
 struct StackEntry {
 	size_t regionIndex = 0; /// Index into `ComptimeMemory.regions`.
 	ulong frameDepth = 0; /// Call frame that pushed this entry.
 	size_t size = 0; /// Byte size pushed or allocated.
+	bool dynamic = false; /// True for `std.stack.push` entries reclaimable via `std.stack.restore`.
 }
 
 /// Checked memory tracker for one comptime evaluation (`MEM-Comptime`, `IL-Memory`).
@@ -345,7 +346,7 @@ void exitFrame(ref ComptimeMemory memory) @trusted {
 /// assert(stackTop(memory) is slot);
 /// ---
 ubyte* stackAllocate(ref ComptimeMemory memory, size_t byteCount, size_t alignment) @trusted {
-	return pushStackRegion(memory, byteCount, alignment);
+	return pushStackRegion(memory, byteCount, alignment, false);
 }
 
 // wrapper: distinct API matching std.stack.push semantics over the comptime stack
@@ -354,7 +355,7 @@ ubyte* stackAllocate(ref ComptimeMemory memory, size_t byteCount, size_t alignme
 /// Params:
 ///   memory = Comptime memory tracker.
 ///   byteCount = Bytes to push.
-///   alignment = Power-of-two byte alignment.
+///   alignment = Power-of-two byte alignment (`0` defaults to `1`).
 ///
 /// Returns: Pointer to the pushed stack region, or null after recording a fault.
 ///
@@ -364,46 +365,60 @@ ubyte* stackAllocate(ref ComptimeMemory memory, size_t byteCount, size_t alignme
 /// scope(exit) free(memory);
 /// ubyte* pushed = stackPush(memory, 12, 4);
 /// assert(pushed !is null);
-/// assert(stackPop(memory, 12) is null);
+/// assert(stackRestore(memory, pushed));
 /// ---
 ubyte* stackPush(ref ComptimeMemory memory, size_t byteCount, size_t alignment) @trusted {
-	return pushStackRegion(memory, byteCount, alignment);
+	return pushStackRegion(memory, byteCount, alignment == 0 ? 1 : alignment, true);
 }
 
-/// Pops `amount` bytes from the comptime dynamic stack (`std.stack.pop`), returning the new top pointer or null when empty; faults with `MemoryFault.stackUnderflow` if `amount` exceeds pushed bytes in the current frame.
+/// Restores the comptime dynamic stack back to before `pointer` (`std.stack.restore`), retiring `pointer` and any nested pushes above it; faults with `MemoryFault.stackUnderflow` if `pointer` does not name a live `stack.push` in the current frame.
 ///
 /// Params:
 ///   memory = Comptime memory tracker.
-///   amount = Number of bytes to pop.
+///   pointer = Pointer previously returned by `stackPush` in the current frame.
 ///
-/// Returns: Pointer to the new stack top (or null when empty or on underflow; inspect `lastFault`).
+/// Returns: True on success, false after recording `MemoryFault.stackUnderflow`.
 ///
 /// Examples:
 /// ---
 /// ComptimeMemory memory;
 /// scope(exit) free(memory);
-/// assert(stackPush(memory, 8, 8) !is null);
-/// cast(void) stackPop(memory, 8);
+/// ubyte* pushed = stackPush(memory, 8, 8);
+/// assert(pushed !is null);
+/// assert(stackRestore(memory, pushed));
 /// assert(memory.lastFault == MemoryFault.none);
 /// ---
-ubyte* stackPop(ref ComptimeMemory memory, size_t amount) @trusted {
-	size_t remaining = amount;
-	while (remaining > 0) {
-		immutable count = fp.dynarray.size(memory.stackEntries);
-		if (count == 0 || memory.stackEntries[count - 1].frameDepth != memory.currentFrame) {
-			recordFault(memory, MemoryFault.stackUnderflow, "MEM-Stack: stack.pop exceeded bytes pushed in the current frame");
-			return null;
-		}
-		immutable entry = memory.stackEntries[count - 1];
-		if (entry.size > remaining) {
-			recordFault(memory, MemoryFault.stackUnderflow, "MEM-Stack: stack.pop size does not match pushed block size");
-			return null;
-		}
-		remaining -= entry.size;
-		retireStackEntry(memory, entry);
-		cast(void) fp.dynarray.removeLast(memory.stackEntries, 1);
+bool stackRestore(ref ComptimeMemory memory, const(ubyte)* pointer) @trusted {
+	if (pointer is null) {
+		recordFault(memory, MemoryFault.stackUnderflow, "MEM-Stack: stack.restore received a null pointer");
+		return false;
 	}
-	return stackTop(memory);
+	immutable count = fp.dynarray.size(memory.stackEntries);
+	size_t matchIndex = fp.pointer.notFound;
+	for (size_t i = count; i > 0; --i) {
+		immutable entry = memory.stackEntries[i - 1];
+		if (entry.frameDepth != memory.currentFrame) break;
+		if (entry.dynamic && memory.regions[entry.regionIndex].base is pointer) {
+			matchIndex = i - 1;
+			break;
+		}
+	}
+	if (matchIndex == fp.pointer.notFound) {
+		recordFault(memory, MemoryFault.stackUnderflow, "MEM-Stack: stack.restore pointer does not match a live stack.push in the current frame");
+		return false;
+	}
+	for (size_t i = count; i > matchIndex; --i) {
+		immutable entry = memory.stackEntries[i - 1];
+		if (!entry.dynamic) continue;
+		retireStackEntry(memory, entry);
+	}
+	size_t writeIndex = matchIndex;
+	foreach (i; matchIndex .. count) {
+		immutable entry = memory.stackEntries[i];
+		if (!entry.dynamic) memory.stackEntries[writeIndex++] = entry;
+	}
+	if (writeIndex < count) cast(void) fp.dynarray.removeLast(memory.stackEntries, count - writeIndex);
+	return true;
 }
 
 /// Returns the pointer at the top of the current comptime stack (`std.stack.top`), or null if no stack slots are live.
@@ -524,7 +539,6 @@ ubyte* heapReallocate(ref ComptimeMemory memory, ubyte* pointer, size_t newSize,
 		}
 	}
 	if (!fp.dynarray.pushBack(memory.regions, replacement)) {
-		fp.dynarray.free(replacement.relocations);
 		runtimeFree(fresh);
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused comptime region record");
 		return null;
@@ -1201,35 +1215,32 @@ extern(C) ubyte* doirCoreComptimeStackAlloc(void* rawMemory, size_t byteCount, s
 	return stackAllocate(*cast(ComptimeMemory*) rawMemory, byteCount, alignment);
 }
 
-/// C-ABI wrapper calling `stackPop` on `rawMemory`; sets `*failed` to 1 on underflow.
+/// C-ABI wrapper calling `stackRestore` on `rawMemory`; sets `*failed` to 1 on invalid restore.
 ///
 /// Params:
 ///   rawMemory = Pointer to `ComptimeMemory`.
-///   amount = Bytes to pop.
-///   failed = Receives `1` on underflow, `0` otherwise.
-///
-/// Returns: New stack top pointer, or null when empty or failed.
+///   pointer = Pointer returned by `stackPush`.
+///   failed = Receives `1` on underflow or invalid pointer, `0` otherwise.
 ///
 /// Examples:
 /// ---
 /// ComptimeMemory memory;
 /// scope(exit) free(memory);
 /// ubyte failed = 0;
-/// assert(doirCoreComptimeStackAlloc(&memory, 8, 8) !is null);
-/// cast(void) doirCoreComptimeStackPop(&memory, 8, &failed);
+/// ubyte* pushed = stackPush(memory, 8, 8);
+/// assert(pushed !is null);
+/// doirCoreComptimeStackRestore(&memory, pushed, &failed);
 /// assert(failed == 0);
 /// ---
-extern(C) ubyte* doirCoreComptimeStackPop(void* rawMemory, size_t amount, ubyte* failed) @trusted {
+extern(C) void doirCoreComptimeStackRestore(void* rawMemory, const(ubyte)* pointer, ubyte* failed) @trusted {
 	if (failed !is null) *failed = 0;
 	if (rawMemory is null) {
 		if (failed !is null) *failed = 1;
-		return null;
+		return;
 	}
 	auto memory = cast(ComptimeMemory*) rawMemory;
 	resetFault(*memory);
-	ubyte* top = stackPop(*memory, amount);
-	if (memory.lastFault != MemoryFault.none && failed !is null) *failed = 1;
-	return top;
+	if (!stackRestore(*memory, pointer) && failed !is null) *failed = 1;
 }
 
 /// C-ABI wrapper calling `stackTop` on `rawMemory`.
@@ -1366,7 +1377,7 @@ private void recordFault(ref ComptimeMemory memory, MemoryFault fault, string de
 	memory.faultDetail = detail;
 }
 
-private ubyte* pushStackRegion(ref ComptimeMemory memory, size_t byteCount, size_t alignment) @trusted {
+private ubyte* pushStackRegion(ref ComptimeMemory memory, size_t byteCount, size_t alignment, bool dynamic) @trusted {
 	if (!isValidAlignment(alignment)) {
 		recordFault(memory, MemoryFault.invalidAlignment, "MEM-Stack: stack alignment must be a non-zero power of two");
 		return null;
@@ -1387,7 +1398,7 @@ private ubyte* pushStackRegion(ref ComptimeMemory memory, size_t byteCount, size
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused stack region record");
 		return null;
 	}
-	StackEntry entry = StackEntry(regionIndex, memory.currentFrame, byteCount);
+	StackEntry entry = StackEntry(regionIndex, memory.currentFrame, byteCount, dynamic);
 	if (!fp.dynarray.pushBack(memory.stackEntries, entry)) {
 		cast(void) fp.dynarray.removeLast(memory.regions, 1);
 		runtimeFree(raw);
@@ -1676,13 +1687,23 @@ private bool validateRangeWithRegion(ref ComptimeMemory memory, const(ubyte)* po
 	assert(checkedLoadScalar(memory, writableStatic, 8, value), "reading mutable static succeeds");
 	assert(value == 777, "mutable static round-trips value");
 
-	// Stack frames invalidate slots upon exit and stackPop catches underflow.
+	// Stack frames invalidate slots upon exit and stackRestore catches invalid restores.
 	enterFrame(memory);
 	ubyte* frameSlot = stackAllocate(memory, 8, 8);
 	assert(frameSlot !is null, "stackAllocate succeeds inside frame");
 	assert(checkedStoreScalar(memory, frameSlot, 8, 1234), "store into live stack slot succeeds");
-	assert(stackPop(memory, 16) is null, "over-popping fails");
-	assert(memory.lastFault == MemoryFault.stackUnderflow, "over-pop records stackUnderflow");
+	assert(!stackRestore(memory, frameSlot), "restoring a fixed stack.allocate slot fails");
+	assert(memory.lastFault == MemoryFault.stackUnderflow, "invalid restore records stackUnderflow");
+	resetFault(memory);
+	ubyte* pushedA = stackPush(memory, 24, 64);
+	assert(pushedA !is null, "stackPush succeeds");
+	assert((cast(size_t) pushedA & 63) == 0, "stackPush honors 64-byte alignment");
+	ubyte* pushedB = stackPush(memory, 16, 16);
+	assert(pushedB !is null, "nested stackPush succeeds");
+	assert(stackRestore(memory, pushedA), "restoring outer push reclaims nested push too");
+	assert(!checkedLoadScalar(memory, pushedB, 8, value), "nested pushed block is invalidated");
+	assert(!stackRestore(memory, pushedA), "double restore fails");
+	assert(memory.lastFault == MemoryFault.stackUnderflow, "double restore records stackUnderflow");
 	exitFrame(memory);
 	assert(!checkedLoadScalar(memory, frameSlot, 8, value), "reading exited stack frame slot fails");
 	assert(memory.lastFault == MemoryFault.danglingStack, "reading exited frame slot records danglingStack");

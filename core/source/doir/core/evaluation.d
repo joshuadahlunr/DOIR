@@ -253,10 +253,31 @@ struct CachedLayout {
 	bool valid; /// Whether this slot holds a computed layout.
 }
 
+/// Kind of frame on `Evaluation.comptimeTrace` (`--trace-comptime`).
+enum ComptimeTraceKind : ubyte {
+	call, /// A comptime function invocation (`C-Interpret`, `C-Call`).
+	specialization, /// A specialization or inline lowering expansion (`C-Specialize`, `C-Inline`).
+}
+
+/// One active comptime call or specialization frame recorded when `Evaluation.traceComptime` is enabled.
+struct ComptimeTraceFrame {
+	mixin ecrs.relation.Relates!("site", "callee");
+	ComptimeTraceKind kind = ComptimeTraceKind.call; /// Whether this frame is a comptime call or specialization.
+}
+
 /// Named attribute identifier entry created by `std.attributes.id_of_name` (`AT-Id`).
 struct NamedAttributeId {
 	doir.core.strings.StringId name; /// Interned attribute name.
 	ulong id; /// Assigned unique positive attribute id.
+}
+
+/// One memoized local type instantiated inside a generic function specialization (`TF-Local`, `TF-Memo`).
+struct LocalTypeMemo {
+	ecrs.registry.EntityId templateType = ecrs.registry.invalidEntity; /// Local struct, union, or function type entity inside the enclosing function body.
+	ecrs.registry.EntityId instance = ecrs.registry.invalidEntity; /// Specialized clone entity.
+	ecrs.registry.EntityId origin = ecrs.registry.invalidEntity; /// Declaration site that created `instance`, demanded on memo hits so `T-Split` dependency tracking sees target-dependent formers.
+	uint targetSensitivity = TargetSensitivity.none; /// Target sensitivity observed while computing `instance` (`T-Split`, `TF-Memo`).
+	fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) arguments; /// Enclosing specialization arguments forming the memo key; owned.
 }
 
 /// One distinct call user of a target binding and how many operand slots (callee plus arguments) reference it (`IR-Build`).
@@ -280,6 +301,70 @@ struct UseIndex {
 	bool valid = false; /// True while `lists` matches the active store state.
 }
 
+/// One entity's question states inside a scoped `QueryStateFrame`.
+struct QueryStateEntry {
+	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity; /// Tracked entity id.
+	State[questionCount] states; /// Per-question states for `entity`.
+}
+
+/// Scoped sparse state overlay for per-declaration query isolation without allocating a dense `states` array per query.
+struct QueryStateFrame {
+	QueryStateEntry[16] inlineEntries; /// Stack-resident fast path avoiding heap allocation for typical queries.
+	size_t inlineCount = 0; /// Active count in `inlineEntries`.
+	fp.dynarray.DynamicArray!QueryStateEntry overflow; /// Spillover entries beyond `inlineEntries.length`; owned.
+}
+
+/// Releases heap storage owned by `frame` and resets it to empty.
+///
+/// Params:
+///   frame = Query state frame to free.
+///
+/// Examples:
+/// ---
+/// QueryStateFrame frame;
+/// free(frame);
+/// assert(frame.inlineCount == 0);
+/// ---
+void free(ref QueryStateFrame frame) {
+	fp.dynarray.free(frame.overflow);
+	frame.inlineCount = 0;
+}
+
+/// Copies `source` into `destination`, returning false on allocation refusal.
+///
+/// Params:
+///   destination = Destination query state frame (emptied on refusal).
+///   source = Source query state frame to copy.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// QueryStateFrame sourceFrame, copiedFrame;
+/// scope(exit) free(sourceFrame);
+/// scope(exit) free(copiedFrame);
+/// assert(copyQueryStates(copiedFrame, sourceFrame));
+/// assert(copiedFrame.inlineCount == 0);
+/// ---
+bool copyQueryStates(ref QueryStateFrame destination, ref const QueryStateFrame source) {
+	destination.inlineCount = source.inlineCount;
+	foreach (index; 0 .. source.inlineCount)
+		destination.inlineEntries[index] = source.inlineEntries[index];
+	const extra = fp.dynarray.slice(source.overflow);
+	if (extra.length == 0) return true;
+	if (!fp.dynarray.reserve(destination.overflow, extra.length)) {
+		free(destination);
+		return false;
+	}
+	foreach (ref entry; extra) {
+		if (!fp.dynarray.pushBack(destination.overflow, entry)) {
+			free(destination);
+			return false;
+		}
+	}
+	return true;
+}
+
 /// The evaluation of a store's declarations.
 /// `strings` names declarations in messages, and `positions` orders a cycle's report from its lexically first member; either may be null, which describes entities by id and orders them by id.
 struct Evaluation {
@@ -289,6 +374,7 @@ struct Evaluation {
 	size_t chainLimit = doir.core.limits.maxChain; /// How long a chain of answers may grow (`IL-Chain`); tests lower it.
 	fp.dynarray.DynamicArray!Frame stack; /// The questions being answered, the latest last; an owned fp dynarray.
 	fp.dynarray.DynamicArray!State states; /// Each question's state, at `entity * questionCount + question`; an owned fp dynarray, unasked past its end.
+	QueryStateFrame* activeQueryStates = null; /// Optional scoped sparse overlay replacing dense `states` during one `doir.semantics.Evaluate` query; borrowed.
 	fp.dynarray.DynamicArray!CachedLayout layouts; /// Memoized aggregate layouts at `doir.core.positions.end`, indexed by `EntityId`.
 	fp.dynarray.DynamicArray!(doir.core.diagnostics.Diagnostic) diagnostics; /// What the evaluation reported, in the order it found it; owned.
 	fp.dynarray.DynamicArray!File files; /// The files evaluated, each root with its path and text; owned, `addFile` adds one.
@@ -314,11 +400,14 @@ struct Evaluation {
 	DemandHooks demand; /// Unified demand-hook table (`WaterfallDemand` when null; `QueryDemand` in `DOIR`).
 	TypeHook typeHook = null; /// Resolves a formal type parameter during specialized folding, or null.
 	void* typeContext = null; /// What `typeHook` works on, borrowed.
+	TypeHook bindingTypeHook = null; /// Resolves a local/runtime binding's concrete specialized type during `compiles` probing, or null.
+	void* bindingTypeContext = null; /// What `bindingTypeHook` works on, borrowed.
 	ImportHook importHook = null; /// Optional loader/cache hook for `std.import`, or null to load and evaluate files directly in the core.
 	void* importContext = null; /// Borrowed context forwarded to `importHook`, or null.
 	ecrs.registry.EntityId logOwner = ecrs.registry.invalidEntity; /// The owner of the effect-log entries written, in place of the declaration that writes them, or `invalidEntity`.
 	bool disableLoweringProvenance = false; /// When true (`compiler.disable_lowering_provenance()`), lowering skips `LoweredFrom` components and releases detached lowered IR after encoding.
 	fp.dynarray.DynamicArray!NamedAttributeId namedAttributeIds; /// Unique ids assigned by `std.attributes.id_of_name`; owned.
+	fp.dynarray.DynamicArray!LocalTypeMemo localTypeMemos; /// Memoized local aggregate and function types per specialization (`TF-Local`, `TF-Memo`); owned.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) inlinedCalls; /// Stack of call entities currently being inlined (`meta.call_being_inlined`); owned.
 	ulong nextAttributeId = doir.core.components.types.firstUserAttributeId; /// Next free auto-assigned user attribute id (`1..63` reserved for pinned core attributes, `AT-Core`).
 	doir.core.std.memory.ComptimeMemory comptimeMemory; /// Checked comptime memory shared across folding and comptime host execution; owned.
@@ -329,9 +418,9 @@ struct Evaluation {
 	HydrateBodyHook hydrateBodyHook = null; /// Demand hydrator invoked by `ensureBodyHydrated` for `LazyBody` entities.
 	size_t hydratedBodiesCount = 0; /// Count of Tier 2 bodies hydrated during this evaluation (for instrumentation/tests).
 	size_t hydratedModulesCount = 0; /// Count of `.bin.doir` modules loaded into this evaluation.
-	size_t storeMutations = 0; /// Count of store mutations made by IR-rewriting hooks (`std.meta.ir.*`), used by `until_stable`.
+	size_t storeMutations = 0; /// Count of store mutations made by IR-rewriting hooks (`std.meta.builder.*`), used by `until_stable`.
 	ecrs.registry.EntityId rewriteRoot = ecrs.registry.invalidEntity; /// Active level root permitted to be rewritten during an `L-Lower` pass, or `invalidEntity` outside lowering.
-	bool readOnlyIr = false; /// When true (during `L-Sema` checks), all `std.meta.ir.*` mutations are rejected with `M-Freeze`.
+	bool readOnlyIr = false; /// When true (during `L-Sema` checks), all `std.meta.builder.*` mutations are rejected with `M-Freeze`.
 	uint targetSensitivity = TargetSensitivity.none; /// Bitmask of `TargetSensitivity` reads observed while evaluating the current module.
 	ecrs.registry.EntityId sensitivitySite = ecrs.registry.invalidEntity; /// First entity where a target-specific comptime read was observed, for `--strict-portable` diagnostics.
 	ulong targetFingerprint = 0; /// Deterministic 64-bit hash of the active target's machine/OS/defines configuration.
@@ -347,7 +436,9 @@ struct Evaluation {
 	bool requireEntryTerminator = false; /// When true alongside `checkTerminators`, `program`'s root block must also end with a terminator (`L-Entry`).
 	bool poisoned = false; /// Set whenever any binding carries `compiler.error_type`, refusing final codegen (`S-Error`).
 	bool verifyPasses = false; /// When true (`--verify-passes`), structural `IR-Invariants` and `T-Legal` checks run after passes.
+	bool traceComptime = false; /// When true (`--trace-comptime`), error diagnostics include the active comptime and specialization call stack.
 	uint nameIndexEpoch = 0; /// Monotonic epoch bumped whenever `std.import`, `paste`, or `ir_builder` invalidates a block's `NameIndex` mid-revision.
+	fp.dynarray.DynamicArray!ComptimeTraceFrame comptimeTrace; /// Active comptime/specialization frames when `traceComptime` is true; owned.
 	UseIndex useIndex; /// Lazy-built incremental value def-use index (`IR-Build`); owned.
 }
 
@@ -403,12 +494,35 @@ void free(ref Evaluation evaluation) {
 	fp.dynarray.free(evaluation.layouts);
 	fp.dynarray.free(evaluation.diagnostics);
 	fp.dynarray.free(evaluation.namedAttributeIds);
+	clearLocalTypeMemos(evaluation);
 	fp.dynarray.free(evaluation.inlinedCalls);
+	fp.dynarray.free(evaluation.comptimeTrace);
 	foreach (ref list; fp.dynarray.slice(evaluation.useIndex.lists))
 		fp.dynarray.free(list.items);
 	fp.dynarray.free(evaluation.useIndex.lists);
 	evaluation.useIndex = UseIndex.init;
 	doir.core.std.memory.free(evaluation.comptimeMemory);
+}
+
+/// Releases every memoized local and user type-former entry in `evaluation.localTypeMemos` (`TF-Memo`, `T-Split`).
+///
+/// Params:
+///   evaluation = Evaluation state whose memo table should be cleared.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// clearLocalTypeMemos(evaluation);
+/// assert(evaluation.localTypeMemos.isNull);
+/// ---
+void clearLocalTypeMemos(ref Evaluation evaluation) {
+	foreach (ref memo; fp.dynarray.slice(evaluation.localTypeMemos))
+		fp.dynarray.free(memo.arguments);
+	fp.dynarray.free(evaluation.localTypeMemos);
 }
 
 /// Records that evaluating `site` depended on target-specific comptime state (`TargetSensitivity`).
@@ -769,12 +883,72 @@ bool sees(ref const Evaluation evaluation, size_t from, size_t to) {
 /// ---
 State stateOf(ref const Evaluation evaluation, ecrs.registry.EntityId entity, Question question) {
 	assert(entity != ecrs.registry.invalidEntity, "the state of no entity");
+	if (evaluation.activeQueryStates !is null)
+		return queryStateOf(*evaluation.activeQueryStates, entity, question);
+	return persistentStateOf(evaluation, entity, question);
+}
+
+/// Returns the persistent dense state of `question` about `entity` in `evaluation.states`, ignoring any scoped `activeQueryStates` overlay.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = Target entity id.
+///   question = Question kind to query.
+///
+/// Returns: Recorded persistent state, or `State.unasked`.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(markAnswered(evaluation, entity));
+/// assert(persistentStateOf(evaluation, entity, Question.value) == State.answered);
+/// ---
+State persistentStateOf(ref const Evaluation evaluation, ecrs.registry.EntityId entity, Question question) {
+	assert(entity != ecrs.registry.invalidEntity, "the state of no entity");
 	immutable i = cast(size_t) entity * questionCount + question;
 	return i < fp.dynarray.size(evaluation.states) ? evaluation.states[i] : State.unasked;
 }
 
+private State queryStateOf(ref const QueryStateFrame frame, ecrs.registry.EntityId entity, Question question) {
+	foreach (index; 0 .. frame.inlineCount)
+		if (frame.inlineEntries[index].entity == entity) return frame.inlineEntries[index].states[question];
+	foreach (ref entry; fp.dynarray.slice(frame.overflow))
+		if (entry.entity == entity) return entry.states[question];
+	return State.unasked;
+}
+
+private bool setQueryState(ref QueryStateFrame frame, ecrs.registry.EntityId entity, Question question, State state) {
+	foreach (index; 0 .. frame.inlineCount) {
+		if (frame.inlineEntries[index].entity == entity) {
+			frame.inlineEntries[index].states[question] = state;
+			return true;
+		}
+	}
+	foreach (ref entry; fp.dynarray.slice(frame.overflow)) {
+		if (entry.entity == entity) {
+			entry.states[question] = state;
+			return true;
+		}
+	}
+	QueryStateEntry fresh;
+	fresh.entity = entity;
+	fresh.states[question] = state;
+	if (frame.inlineCount < frame.inlineEntries.length) {
+		frame.inlineEntries[frame.inlineCount++] = fresh;
+		return true;
+	}
+	return fp.dynarray.pushBack(frame.overflow, fresh);
+}
+
 // Sets the state of `question` about `e`; false on a refused allocation, leaving the states as they were.
 private bool setState(ref Evaluation evaluation, ecrs.registry.EntityId entity, Question question, State state) {
+	if (evaluation.activeQueryStates !is null)
+		return setQueryState(*evaluation.activeQueryStates, entity, question, state);
 	immutable i = cast(size_t) entity * questionCount + question;
 	immutable had = fp.dynarray.size(evaluation.states);
 	if (i >= had) {
@@ -811,7 +985,15 @@ bool validateInvariants(ref const Evaluation evaluation) {
 			if (other.entity == frame.entity && other.question == frame.question) return false;
 	}
 	size_t running = 0;
-	foreach (state; fp.dynarray.slice(evaluation.states)) running += state == State.running;
+	if (evaluation.activeQueryStates !is null) {
+		const frame = evaluation.activeQueryStates;
+		foreach (index; 0 .. frame.inlineCount)
+			foreach (state; frame.inlineEntries[index].states) running += state == State.running;
+		foreach (ref entry; fp.dynarray.slice(frame.overflow))
+			foreach (state; entry.states) running += state == State.running;
+	} else {
+		foreach (state; fp.dynarray.slice(evaluation.states)) running += state == State.running;
+	}
 	return running == stack.length;
 }
 
@@ -1069,6 +1251,114 @@ bool recordRead(ref Evaluation evaluation, ecrs.registry.EntityId entity) {
 
 // --- reporting ---------------------------------------------------------------
 
+/// Pushes one active comptime call or specialization frame onto `evaluation.comptimeTrace` when `evaluation.traceComptime` is enabled.
+///
+/// Params:
+///   evaluation = Active evaluation state.
+///   site = Call-site or specialization entity to annotate on failure.
+///   callee = Function entity being folded, executed, or specialized.
+///   kind = Whether the frame is a comptime call or specialization expansion.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import fp.dynarray;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// evaluation.traceComptime = true;
+/// immutable site = ecrs.context.addEntity(store);
+/// immutable callee = ecrs.context.addEntity(store);
+/// pushComptimeTrace(evaluation, site, callee);
+/// assert(fp.dynarray.size(evaluation.comptimeTrace) == 1);
+/// popComptimeTrace(evaluation);
+/// assert(fp.dynarray.size(evaluation.comptimeTrace) == 0);
+/// ---
+void pushComptimeTrace(ref Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId callee, ComptimeTraceKind kind = ComptimeTraceKind.call) {
+	if (!evaluation.traceComptime) return;
+	if (!fp.dynarray.pushBack(evaluation.comptimeTrace, ComptimeTraceFrame([site, callee], kind)))
+		evaluation.refused = true;
+}
+
+/// Pops the most recent frame from `evaluation.comptimeTrace` when `evaluation.traceComptime` is enabled.
+///
+/// Params:
+///   evaluation = Active evaluation state.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import fp.dynarray;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// evaluation.traceComptime = true;
+/// pushComptimeTrace(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store));
+/// popComptimeTrace(evaluation);
+/// assert(fp.dynarray.size(evaluation.comptimeTrace) == 0);
+/// ---
+void popComptimeTrace(ref Evaluation evaluation) {
+	if (!evaluation.traceComptime || fp.dynarray.size(evaluation.comptimeTrace) == 0) return;
+	cast(void) fp.dynarray.removeLast(evaluation.comptimeTrace, 1);
+}
+
+private bool formatTraceFrame(ref const Evaluation evaluation, ComptimeTraceFrame frame, ref fp.string.String into) {
+	const prefix = frame.kind == ComptimeTraceKind.specialization ? "in specialization of `" : "in comptime call to `";
+	const named = evaluation.store !is null
+		? ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, frame.callee)
+		: null;
+	if (named !is null && evaluation.strings !is null) {
+		const spelled = doir.core.strings.text(*evaluation.strings, named.value);
+		if (spelled.length > 0) return fp.string.append(into, prefix, spelled, "`");
+	}
+	return fp.string.append(into, prefix, "#", cast(ulong) frame.callee, "`");
+}
+
+private bool reportWithTrace(ref Evaluation evaluation, ecrs.registry.EntityId subject, diagnose.Kind kind, const(char)[] message, const(char)[] hint, const(doir.core.diagnostics.Related)[] related) {
+	fp.dynarray.DynamicArray!(fp.string.String) texts;
+	fp.dynarray.DynamicArray!(doir.core.diagnostics.Related) combined;
+	scope(exit) {
+		foreach (ref text; fp.dynarray.slice(texts)) fp.string.free(text);
+		fp.dynarray.free(texts);
+		fp.dynarray.free(combined);
+	}
+	foreach (item; related) {
+		if (!fp.dynarray.pushBack(combined, item)) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	const frames = fp.dynarray.slice(evaluation.comptimeTrace);
+	ecrs.registry.EntityId lastSite = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId lastCallee = ecrs.registry.invalidEntity;
+	foreach_reverse (frame; frames) {
+		if (frame.site == lastSite && frame.callee == lastCallee) continue;
+		lastSite = frame.site;
+		lastCallee = frame.callee;
+		fp.string.String label;
+		if (!formatTraceFrame(evaluation, frame, label)) {
+			fp.string.free(label);
+			evaluation.refused = true;
+			return false;
+		}
+		if (!fp.dynarray.pushBack(texts, label)) {
+			evaluation.refused = true;
+			return false;
+		}
+		const target = frame.site != ecrs.registry.invalidEntity ? frame.site : frame.callee;
+		if (!fp.dynarray.pushBack(combined, doir.core.diagnostics.Related([target], fp.string.slice(texts[fp.dynarray.size(texts) - 1])))) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	auto diagnostic = doir.core.diagnostics.create(subject, kind, message, hint, fp.dynarray.slice(combined));
+	if (!diagnostic.isNull && fp.dynarray.pushBack(evaluation.diagnostics, diagnostic.get)) return true;
+	evaluation.refused = true;
+	return false;
+}
+
 /// Reports a diagnostic about `subject` (`invalidEntity` for none), with `hint` saying how to fix it and an annotation at each of `related`.
 /// Returns false on a refused allocation, which loses the diagnostic and sets `evaluation.refused`.
 ///
@@ -1095,6 +1385,8 @@ bool recordRead(ref Evaluation evaluation, ecrs.registry.EntityId entity) {
 /// assert(fp.dynarray.size(evaluation.diagnostics) == 1);
 /// ---
 bool report(ref Evaluation evaluation, ecrs.registry.EntityId subject, diagnose.Kind kind, const(char)[] message, const(char)[] hint, const(doir.core.diagnostics.Related)[] related = null) {
+	if (evaluation.traceComptime && kind == diagnose.Kind.error && fp.dynarray.size(evaluation.comptimeTrace) > 0)
+		return reportWithTrace(evaluation, subject, kind, message, hint, related);
 	auto diagnostic = doir.core.diagnostics.create(subject, kind, message, hint, related);
 	if (!diagnostic.isNull && fp.dynarray.pushBack(evaluation.diagnostics, diagnostic.get)) return true;
 	evaluation.refused = true;
@@ -1360,6 +1652,32 @@ private bool isStdIfCallee(ref const Evaluation evaluation, ecrs.registry.Entity
 	return stdParent !is null && levelOf(evaluation, stdParent.parent) != fp.pointer.notFound;
 }
 
+private bool isCompilesCallee(ref const Evaluation evaluation, ecrs.registry.EntityId callee) {
+	if (evaluation.strings is null) return false;
+	auto store = evaluation.store;
+	immutable target = followAliases(*store, callee);
+	const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, target);
+	if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != "compiles") return false;
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, target);
+	if (parent is null) return false;
+	const nsName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, parent.parent);
+	if (nsName is null) return false;
+	const nsText = doir.core.strings.text(*evaluation.strings, nsName.value);
+	if (nsText != "std" && nsText != "compiler") return false;
+	const nsParent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, parent.parent);
+	return nsParent !is null && levelOf(evaluation, nsParent.parent) != fp.pointer.notFound;
+}
+
+// If `entity` is a `std.compiles(probe)` or `compiler.compiles(probe)` call, returns `probe` so it is never walked outside the probe sandbox (`C-Compiles`).
+private ecrs.registry.EntityId compilesProbeBlock(ref const Evaluation evaluation, ecrs.registry.EntityId entity) {
+	auto store = evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entity);
+	if (call is null || !isCompilesCallee(evaluation, call.callee)) return ecrs.registry.invalidEntity;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entity);
+	if (inputs is null || fp.dynarray.size(inputs.related) != 1) return ecrs.registry.invalidEntity;
+	return followAliases(*store, inputs.related[0]);
+}
+
 private struct SpliceChoice {
 	bool comptime = false;
 	ecrs.registry.EntityId taken = ecrs.registry.invalidEntity;
@@ -1425,6 +1743,12 @@ private bool evaluateBlock(ref Evaluation evaluation, ecrs.registry.EntityId blo
 		}
 		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entity)) {
 			if (!evaluateBlock(evaluation, entity, depth + 1, answer)) return false;
+			continue;
+		}
+		immutable probed = compilesProbeBlock(evaluation, entity);
+		if (probed != ecrs.registry.invalidEntity) {
+			if (!containsEntity(fp.dynarray.slice(skipped), probed))
+				if (!fp.dynarray.pushBack(skipped, probed)) { evaluation.refused = true; return false; }
 			continue;
 		}
 		immutable choice = comptimeIfChoice(evaluation, entity);

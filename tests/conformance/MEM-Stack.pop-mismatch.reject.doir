@@ -1,9 +1,10 @@
-// MEM-Stack: pop(n) releases the most recent push, which must have been of n bytes; a folded mismatch is a compile error (C-Interpret).
+// MEM-Stack: restore(p) releases a live push(n, a) allocation in the current frame; restoring an invalid or already-restored pointer is a compile error (C-Interpret).
 f : () -> std.u8 = {
 	sixteen : std.pointer_sized = 16
 	eight : std.pointer_sized = 8
-	_ : std.byte_pointer = std.stack.push(sixteen, eight)
-	_ : std.byte_pointer = std.stack.pop(eight)
+	p : std.byte_pointer = std.stack.push(sixteen, eight)
+	_ : void = std.stack.restore(p)
+	_ : void = std.stack.restore(p)
 	zero : std.u8 = 0
 	_ : _ = std.return(zero)
 }

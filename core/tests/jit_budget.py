@@ -21,13 +21,13 @@ BUDGET_JSON = os.path.join(ROOT, "tests", "jit_budget.json")
 INCLUDE = os.path.join(ROOT, "include")
 
 METRICS = [
-	("cold_startup_ms", "Cold startup (ms)", 4.0, 25.0),
-	("warm_startup_ms", "Warm startup (ms)", 4.0, 5.0),
-	("compile_64fn_ms", "Compile 64 fns (ms)", 4.0, 10.0),
-	("compile_per_fn_us", "Compile / fn (us)", 4.0, 200.0),
-	("dispatch_address_of_ns", "address_of dispatch (ns)", 4.0, 100.0),
-	("fib26_ms", "fib(26) (ms)", 4.0, 5.0),
-	("sum_2m_ms", "sum_to(2M) (ms)", 4.0, 5.0),
+	("cold_startup_ms", "Cold startup (ms)", 2.0, 15.0),
+	("warm_startup_ms", "Warm startup (ms)", 2.0, 3.0),
+	("compile_64fn_ms", "Compile 64 fns (ms)", 2.0, 5.0),
+	("compile_per_fn_us", "Compile / fn (us)", 2.0, 80.0),
+	("dispatch_address_of_ns", "address_of dispatch (ns)", 2.0, 40.0),
+	("fib26_ms", "fib(26) (ms)", 2.0, 2.5),
+	("sum_2m_ms", "sum_to(2M) (ms)", 2.0, 2.5),
 ]
 
 
@@ -91,7 +91,7 @@ def main():
 
 	measured = measure(exe_path)
 	if parsed.update_baseline:
-		payload = {"schema_version": 1, "headroom_note": "CI budget = max(baseline * 4.0, baseline + floor) to tolerate runner jitter while catching regressions", "tiers": {}}
+		payload = {"schema_version": 1, "headroom_note": "CI budget = max(baseline * 2.0, baseline + floor) to tolerate runner jitter while catching regressions", "tiers": {}}
 		for tier, values in measured.items():
 			tier_entry = {}
 			for key, _, mult, floor in METRICS:

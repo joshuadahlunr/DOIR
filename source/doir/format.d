@@ -124,6 +124,7 @@ private enum Space : ubyte { none, one, kept }
 private Space between(doir.core.syntax.lexer.TokenKind position, doir.core.syntax.lexer.TokenKind token, bool inParentheses, ref const Options options) {
 	with (doir.core.syntax.lexer.TokenKind) {
 		if (token == lineComment || token == longComment || token == sourceInfo) return Space.one;
+		if (token == dot || position == dot) return Space.none;
 		if (token == comma || token == rightParen || position == leftParen) return Space.none;
 		if (token == colon) return (inParentheses ? options.parameterColons : options.definitionColons) == Colons.attached ? Space.none : Space.one;
 		if (position == comma || position == colon || position == semicolon || token == semicolon || position == equals || token == equals || position == arrow || token == arrow) return Space.one;
@@ -211,7 +212,8 @@ private bool minify(const(char)[] source, ref Formatted out_) {
 		}
 		const lexeme = doir.core.syntax.lexer.text(token, source);
 		immutable count = fp.dynarray.size(text);
-		if (count && wordByte(text[count - 1]) && wordByte(lexeme[0])) kept = fp.dynarray.pushBack(text, ' ');
+		if (count && token.kind != doir.core.syntax.lexer.TokenKind.dot && last != doir.core.syntax.lexer.TokenKind.dot && wordByte(text[count - 1]) && wordByte(lexeme[0]))
+			kept = fp.dynarray.pushBack(text, ' ');
 		kept = kept && fp.dynarray.concatenate(text, lexeme);
 		if (token.kind == doir.core.syntax.lexer.TokenKind.leftParen) ++parentheses;
 		else if (token.kind == doir.core.syntax.lexer.TokenKind.rightParen && parentheses) --parentheses;
@@ -527,7 +529,7 @@ version(unittest) {
 	scope(exit) fp.string.free(commented);
 	assert(fp.string.slice(commented) == "n : namespace = // c\n{\n}\n", "fp.string.slice(commented) == \"n : namespace = // c\\n{\\n}\\n\"");
 	// The corpus formats without changing what it parses to (only its layout), and the printer agrees with the formatter on layout.
-	static immutable string[12] corpus = ["std/standard.doir", "std/standard.os.doir", "os/os.linux.doir", "os/os.windows.doir", "os/os.freestanding.doir", "formats/format.flat.doir", "reference/compiler.doir", "reference/format.doir", "reference/machine.doir", "reference/operating_system.doir", "reference/host.doir", "reference/backends.doir"];
+	static immutable string[11] corpus = ["std/standard.doir", "std/standard.os.doir", "os/os.linux.doir", "os/os.freestanding.doir", "formats/format.flat.doir", "reference/compiler.doir", "reference/format.doir", "reference/machine.doir", "reference/operating_system.doir", "reference/host.doir", "reference/backends.doir"];
 	foreach (path; corpus) {
 		static import doir.source;
 		auto text = fp.io.readFile(path).get;

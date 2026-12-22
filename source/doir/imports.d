@@ -152,7 +152,7 @@ version(unittest) {
 	private __gshared uint modifier = doir.core.components.ast.Flags.ReadOnly;
 	private __gshared int evaluations, readerRuns;
 
-	// B and C hold `export t : type = {} ; _ : _ = std.pointers.read_only(t)`; C adds an unexported `u`.
+	// B and C hold `export t : type = {} ; _ : _ = std.types.read_only(t)`; C adds an unexported `u`.
 	private ecrs.registry.EntityId evaluate(ref doir.query.QueryEngine engine, ecrs.registry.EntityId file, ecrs.registry.EntityId level) {
 		++evaluations;
 		assert(doir.query.read(engine, file), "doir.query.read(engine, file)");

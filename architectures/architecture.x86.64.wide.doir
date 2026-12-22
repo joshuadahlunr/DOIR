@@ -1,5 +1,5 @@
 // Optional x86-64 128-bit integer (`u128`/`i128`) and x87 80-bit extended floating-point (`f80`) ISA extension (`T-Optional`, `H-Det`, `N-Float`).
-// Pasted by `abis/abi.x86_64.sysv.doir` so Linux/System V AMD64 backends supply full hardware-accelerated `u128`, `i128`, and x87 `f80` while Win64, x86-32, and minimal backends remain unaffected.
+// Pasted by `abis/abi.x86_64.sysv.doir` so Linux/System V AMD64 backends supply full hardware-accelerated `u128`, `i128`, and x87 `f80` while x86-32 and minimal backends remain unaffected.
 
 // Optional 128-bit integer and 80-bit extended floating-point base types merged into `machine` (`R-Merge`, `T-Optional`).
 export machine : namespace = {
@@ -1782,43 +1782,42 @@ export compiler_impl : namespace = {
 		_ : void = std.if(to_f80, st_f80, s2_a)
 	}
 
-	// Returns an `f80` or `struct { f80 }` value in x87 `st(0)` (`SysVReturnKind.x87`).
-	ret_x87_t : type = (frame_offset: compiler.pointer_sized, function: compiler.entity)
-	_ : type = compiler.never_comptime(ret_x87_t)
-	return_x87 : ret_x87_t = {
+}
+
+// Inline x87 return/capture emitters invoked by pure-DOIR System V AMD64 ABI lowering (`abi.x86_64.sysv_lower.doir`, `T-Optional`).
+export x64_wide : namespace = {
+	x87_slot_t : type = (slot: compiler.byte_pointer) -> void
+	_ : type = compiler.never_comptime(x87_slot_t)
+
+	// Loads an 80-bit `f80` from `[slot]` onto x87 `st(0)` prior to a System V return.
+	push_x87_return : x87_slot_t = {
 		zero : compiler.pointer_sized = 0
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : void = lea_frame_slot(machine.r10, dummy, frame_offset)
-		_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
-		_ : void = epilogue(function)
+		base : compiler.assembler.register = compiler.assembler.register_for(compiler.byte_pointer, slot)
+		_ : compiler.pointer_sized = fldt(base, zero)
 	}
 
-	// Returns a `_Complex long double` (`complex({ f80, f80 })`) in x87 `st(0)` (real) and `st(1)` (imag) (`SysVReturnKind.complexX87`).
-	return_complex_x87 : ret_x87_t = {
+	// Loads a `_Complex long double` from `[slot]` onto x87 `st(0)` (real) and `st(1)` (imag).
+	push_complex_x87_return : x87_slot_t = {
 		zero : compiler.pointer_sized = 0
 		sixteen : compiler.pointer_sized = 16
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : void = lea_frame_slot(machine.r10, dummy, frame_offset)
-		_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, sixteen)
-		_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
-		_ : void = epilogue(function)
+		base : compiler.assembler.register = compiler.assembler.register_for(compiler.byte_pointer, slot)
+		_ : compiler.pointer_sized = fldt(base, sixteen)
+		_ : compiler.pointer_sized = fldt(base, zero)
 	}
 
-	// Captures an x87 `st(0)` return value into local frame slot `amount` with deterministic zeroed upper padding.
-	capture_x87 : rsp_imm_t = {
+	// Stores x87 `st(0)` into `[slot]` with deterministic zeroed upper padding.
+	pop_x87_return : x87_slot_t = {
 		zero : compiler.pointer_sized = 0
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : void = lea_frame_slot(machine.r10, dummy, amount)
-		_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, zero)
+		base : compiler.assembler.register = compiler.assembler.register_for(compiler.byte_pointer, slot)
+		_ : compiler.pointer_sized = fstpt_clean(base, zero)
 	}
 
-	// Captures a `_Complex long double` return value from x87 `st(0)` (real) and `st(1)` (imag) into local frame slot `amount`.
-	capture_complex_x87 : rsp_imm_t = {
+	// Stores `_Complex long double` from x87 `st(0)` (real) and `st(1)` (imag) into `[slot]`.
+	pop_complex_x87_return : x87_slot_t = {
 		zero : compiler.pointer_sized = 0
 		sixteen : compiler.pointer_sized = 16
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : void = lea_frame_slot(machine.r10, dummy, amount)
-		_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, zero)
-		_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, sixteen)
+		base : compiler.assembler.register = compiler.assembler.register_for(compiler.byte_pointer, slot)
+		_ : compiler.pointer_sized = fstpt_clean(base, zero)
+		_ : compiler.pointer_sized = fstpt_clean(base, sixteen)
 	}
 }

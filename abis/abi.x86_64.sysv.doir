@@ -10,23 +10,16 @@ _ : compiler.pointer_sized = compiler.paste_file(itanium_mangler_path)
 // System V AMD64 register classes merged into `machine` (`R-Merge`, `REG-Phys`).
 // `rax`, `rsp`, `rbp`, and `xmm15` are reserved outside allocatable banks; `r10..r11` and `xmm13..xmm14` are spill scratch registers.
 export machine : namespace = {
-	_ : compiler.assembler.register = compiler.assembler.argument_registers(rdi, rdi)
-	_ : compiler.assembler.register = compiler.assembler.argument_registers(rsi, rsi)
-	_ : compiler.assembler.register = compiler.assembler.argument_registers(rdx, rdx)
-	_ : compiler.assembler.register = compiler.assembler.argument_registers(rcx, rcx)
-	_ : compiler.assembler.register = compiler.assembler.argument_registers(r8, r9)
-	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(r8, r9)
-	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(rsi, rdi)
-	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(rcx, rdx)
-	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(rbx, rbx)
-	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(r12, r15)
+	_ : compiler.assembler.register = compiler.assembler.argument_registers(rdi, rsi, rdx, rcx, r8, r9)
+	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(r8, r9, rsi, rdi, rcx, rdx)
+	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(rbx, r12, r13, r14, r15)
 	_ : compiler.assembler.register = compiler.assembler.scratch_registers(r10, r11)
-	_ : compiler.assembler.register = compiler.assembler.float_argument_registers(xmm0, xmm7)
-	_ : compiler.assembler.register = compiler.assembler.float_caller_saved_registers(xmm0, xmm11)
-	_ : compiler.assembler.register = compiler.assembler.float_scratch_registers(xmm12, xmm14)
-	_ : compiler.assembler.register = compiler.assembler.vector_argument_registers(xmm0, xmm7)
-	_ : compiler.assembler.register = compiler.assembler.vector_caller_saved_registers(xmm0, xmm11)
-	_ : compiler.assembler.register = compiler.assembler.vector_scratch_registers(xmm12, xmm14)
+	_ : compiler.assembler.register = compiler.assembler.float_argument_register_range(xmm0, xmm7)
+	_ : compiler.assembler.register = compiler.assembler.float_caller_saved_register_range(xmm0, xmm11)
+	_ : compiler.assembler.register = compiler.assembler.float_scratch_register_range(xmm12, xmm14)
+	_ : compiler.assembler.register = compiler.assembler.vector_argument_register_range(xmm0, xmm7)
+	_ : compiler.assembler.register = compiler.assembler.vector_caller_saved_register_range(xmm0, xmm11)
+	_ : compiler.assembler.register = compiler.assembler.vector_scratch_register_range(xmm12, xmm14)
 
 	// System V AMD64 `struct __va_list_tag` (`gp_offset`, `fp_offset`, `overflow_arg_area`, `reg_save_area`, 24 bytes, align 8, `F-Pack`, `T-Optional`).
 	va_list : type = {
@@ -34,6 +27,46 @@ export machine : namespace = {
 		fp_offset : u32
 		overflow_arg_area : compiler.byte_pointer
 		reg_save_area : compiler.byte_pointer
+	}
+
+	// 176-byte System V AMD64 variadic register save area (`6*8` GPR + `8*16` XMM bytes).
+	va_reg_save_area : type = {
+		w0 : u64
+		w1 : u64
+		w2 : u64
+		w3 : u64
+		w4 : u64
+		w5 : u64
+		w6 : u64
+		w7 : u64
+		w8 : u64
+		w9 : u64
+		w10 : u64
+		w11 : u64
+		w12 : u64
+		w13 : u64
+		w14 : u64
+		w15 : u64
+		w16 : u64
+		w17 : u64
+		w18 : u64
+		w19 : u64
+		w20 : u64
+		w21 : u64
+	}
+
+	// Target ISO C23 data model traits for frontends (`LP64`, System V AMD64).
+	export c_abi : namespace = {
+		export c_int_bits : compiler.u64 = 32
+		export c_long_bits : compiler.u64 = 64
+		export c_llong_bits : compiler.u64 = 64
+		export c_ptr_bits : compiler.u64 = 64
+		export c_ldouble_bits : compiler.u64 = 80
+		export c_ldouble_storage_bits : compiler.u64 = 128
+		export c_char_signed : compiler.u64 = 1
+		export c_wchar_bits : compiler.u64 = 32
+		export c_wchar_signed : compiler.u64 = 1
+		export c_max_align_bytes : compiler.u64 = 16
 	}
 
 	// Closes the register classes (`REG-Phys`).
@@ -381,6 +414,30 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.pop_r(tmp)
 	}
 
+	// Normalizes a narrow integer GPR (`0 < bits < 64`, non-float) in place at callee entry so external callers with dirty upper bits match DOIR's normalized register invariant.
+	normalize_incoming : spill_t = {
+		zero : compiler.pointer_sized = 0
+		%64 : compiler.pointer_sized = 64
+		dummy : compiler.entity = std.meta.entity_of(T)
+		flt : machine.u1 = x64.is_xmm(reg)
+		not_xmm : machine.u1 = std.logical_not(flt)
+		t_bits : compiler.pointer_sized = std.meta.types.size_bits(dummy)
+		t_flt : machine.u1 = std.meta.numbers.is_float(dummy)
+		t_signed_raw : machine.u1 = std.meta.numbers.is_signed(dummy)
+		not_t_flt : machine.u1 = std.logical_not(t_flt)
+		t_signed : machine.u1 = std.logical_and(t_signed_raw, not_t_flt)
+		has_bits : machine.u1 = std.integer.is_greater(t_bits, zero)
+		narrow : machine.u1 = std.integer.is_less(t_bits, %64)
+		int_narrow : machine.u1 = std.logical_and(has_bits, narrow)
+		int_only : machine.u1 = std.logical_and(int_narrow, not_t_flt)
+		do_norm : machine.u1 = std.logical_and(int_only, not_xmm)
+		norm_blk : block = {
+			_ : compiler.pointer_sized = x64.normalize_int(reg, t_bits, t_signed)
+		}
+		no_norm : block = {}
+		_ : void = std.if(do_norm, norm_blk, no_norm)
+	}
+
 	// Loads an incoming System V stack-passed argument `index` from `[rbp + 16 + 8*index]` (`T-Sig`).
 	load_stack_argument : spill_t = {
 		sixteen : compiler.pointer_sized = 16
@@ -402,11 +459,12 @@ export compiler_impl : namespace = {
 		}
 		gpr_blk : block = {
 			_ : compiler.pointer_sized = x64.load64(reg, machine.rbp, disp)
+			_ : void = normalize_incoming(T, reg, offset)
 		}
 		_ : void = std.if(flt, flt_blk, gpr_blk)
 	}
 
-	// Counts XMM (`want_flt == 1`) or GPR (`want_flt == 0`) arguments in a call.
+	// Counts XMM (`want_flt == 1`) or GPR (`want_flt == 0`) arguments in `[i, count)` with O(log N) stack depth.
 	count_bank_t : type = (call: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, want_flt: machine.u1) -> compiler.pointer_sized
 	_ : type = compiler.never_comptime(count_bank_t)
 	count_bank : count_bank_t = {
@@ -414,15 +472,26 @@ export compiler_impl : namespace = {
 		one : compiler.pointer_sized = 1
 		more : machine.u1 = std.integer.is_less(i, count)
 		step : block = {
-			arg : compiler.entity = compiler.argument(call, i)
-			arg_type : compiler.entity = std.meta.type_of(arg)
-			is_flt : machine.u1 = uses_xmm(arg_type)
-			matched : machine.u1 = std.integer.is_equal(is_flt, want_flt)
-			inc : compiler.pointer_sized = x64.pick(matched, one, zero)
-			next : compiler.pointer_sized = std.integer.add(i, one)
-			rest : compiler.pointer_sized = count_bank(call, next, count, want_flt)
-			sum : compiler.pointer_sized = std.integer.add(inc, rest)
-			_ : _ = std.block_result(sum)
+			span : compiler.pointer_sized = std.integer.subtract(count, i)
+			is_one : machine.u1 = std.integer.is_equal(span, one)
+			leaf_b : block = {
+				arg : compiler.entity = compiler.argument(call, i)
+				arg_type : compiler.entity = std.meta.type_of(arg)
+				is_flt : machine.u1 = uses_xmm(arg_type)
+				matched : machine.u1 = std.integer.is_equal(is_flt, want_flt)
+				inc : compiler.pointer_sized = x64.pick(matched, one, zero)
+				_ : _ = std.block_result(inc)
+			}
+			split_b : block = {
+				half : compiler.pointer_sized = std.integer.shift_right(span, one)
+				mid : compiler.pointer_sized = std.integer.add(i, half)
+				left_n : compiler.pointer_sized = count_bank(call, i, mid, want_flt)
+				right_n : compiler.pointer_sized = count_bank(call, mid, count, want_flt)
+				sum : compiler.pointer_sized = std.integer.add(left_n, right_n)
+				_ : _ = std.block_result(sum)
+			}
+			res : compiler.pointer_sized = std.if(is_one, leaf_b, split_b)
+			_ : _ = std.block_result(res)
 		}
 		done : block = {
 			_ : _ = std.block_result(zero)
@@ -431,7 +500,7 @@ export compiler_impl : namespace = {
 		_ : _ = std.return(total)
 	}
 
-	// Counts total 8-byte stack slots required for overflowing arguments (2 slots per overflowing vector, 1 per scalar).
+	// Counts total 8-byte stack slots required for overflowing arguments in `[i, count)` with O(log N) stack depth.
 	count_overflow_slots_t : type = (call: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, gen_seen: compiler.pointer_sized, flt_seen: compiler.pointer_sized) -> compiler.pointer_sized
 	_ : type = compiler.never_comptime(count_overflow_slots_t)
 	count_overflow_slots : count_overflow_slots_t = {
@@ -440,26 +509,39 @@ export compiler_impl : namespace = {
 		two : compiler.pointer_sized = 2
 		six : compiler.pointer_sized = 6
 		eight : compiler.pointer_sized = 8
+		u0 : machine.u1 = 0
+		u1_true : machine.u1 = 1
 		more : machine.u1 = std.integer.is_less(i, count)
 		step : block = {
-			arg : compiler.entity = compiler.argument(call, i)
-			arg_type : compiler.entity = std.meta.type_of(arg)
-			is_flt : machine.u1 = uses_xmm(arg_type)
-			is_vec : machine.u1 = std.meta.types.is_vector(arg_type)
-			gen_inc : compiler.pointer_sized = x64.pick(is_flt, zero, one)
-			flt_inc : compiler.pointer_sized = x64.pick(is_flt, one, zero)
-			next_i : compiler.pointer_sized = std.integer.add(i, one)
-			next_gen : compiler.pointer_sized = std.integer.add(gen_seen, gen_inc)
-			next_flt : compiler.pointer_sized = std.integer.add(flt_seen, flt_inc)
-			flt_over : machine.u1 = std.integer.is_greater_equal(flt_seen, eight)
-			gen_over : machine.u1 = std.integer.is_greater_equal(gen_seen, six)
-			xmm_slots : compiler.pointer_sized = x64.pick(is_vec, two, one)
-			flt_add : compiler.pointer_sized = x64.pick(flt_over, xmm_slots, zero)
-			gen_add : compiler.pointer_sized = x64.pick(gen_over, one, zero)
-			here : compiler.pointer_sized = x64.pick(is_flt, flt_add, gen_add)
-			rest : compiler.pointer_sized = count_overflow_slots(call, next_i, count, next_gen, next_flt)
-			sum : compiler.pointer_sized = std.integer.add(here, rest)
-			_ : _ = std.block_result(sum)
+			span : compiler.pointer_sized = std.integer.subtract(count, i)
+			is_one : machine.u1 = std.integer.is_equal(span, one)
+			leaf_b : block = {
+				arg : compiler.entity = compiler.argument(call, i)
+				arg_type : compiler.entity = std.meta.type_of(arg)
+				is_flt : machine.u1 = uses_xmm(arg_type)
+				is_vec : machine.u1 = std.meta.types.is_vector(arg_type)
+				flt_over : machine.u1 = std.integer.is_greater_equal(flt_seen, eight)
+				gen_over : machine.u1 = std.integer.is_greater_equal(gen_seen, six)
+				xmm_slots : compiler.pointer_sized = x64.pick(is_vec, two, one)
+				flt_add : compiler.pointer_sized = x64.pick(flt_over, xmm_slots, zero)
+				gen_add : compiler.pointer_sized = x64.pick(gen_over, one, zero)
+				here : compiler.pointer_sized = x64.pick(is_flt, flt_add, gen_add)
+				_ : _ = std.block_result(here)
+			}
+			split_b : block = {
+				half : compiler.pointer_sized = std.integer.shift_right(span, one)
+				mid : compiler.pointer_sized = std.integer.add(i, half)
+				left_s : compiler.pointer_sized = count_overflow_slots(call, i, mid, gen_seen, flt_seen)
+				left_g : compiler.pointer_sized = count_bank(call, i, mid, u0)
+				left_f : compiler.pointer_sized = count_bank(call, i, mid, u1_true)
+				mid_g : compiler.pointer_sized = std.integer.add(gen_seen, left_g)
+				mid_f : compiler.pointer_sized = std.integer.add(flt_seen, left_f)
+				right_s : compiler.pointer_sized = count_overflow_slots(call, mid, count, mid_g, mid_f)
+				sum : compiler.pointer_sized = std.integer.add(left_s, right_s)
+				_ : _ = std.block_result(sum)
+			}
+			res : compiler.pointer_sized = std.if(is_one, leaf_b, split_b)
+			_ : _ = std.block_result(res)
 		}
 		done : block = {
 			_ : _ = std.block_result(zero)
@@ -468,7 +550,7 @@ export compiler_impl : namespace = {
 		_ : _ = std.return(total)
 	}
 
-	// Pushes overflowing stack arguments in reverse order via post-order recursion.
+	// Pushes overflowing stack arguments in `[i, count)` in reverse order with O(log N) stack depth.
 	push_stack_args_t : type = (call: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, gen_seen: compiler.pointer_sized, flt_seen: compiler.pointer_sized)
 	_ : type = compiler.never_comptime(push_stack_args_t)
 	push_stack_args : push_stack_args_t = {
@@ -477,86 +559,134 @@ export compiler_impl : namespace = {
 		six : compiler.pointer_sized = 6
 		eight : compiler.pointer_sized = 8
 		sixteen : compiler.pointer_sized = 16
+		u0 : machine.u1 = 0
+		u1_true : machine.u1 = 1
 		more : machine.u1 = std.integer.is_less(i, count)
 		step : block = {
-			arg : compiler.entity = compiler.argument(call, i)
-			arg_type : compiler.entity = std.meta.type_of(arg)
-			is_flt : machine.u1 = uses_xmm(arg_type)
-			is_vec : machine.u1 = std.meta.types.is_vector(arg_type)
-			gen_inc : compiler.pointer_sized = x64.pick(is_flt, zero, one)
-			flt_inc : compiler.pointer_sized = x64.pick(is_flt, one, zero)
-			next_i : compiler.pointer_sized = std.integer.add(i, one)
-			next_gen : compiler.pointer_sized = std.integer.add(gen_seen, gen_inc)
-			next_flt : compiler.pointer_sized = std.integer.add(flt_seen, flt_inc)
-			_ : void = push_stack_args(call, next_i, count, next_gen, next_flt)
-			flt_over : machine.u1 = std.integer.is_greater_equal(flt_seen, eight)
-			gen_over : machine.u1 = std.integer.is_greater_equal(gen_seen, six)
-			push_flt : block = {
-				do_push : block = {
-					reg : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, arg)
-					push_vec : block = {
-						_ : compiler.pointer_sized = x64.sub_rsp(sixteen)
-						_ : compiler.pointer_sized = x64.store_xmm128(machine.rsp, zero, reg)
+			span : compiler.pointer_sized = std.integer.subtract(count, i)
+			is_one : machine.u1 = std.integer.is_equal(span, one)
+			leaf_b : block = {
+				arg : compiler.entity = compiler.argument(call, i)
+				arg_type : compiler.entity = std.meta.type_of(arg)
+				is_flt : machine.u1 = uses_xmm(arg_type)
+				is_vec : machine.u1 = std.meta.types.is_vector(arg_type)
+				flt_over : machine.u1 = std.integer.is_greater_equal(flt_seen, eight)
+				gen_over : machine.u1 = std.integer.is_greater_equal(gen_seen, six)
+				push_flt : block = {
+					do_push : block = {
+						reg : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, arg)
+						push_vec : block = {
+							_ : compiler.pointer_sized = x64.sub_rsp(sixteen)
+							_ : compiler.pointer_sized = x64.store_xmm128(machine.rsp, zero, reg)
+						}
+						push_scalar : block = {
+							pf2 : compiler.pointer_sized = 0xF2
+							_ : compiler.pointer_sized = x64.sub_rsp(eight)
+							_ : compiler.pointer_sized = x64.store_sse_mem(pf2, machine.rsp, zero, reg)
+						}
+						_ : void = std.if(is_vec, push_vec, push_scalar)
 					}
-					push_scalar : block = {
-						pf2 : compiler.pointer_sized = 0xF2
-						_ : compiler.pointer_sized = x64.sub_rsp(eight)
-						_ : compiler.pointer_sized = x64.store_sse_mem(pf2, machine.rsp, zero, reg)
+					skip : block = {}
+					_ : void = std.if(flt_over, do_push, skip)
+				}
+				push_gen : block = {
+					do_push : block = {
+						reg : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, arg)
+						_ : compiler.pointer_sized = x64.push_r(reg)
 					}
-					_ : void = std.if(is_vec, push_vec, push_scalar)
+					skip : block = {}
+					_ : void = std.if(gen_over, do_push, skip)
 				}
-				skip : block = {}
-				_ : void = std.if(flt_over, do_push, skip)
+				_ : void = std.if(is_flt, push_flt, push_gen)
 			}
-			push_gen : block = {
-				do_push : block = {
-					reg : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, arg)
-					_ : compiler.pointer_sized = x64.push_r(reg)
-				}
-				skip : block = {}
-				_ : void = std.if(gen_over, do_push, skip)
+			split_b : block = {
+				half : compiler.pointer_sized = std.integer.shift_right(span, one)
+				mid : compiler.pointer_sized = std.integer.add(i, half)
+				left_g : compiler.pointer_sized = count_bank(call, i, mid, u0)
+				left_f : compiler.pointer_sized = count_bank(call, i, mid, u1_true)
+				mid_g : compiler.pointer_sized = std.integer.add(gen_seen, left_g)
+				mid_f : compiler.pointer_sized = std.integer.add(flt_seen, left_f)
+				_ : void = push_stack_args(call, mid, count, mid_g, mid_f)
+				_ : void = push_stack_args(call, i, mid, gen_seen, flt_seen)
 			}
-			_ : void = std.if(is_flt, push_flt, push_gen)
+			_ : void = std.if(is_one, leaf_b, split_b)
 		}
 		done : block = {}
 		_ : void = std.if(more, step, done)
 	}
 
-	// Marshals up to 6 integer register arguments into `rdi..r9` without cyclic clobbering by pushing first and popping in reverse.
-	marshal_gpr_args_t : type = (call: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, gen_seen: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(marshal_gpr_args_t)
-	marshal_gpr_args : marshal_gpr_args_t = {
+	// Pushes up to `6 - gen_seen` GPR arguments in `[i, count)` onto the stack in ascending slot order (O(log N) depth) and returns the new `gen_seen`.
+	push_gpr_reg_args_t : type = (call: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, gen_seen: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(push_gpr_reg_args_t)
+	push_gpr_reg_args : push_gpr_reg_args_t = {
 		one : compiler.pointer_sized = 1
 		six : compiler.pointer_sized = 6
 		in_range : machine.u1 = std.integer.is_less(i, count)
 		has_slot : machine.u1 = std.integer.is_less(gen_seen, six)
 		more : machine.u1 = std.logical_and(in_range, has_slot)
 		step : block = {
-			arg : compiler.entity = compiler.argument(call, i)
-			arg_type : compiler.entity = std.meta.type_of(arg)
-			is_flt : machine.u1 = uses_xmm(arg_type)
-			next_i : compiler.pointer_sized = std.integer.add(i, one)
-			skip_flt : block = {
-				_ : void = marshal_gpr_args(call, next_i, count, gen_seen)
+			span : compiler.pointer_sized = std.integer.subtract(count, i)
+			is_one : machine.u1 = std.integer.is_equal(span, one)
+			leaf_b : block = {
+				arg : compiler.entity = compiler.argument(call, i)
+				arg_type : compiler.entity = std.meta.type_of(arg)
+				is_flt : machine.u1 = uses_xmm(arg_type)
+				take_g : block = {
+					reg : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, arg)
+					_ : compiler.pointer_sized = x64.push_r(reg)
+					nxt : compiler.pointer_sized = std.integer.add(gen_seen, one)
+					_ : _ = std.block_result(nxt)
+				}
+				skip_f : block = {
+					_ : _ = std.block_result(gen_seen)
+				}
+				out_g : compiler.pointer_sized = std.if(is_flt, skip_f, take_g)
+				_ : _ = std.block_result(out_g)
 			}
-			take_gen : block = {
-				reg : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, arg)
-				_ : compiler.pointer_sized = x64.push_r(reg)
-				next_gen : compiler.pointer_sized = std.integer.add(gen_seen, one)
-				_ : void = marshal_gpr_args(call, next_i, count, next_gen)
-				dst : compiler.assembler.register = sysv_gpr_arg(gen_seen)
-				_ : compiler.pointer_sized = x64.pop_r(dst)
+			split_b : block = {
+				half : compiler.pointer_sized = std.integer.shift_right(span, one)
+				mid : compiler.pointer_sized = std.integer.add(i, half)
+				after_l : compiler.pointer_sized = push_gpr_reg_args(call, i, mid, gen_seen)
+				after_r : compiler.pointer_sized = push_gpr_reg_args(call, mid, count, after_l)
+				_ : _ = std.block_result(after_r)
 			}
-			_ : void = std.if(is_flt, skip_flt, take_gen)
+			res : compiler.pointer_sized = std.if(is_one, leaf_b, split_b)
+			_ : _ = std.block_result(res)
+		}
+		done : block = {
+			_ : _ = std.block_result(gen_seen)
+		}
+		final_g : compiler.pointer_sized = std.if(more, step, done)
+		_ : _ = std.return(final_g)
+	}
+
+	pop_gpr_reg_args_t : type = (lo: compiler.pointer_sized, hi: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(pop_gpr_reg_args_t)
+	pop_gpr_reg_args : pop_gpr_reg_args_t = {
+		one : compiler.pointer_sized = 1
+		more : machine.u1 = std.integer.is_greater(hi, lo)
+		step : block = {
+			idx : compiler.pointer_sized = std.integer.subtract(hi, one)
+			dst : compiler.assembler.register = sysv_gpr_arg(idx)
+			_ : compiler.pointer_sized = x64.pop_r(dst)
+			_ : void = pop_gpr_reg_args(lo, idx)
 		}
 		done : block = {}
 		_ : void = std.if(more, step, done)
 	}
 
-	// Marshals up to 8 floating-point/vector register arguments into `xmm0..xmm7` without cyclic clobbering (preserving all 128 bits).
-	marshal_xmm_args_t : type = (call: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, flt_seen: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(marshal_xmm_args_t)
-	marshal_xmm_args : marshal_xmm_args_t = {
+	// Marshals up to 6 integer register arguments into `rdi..r9` without cyclic clobbering (O(log N) stack depth).
+	marshal_gpr_args_t : type = (call: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, gen_seen: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(marshal_gpr_args_t)
+	marshal_gpr_args : marshal_gpr_args_t = {
+		pushed : compiler.pointer_sized = push_gpr_reg_args(call, i, count, gen_seen)
+		_ : void = pop_gpr_reg_args(gen_seen, pushed)
+	}
+
+	// Pushes up to `8 - flt_seen` XMM arguments in `[i, count)` onto the stack in ascending slot order (O(log N) depth) and returns the new `flt_seen`.
+	push_xmm_reg_args_t : type = (call: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, flt_seen: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(push_xmm_reg_args_t)
+	push_xmm_reg_args : push_xmm_reg_args_t = {
 		zero : compiler.pointer_sized = 0
 		one : compiler.pointer_sized = 1
 		eight : compiler.pointer_sized = 8
@@ -565,27 +695,66 @@ export compiler_impl : namespace = {
 		has_slot : machine.u1 = std.integer.is_less(flt_seen, eight)
 		more : machine.u1 = std.logical_and(in_range, has_slot)
 		step : block = {
-			arg : compiler.entity = compiler.argument(call, i)
-			arg_type : compiler.entity = std.meta.type_of(arg)
-			is_flt : machine.u1 = uses_xmm(arg_type)
-			next_i : compiler.pointer_sized = std.integer.add(i, one)
-			take_flt : block = {
-				reg : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, arg)
-				_ : compiler.pointer_sized = x64.sub_rsp(sixteen)
-				_ : compiler.pointer_sized = x64.store_xmm128(machine.rsp, zero, reg)
-				next_flt : compiler.pointer_sized = std.integer.add(flt_seen, one)
-				_ : void = marshal_xmm_args(call, next_i, count, next_flt)
-				dst : compiler.assembler.register = sysv_xmm_arg(flt_seen)
-				_ : compiler.pointer_sized = x64.load_xmm128(dst, machine.rsp, zero)
-				_ : compiler.pointer_sized = x64.add_rsp(sixteen)
+			span : compiler.pointer_sized = std.integer.subtract(count, i)
+			is_one : machine.u1 = std.integer.is_equal(span, one)
+			leaf_b : block = {
+				arg : compiler.entity = compiler.argument(call, i)
+				arg_type : compiler.entity = std.meta.type_of(arg)
+				is_flt : machine.u1 = uses_xmm(arg_type)
+				take_f : block = {
+					reg : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, arg)
+					_ : compiler.pointer_sized = x64.sub_rsp(sixteen)
+					_ : compiler.pointer_sized = x64.store_xmm128(machine.rsp, zero, reg)
+					nxt : compiler.pointer_sized = std.integer.add(flt_seen, one)
+					_ : _ = std.block_result(nxt)
+				}
+				skip_g : block = {
+					_ : _ = std.block_result(flt_seen)
+				}
+				out_f : compiler.pointer_sized = std.if(is_flt, take_f, skip_g)
+				_ : _ = std.block_result(out_f)
 			}
-			skip_gen : block = {
-				_ : void = marshal_xmm_args(call, next_i, count, flt_seen)
+			split_b : block = {
+				half : compiler.pointer_sized = std.integer.shift_right(span, one)
+				mid : compiler.pointer_sized = std.integer.add(i, half)
+				after_l : compiler.pointer_sized = push_xmm_reg_args(call, i, mid, flt_seen)
+				after_r : compiler.pointer_sized = push_xmm_reg_args(call, mid, count, after_l)
+				_ : _ = std.block_result(after_r)
 			}
-			_ : void = std.if(is_flt, take_flt, skip_gen)
+			res : compiler.pointer_sized = std.if(is_one, leaf_b, split_b)
+			_ : _ = std.block_result(res)
+		}
+		done : block = {
+			_ : _ = std.block_result(flt_seen)
+		}
+		final_f : compiler.pointer_sized = std.if(more, step, done)
+		_ : _ = std.return(final_f)
+	}
+
+	pop_xmm_reg_args_t : type = (lo: compiler.pointer_sized, hi: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(pop_xmm_reg_args_t)
+	pop_xmm_reg_args : pop_xmm_reg_args_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		sixteen : compiler.pointer_sized = 16
+		more : machine.u1 = std.integer.is_greater(hi, lo)
+		step : block = {
+			idx : compiler.pointer_sized = std.integer.subtract(hi, one)
+			dst : compiler.assembler.register = sysv_xmm_arg(idx)
+			_ : compiler.pointer_sized = x64.load_xmm128(dst, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64.add_rsp(sixteen)
+			_ : void = pop_xmm_reg_args(lo, idx)
 		}
 		done : block = {}
 		_ : void = std.if(more, step, done)
+	}
+
+	// Marshals up to 8 floating-point/vector register arguments into `xmm0..xmm7` without cyclic clobbering (O(log N) stack depth, preserving all 128 bits).
+	marshal_xmm_args_t : type = (call: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, flt_seen: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(marshal_xmm_args_t)
+	marshal_xmm_args : marshal_xmm_args_t = {
+		pushed : compiler.pointer_sized = push_xmm_reg_args(call, i, count, flt_seen)
+		_ : void = pop_xmm_reg_args(flt_seen, pushed)
 	}
 
 	// Required by `reference/machine.doir` (`T-Sig`); `call` below performs full System V marshaling.
@@ -640,7 +809,7 @@ export compiler_impl : namespace = {
 		flt_count : compiler.pointer_sized = count_bank(call, zero, count, u1)
 		flt_over_flag : machine.u1 = std.integer.is_greater(flt_count, eight)
 		stack_args : compiler.pointer_sized = count_overflow_slots(call, zero, count, zero, zero)
-		odd_bit : compiler.pointer_sized = std.bitwise_and(stack_args, one)
+		odd_bit : compiler.pointer_sized = std.integer.bitwise_and(stack_args, one)
 		total_slots : compiler.pointer_sized = std.integer.add(stack_args, odd_bit)
 		pad_bytes : compiler.pointer_sized = std.integer.multiply(odd_bit, eight)
 		stack_bytes : compiler.pointer_sized = std.integer.multiply(total_slots, eight)
@@ -677,7 +846,7 @@ export compiler_impl : namespace = {
 		flt_count : compiler.pointer_sized = count_bank(call, zero, count, u1)
 		flt_over_flag : machine.u1 = std.integer.is_greater(flt_count, eight)
 		stack_args : compiler.pointer_sized = count_overflow_slots(call, zero, count, zero, zero)
-		odd_bit : compiler.pointer_sized = std.bitwise_and(stack_args, one)
+		odd_bit : compiler.pointer_sized = std.integer.bitwise_and(stack_args, one)
 		total_slots : compiler.pointer_sized = std.integer.add(stack_args, odd_bit)
 		pad_bytes : compiler.pointer_sized = std.integer.multiply(odd_bit, eight)
 		stack_bytes : compiler.pointer_sized = std.integer.multiply(total_slots, eight)
@@ -820,111 +989,9 @@ export compiler_impl : namespace = {
 		_ : void = std.if(has8, step8, tail_blk)
 	}
 
-	// Loads one 1..8 byte eightbyte chunk from a frame slot into GPR or XMM `reg`.
-	frame_eb_t : type = (reg: compiler.assembler.register, frame_offset: compiler.pointer_sized, chunk_offset: compiler.pointer_sized, chunk_bytes: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(frame_eb_t)
-	load_frame_eightbyte : frame_eb_t = {
-		four : compiler.pointer_sized = 4
-		pf2 : compiler.pointer_sized = 0xF2
-		pf3 : compiler.pointer_sized = 0xF3
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		base_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
-		disp : compiler.pointer_sized = std.integer.add(base_disp, chunk_offset)
-		is_flt : machine.u1 = x64.is_xmm(reg)
-		flt_blk : block = {
-			small4 : machine.u1 = std.integer.is_less_equal(chunk_bytes, four)
-			pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
-			_ : compiler.pointer_sized = x64.load_sse_mem(pref, reg, machine.rbp, disp)
-		}
-		gpr_blk : block = {
-			_ : compiler.pointer_sized = x64.load64(reg, machine.rbp, disp)
-		}
-		_ : void = std.if(is_flt, flt_blk, gpr_blk)
-	}
-
-	// Stores one 1..8 byte eightbyte chunk from GPR or XMM `reg` into a frame slot.
-	store_frame_eightbyte : frame_eb_t = {
-		four : compiler.pointer_sized = 4
-		pf2 : compiler.pointer_sized = 0xF2
-		pf3 : compiler.pointer_sized = 0xF3
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		base_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
-		disp : compiler.pointer_sized = std.integer.add(base_disp, chunk_offset)
-		is_flt : machine.u1 = x64.is_xmm(reg)
-		flt_blk : block = {
-			small4 : machine.u1 = std.integer.is_less_equal(chunk_bytes, four)
-			pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
-			_ : compiler.pointer_sized = x64.store_sse_mem(pref, machine.rbp, disp, reg)
-		}
-		gpr_blk : block = {
-			_ : compiler.pointer_sized = x64.store64(machine.rbp, disp, reg)
-		}
-		_ : void = std.if(is_flt, flt_blk, gpr_blk)
-	}
-
-	load_frame_eightbyte_aligned : frame_eb_t = {
-		four : compiler.pointer_sized = 4
-		pf2 : compiler.pointer_sized = 0xF2
-		pf3 : compiler.pointer_sized = 0xF3
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		base_disp : compiler.pointer_sized = frame_base_slot_disp(dummy)
-		off : compiler.pointer_sized = std.integer.add(frame_offset, chunk_offset)
-		is_flt : machine.u1 = x64.is_xmm(reg)
-		flt_blk : block = {
-			_ : compiler.pointer_sized = x64.push_r(machine.r11)
-			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.rbp, base_disp)
-			small4 : machine.u1 = std.integer.is_less_equal(chunk_bytes, four)
-			pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
-			_ : compiler.pointer_sized = x64.load_sse_mem(pref, reg, machine.r11, off)
-			_ : compiler.pointer_sized = x64.pop_r(machine.r11)
-		}
-		gpr_blk : block = {
-			_ : compiler.pointer_sized = x64.load64(reg, machine.rbp, base_disp)
-			_ : compiler.pointer_sized = x64.load64(reg, reg, off)
-		}
-		_ : void = std.if(is_flt, flt_blk, gpr_blk)
-	}
-
-	store_frame_eightbyte_aligned : frame_eb_t = {
-		four : compiler.pointer_sized = 4
-		pf2 : compiler.pointer_sized = 0xF2
-		pf3 : compiler.pointer_sized = 0xF3
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		base_disp : compiler.pointer_sized = frame_base_slot_disp(dummy)
-		off : compiler.pointer_sized = std.integer.add(frame_offset, chunk_offset)
-		is_r10 : machine.u1 = std.integer.is_equal(reg, machine.r10)
-		tmp : compiler.assembler.register = x64.pick_reg(is_r10, machine.r11, machine.r10)
-		_ : compiler.pointer_sized = x64.push_r(tmp)
-		_ : compiler.pointer_sized = x64.load64(tmp, machine.rbp, base_disp)
-		is_flt : machine.u1 = x64.is_xmm(reg)
-		flt_blk : block = {
-			small4 : machine.u1 = std.integer.is_less_equal(chunk_bytes, four)
-			pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
-			_ : compiler.pointer_sized = x64.store_sse_mem(pref, tmp, off, reg)
-		}
-		gpr_blk : block = {
-			_ : compiler.pointer_sized = x64.store64(tmp, off, reg)
-		}
-		_ : void = std.if(is_flt, flt_blk, gpr_blk)
-		_ : compiler.pointer_sized = x64.pop_r(tmp)
-	}
-
-	// Copies a `MEMORY`-class incoming stack aggregate from `[rbp + 16 + 8*slot]` into its local frame slot.
+	// Copies `byte_count` bytes between two frame aggregate slots.
 	copy_stack_agg_t : type = (frame_offset: compiler.pointer_sized, stack_slot: compiler.pointer_sized, byte_count: compiler.pointer_sized)
 	_ : type = compiler.never_comptime(copy_stack_agg_t)
-	copy_stack_arg_to_frame : copy_stack_agg_t = {
-		zero : compiler.pointer_sized = 0
-		eight : compiler.pointer_sized = 8
-		sixteen : compiler.pointer_sized = 16
-		scaled : compiler.pointer_sized = std.integer.multiply(stack_slot, eight)
-		src_disp : compiler.pointer_sized = std.integer.add(sixteen, scaled)
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, machine.rbp, src_disp)
-		_ : void = lea_frame_slot(machine.r11, dummy, frame_offset)
-		_ : void = copy_memory_loop(machine.r11, machine.r10, zero, byte_count)
-	}
-
-	// Copies `byte_count` bytes between two frame aggregate slots.
 	copy_frame_to_frame : copy_stack_agg_t = {
 		zero : compiler.pointer_sized = 0
 		dummy : compiler.entity = compiler.entity_of(machine.u64)
@@ -951,207 +1018,6 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, ptr_reg, field_offset)
 		_ : void = lea_frame_slot(machine.r11, dummy, frame_offset)
 		_ : void = copy_memory_loop(machine.r10, machine.r11, zero, byte_count)
-	}
-
-	// Returns a `<= 16`-byte aggregate in `rax`/`rdx`/`xmm0`/`xmm1` and runs `epilogue`.
-	ret_agg_regs_t : type = (frame_offset: compiler.pointer_sized, byte_count: compiler.pointer_sized, eb0_class: compiler.pointer_sized, eb1_class: compiler.pointer_sized, function: compiler.entity)
-	_ : type = compiler.never_comptime(ret_agg_regs_t)
-	return_aggregate_regs : ret_agg_regs_t = {
-		zero : compiler.pointer_sized = 0
-		one : compiler.pointer_sized = 1
-		two : compiler.pointer_sized = 2
-		four : compiler.pointer_sized = 4
-		eight : compiler.pointer_sized = 8
-		pf2 : compiler.pointer_sized = 0xF2
-		pf3 : compiler.pointer_sized = 0xF3
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : void = lea_frame_slot(machine.r10, dummy, frame_offset)
-		eb0_sse : machine.u1 = std.integer.is_equal(eb0_class, one)
-		eb0_int : machine.u1 = std.integer.is_equal(eb0_class, two)
-		eb1_sse : machine.u1 = std.integer.is_equal(eb1_class, one)
-		eb1_int : machine.u1 = std.integer.is_equal(eb1_class, two)
-		over8 : machine.u1 = std.integer.is_greater(byte_count, eight)
-		eb0_bytes : compiler.pointer_sized = x64.pick(over8, eight, byte_count)
-		eb0_used : machine.u1 = std.logical_or(eb0_sse, eb0_int)
-		do_eb0 : block = {
-			eb0_flt_blk : block = {
-				small4 : machine.u1 = std.integer.is_less_equal(eb0_bytes, four)
-				pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
-				_ : compiler.pointer_sized = x64.load_sse_mem(pref, machine.xmm0, machine.r10, zero)
-			}
-			eb0_gpr_blk : block = {
-				_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
-			}
-			_ : void = std.if(eb0_sse, eb0_flt_blk, eb0_gpr_blk)
-		}
-		no_eb0 : block = {}
-		_ : void = std.if(eb0_used, do_eb0, no_eb0)
-		eb1_used : machine.u1 = std.logical_or(eb1_sse, eb1_int)
-		do_eb1 : block = {
-			eb1_bytes : compiler.pointer_sized = std.integer.subtract(byte_count, eight)
-			eb1_sse_reg : compiler.assembler.register = x64.pick_reg(eb0_sse, machine.xmm1, machine.xmm0)
-			eb1_int_reg : compiler.assembler.register = x64.pick_reg(eb0_int, machine.rdx, machine.rax)
-			eb1_flt_blk : block = {
-				small4 : machine.u1 = std.integer.is_less_equal(eb1_bytes, four)
-				pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
-				_ : compiler.pointer_sized = x64.load_sse_mem(pref, eb1_sse_reg, machine.r10, eight)
-			}
-			eb1_gpr_blk : block = {
-				_ : compiler.pointer_sized = x64.load64(eb1_int_reg, machine.r10, eight)
-			}
-			_ : void = std.if(eb1_sse, eb1_flt_blk, eb1_gpr_blk)
-		}
-		no_eb1 : block = {}
-		_ : void = std.if(eb1_used, do_eb1, no_eb1)
-		_ : void = epilogue(function)
-	}
-
-	// Copies a `MEMORY`-class aggregate into the caller's hidden `sret` pointer, puts it in `rax`, and returns.
-	ret_agg_sret_t : type = (frame_offset: compiler.pointer_sized, sret_offset: compiler.pointer_sized, byte_count: compiler.pointer_sized, function: compiler.entity)
-	_ : type = compiler.never_comptime(ret_agg_sret_t)
-	return_aggregate_sret : ret_agg_sret_t = {
-		zero : compiler.pointer_sized = 0
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : void = lea_frame_slot(machine.r11, dummy, sret_offset)
-		_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r11, zero)
-		_ : void = lea_frame_slot(machine.r10, dummy, frame_offset)
-		_ : void = copy_memory_loop(machine.r11, machine.r10, zero, byte_count)
-		_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.r11)
-		_ : void = epilogue(function)
-	}
-
-	// Adjusts `rsp` down or up for System V aggregate call marshaling.
-	rsp_imm_t : type = (amount: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(rsp_imm_t)
-	sysv_sub_rsp : rsp_imm_t = {
-		_ : compiler.pointer_sized = x64.sub_rsp(amount)
-	}
-	sysv_add_rsp : rsp_imm_t = {
-		_ : compiler.pointer_sized = x64.add_rsp(amount)
-	}
-
-	// Pushes or pops one GPR or XMM register without touching `r11`.
-	reg_step_t : type = (reg: compiler.assembler.register)
-	_ : type = compiler.never_comptime(reg_step_t)
-	sysv_save_indirect_target : reg_step_t = {
-		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, reg)
-	}
-	sysv_push_gpr : reg_step_t = {
-		_ : compiler.pointer_sized = x64.push_r(reg)
-	}
-	sysv_pop_gpr : reg_step_t = {
-		_ : compiler.pointer_sized = x64.pop_r(reg)
-	}
-	sysv_push_xmm : reg_step_t = {
-		zero : compiler.pointer_sized = 0
-		sixteen : compiler.pointer_sized = 16
-		_ : compiler.pointer_sized = x64.sub_rsp(sixteen)
-		_ : compiler.pointer_sized = x64.store_xmm128(machine.rsp, zero, reg)
-	}
-	sysv_pop_xmm : reg_step_t = {
-		zero : compiler.pointer_sized = 0
-		sixteen : compiler.pointer_sized = 16
-		_ : compiler.pointer_sized = x64.load_xmm128(reg, machine.rsp, zero)
-		_ : compiler.pointer_sized = x64.add_rsp(sixteen)
-	}
-
-	// Pushes a stack-overflowing scalar or 128-bit vector argument onto `[rsp]`.
-	push_stack_scalar_t : type = (reg: compiler.assembler.register, is_vec: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(push_stack_scalar_t)
-	sysv_push_stack_scalar : push_stack_scalar_t = {
-		zero : compiler.pointer_sized = 0
-		eight : compiler.pointer_sized = 8
-		sixteen : compiler.pointer_sized = 16
-		pf2 : compiler.pointer_sized = 0xF2
-		is_flt : machine.u1 = x64.is_xmm(reg)
-		flt_blk : block = {
-			vec_flag : machine.u1 = std.integer.is_not_equal(is_vec, zero)
-			push_v : block = {
-				_ : compiler.pointer_sized = x64.sub_rsp(sixteen)
-				_ : compiler.pointer_sized = x64.store_xmm128(machine.rsp, zero, reg)
-			}
-			push_s : block = {
-				_ : compiler.pointer_sized = x64.sub_rsp(eight)
-				_ : compiler.pointer_sized = x64.store_sse_mem(pf2, machine.rsp, zero, reg)
-			}
-			_ : void = std.if(vec_flag, push_v, push_s)
-		}
-		gpr_blk : block = {
-			_ : compiler.pointer_sized = x64.push_r(reg)
-		}
-		_ : void = std.if(is_flt, flt_blk, gpr_blk)
-	}
-
-	// Pushes a stack-passed aggregate argument from its frame slot onto `[rsp]` without touching `r11`.
-	sysv_push_stack_aggregate : copy_stack_agg_t = {
-		zero : compiler.pointer_sized = 0
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : compiler.pointer_sized = x64.sub_rsp(byte_count)
-		_ : void = lea_frame_slot(machine.r10, dummy, frame_offset)
-		_ : void = copy_memory_loop(machine.rsp, machine.r10, zero, stack_slot)
-	}
-
-	// Pushes the runtime address of a local frame slot onto the stack for hidden `sret` marshaling.
-	sysv_push_frame_address : rsp_imm_t = {
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : void = lea_frame_slot(machine.r10, dummy, amount)
-		_ : compiler.pointer_sized = x64.push_r(machine.r10)
-	}
-
-	// Loads an aggregate eightbyte from a frame slot and pushes it onto the stack for register marshaling.
-	push_eb_t : type = (frame_offset: compiler.pointer_sized, chunk_offset: compiler.pointer_sized, chunk_bytes: compiler.pointer_sized, is_sse: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(push_eb_t)
-	sysv_push_frame_eightbyte : push_eb_t = {
-		zero : compiler.pointer_sized = 0
-		four : compiler.pointer_sized = 4
-		sixteen : compiler.pointer_sized = 16
-		pf2 : compiler.pointer_sized = 0xF2
-		pf3 : compiler.pointer_sized = 0xF3
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		slot_off : compiler.pointer_sized = std.integer.add(frame_offset, chunk_offset)
-		_ : void = lea_frame_slot(machine.r10, dummy, slot_off)
-		sse_flag : machine.u1 = std.integer.is_not_equal(is_sse, zero)
-		sse_blk : block = {
-			small4 : machine.u1 = std.integer.is_less_equal(chunk_bytes, four)
-			pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
-			_ : compiler.pointer_sized = x64.load_sse_mem(pref, machine.xmm14, machine.r10, zero)
-			_ : compiler.pointer_sized = x64.sub_rsp(sixteen)
-			_ : compiler.pointer_sized = x64.store_xmm128(machine.rsp, zero, machine.xmm14)
-		}
-		gpr_blk : block = {
-			_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r10, zero)
-			_ : compiler.pointer_sized = x64.push_r(machine.r10)
-		}
-		_ : void = std.if(sse_flag, sse_blk, gpr_blk)
-	}
-
-	// Sets `al = xmm_count` and emits a direct `call rel32`.
-	emit_call_dir_t : type = (function: compiler.entity, xmm_count: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(emit_call_dir_t)
-	sysv_emit_call_direct : emit_call_dir_t = {
-		zero : compiler.pointer_sized = 0
-		op_b8 : compiler.pointer_sized = 0xB8
-		op_e8 : compiler.pointer_sized = 0xE8
-		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
-		_ : compiler.pointer_sized = x64.emit_byte(op_b8)
-		_ : compiler.pointer_sized = x64.emit_u32(xmm_count)
-		_ : compiler.pointer_sized = x64.emit_byte(op_e8)
-		pos : compiler.pointer_sized = compiler.position(object.code)
-		_ : compiler.pointer_sized = x64.emit_u32(zero)
-		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, function, compiler.relocations.pc_relative_32, neg4)
-	}
-
-	// Sets `al = xmm_count` and emits an indirect `call r11`.
-	sysv_emit_call_indirect : rsp_imm_t = {
-		op_b8 : compiler.pointer_sized = 0xB8
-		rex_b : compiler.pointer_sized = 0x41
-		op_ff : compiler.pointer_sized = 0xFF
-		mod_call : compiler.pointer_sized = 0xD3
-		_ : compiler.pointer_sized = x64.emit_byte(op_b8)
-		_ : compiler.pointer_sized = x64.emit_u32(amount)
-		_ : compiler.pointer_sized = x64.emit_byte(rex_b)
-		_ : compiler.pointer_sized = x64.emit_byte(op_ff)
-		_ : compiler.pointer_sized = x64.emit_byte(mod_call)
 	}
 
 	// Patches a 32-bit little-endian relative jump displacement at `disp_pos` to target the current `object.code` offset.
@@ -1209,319 +1075,31 @@ export compiler_impl : namespace = {
 		_ : _ = std.return(pos)
 	}
 
-	// Saves incoming System V AMD64 argument registers (`rdi..r9`, plus `xmm0..xmm7` when `al != 0`) into the 176-byte variadic register save area (`F-Pack`).
-	sysv_save_va_regs : rsp_imm_t = {
-		%0 : compiler.pointer_sized = 0
-		%8 : compiler.pointer_sized = 8
-		%16 : compiler.pointer_sized = 16
-		%24 : compiler.pointer_sized = 24
-		%32 : compiler.pointer_sized = 32
-		%40 : compiler.pointer_sized = 40
-		%48 : compiler.pointer_sized = 48
-		%64 : compiler.pointer_sized = 64
-		%80 : compiler.pointer_sized = 80
-		%96 : compiler.pointer_sized = 96
-		%112 : compiler.pointer_sized = 112
-		%128 : compiler.pointer_sized = 128
-		%144 : compiler.pointer_sized = 144
-		%160 : compiler.pointer_sized = 160
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : void = lea_frame_slot(machine.r10, dummy, amount)
-		_ : compiler.pointer_sized = x64.store64(machine.r10, %0, machine.rdi)
-		_ : compiler.pointer_sized = x64.store64(machine.r10, %8, machine.rsi)
-		_ : compiler.pointer_sized = x64.store64(machine.r10, %16, machine.rdx)
-		_ : compiler.pointer_sized = x64.store64(machine.r10, %24, machine.rcx)
-		_ : compiler.pointer_sized = x64.store64(machine.r10, %32, machine.r8)
-		_ : compiler.pointer_sized = x64.store64(machine.r10, %40, machine.r9)
-		// Skip XMM register saves when `al == 0` (`test al, al; je skip_xmm`).
-		op_84 : compiler.pointer_sized = 0x84
-		mod_c0 : compiler.pointer_sized = 0xC0
-		cc_je : compiler.pointer_sized = 0x84
-		_ : compiler.pointer_sized = x64.emit_byte(op_84)
-		_ : compiler.pointer_sized = x64.emit_byte(mod_c0)
-		skip_pos : compiler.pointer_sized = emit_jcc32(cc_je)
-		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %48, machine.xmm0)
-		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %64, machine.xmm1)
-		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %80, machine.xmm2)
-		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %96, machine.xmm3)
-		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %112, machine.xmm4)
-		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %128, machine.xmm5)
-		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %144, machine.xmm6)
-		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %160, machine.xmm7)
-		_ : void = patch_rel32(skip_pos)
+	// Captures the incoming Itanium ABI exception pointer (`rax`) on entry to a cleanup landing pad (`B-Defer`, `T-Optional`).
+	unwind_enter_t : type = ()
+	_ : type = compiler.never_comptime(unwind_enter_t)
+	unwind_enter_landing_pad : unwind_enter_t = {
+		out : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
+		_ : compiler.pointer_sized = x64.mov_rr(out, machine.rax)
 	}
 
-	// Initializes a System V AMD64 `va_list` structure pointed to by `ap_reg` (`std.variadic.start`, `F-Pack`).
-	va_start_t : type = (ap_reg: compiler.assembler.register, gp_init: compiler.pointer_sized, fp_init: compiler.pointer_sized, overflow_bytes: compiler.pointer_sized, va_save_offset: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(va_start_t)
-	sysv_va_start : va_start_t = {
-		%0 : compiler.pointer_sized = 0
-		%4 : compiler.pointer_sized = 4
-		%8 : compiler.pointer_sized = 8
-		%16 : compiler.pointer_sized = 16
-		%32 : compiler.pointer_sized = 32
-		u0 : machine.u1 = 0
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, ap_reg)
-		_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, gp_init)
-		_ : compiler.pointer_sized = x64.store_typed(machine.r11, %0, machine.rax, %32, u0)
-		_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, fp_init)
-		_ : compiler.pointer_sized = x64.store_typed(machine.r11, %4, machine.rax, %32, u0)
-		ovf_disp : compiler.pointer_sized = std.integer.add(%16, overflow_bytes)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, machine.rbp, ovf_disp)
-		_ : compiler.pointer_sized = x64.store64(machine.r11, %8, machine.r10)
-		_ : void = lea_frame_slot(machine.r10, dummy, va_save_offset)
-		_ : compiler.pointer_sized = x64.store64(machine.r11, %16, machine.r10)
-	}
-
-	// Copies a 24-byte System V AMD64 `va_list` from `src_reg` into `dst_reg` using only `rax` (`std.variadic.copy`, `F-Pack`).
-	va_copy_t : type = (dst_reg: compiler.assembler.register, src_reg: compiler.assembler.register)
-	_ : type = compiler.never_comptime(va_copy_t)
-	sysv_va_copy : va_copy_t = {
-		%0 : compiler.pointer_sized = 0
-		%8 : compiler.pointer_sized = 8
-		%16 : compiler.pointer_sized = 16
-		_ : compiler.pointer_sized = x64.load64(machine.rax, src_reg, %0)
-		_ : compiler.pointer_sized = x64.store64(dst_reg, %0, machine.rax)
-		_ : compiler.pointer_sized = x64.load64(machine.rax, src_reg, %8)
-		_ : compiler.pointer_sized = x64.store64(dst_reg, %8, machine.rax)
-		_ : compiler.pointer_sized = x64.load64(machine.rax, src_reg, %16)
-		_ : compiler.pointer_sized = x64.store64(dst_reg, %16, machine.rax)
-	}
-
-	// Aligns `r10` up to `align_bytes` (when `> 8`) using `rax` as temporary.
-	align_r10_t : type = (align_bytes: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(align_r10_t)
-	align_r10 : align_r10_t = {
+	// Resumes unwinding `exception` via `_Unwind_Resume(rdi)` and traps with `ud2` if it ever returns (`B-Defer`, `T-Optional`).
+	unwind_resume_t : type = (resume_target: compiler.entity, exception: compiler.byte_pointer)
+	_ : type = compiler.never_comptime(unwind_resume_t)
+	unwind_resume : unwind_resume_t = {
 		zero : compiler.pointer_sized = 0
-		one : compiler.pointer_sized = 1
-		eight : compiler.pointer_sized = 8
-		op_and : compiler.pointer_sized = 0x23
-		need : machine.u1 = std.integer.is_greater(align_bytes, eight)
-		do_al : block = {
-			bias : compiler.pointer_sized = std.integer.subtract(align_bytes, one)
-			mask : compiler.pointer_sized = std.integer.subtract(zero, align_bytes)
-			_ : compiler.pointer_sized = x64.lea_mem(machine.r10, machine.r10, bias)
-			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, mask)
-			_ : compiler.pointer_sized = x64.binop_gpr(op_and, machine.r10, machine.r10, machine.rax)
-		}
-		no_al : block = {}
-		_ : void = std.if(need, do_al, no_al)
-	}
-
-	// Emits `std.variadic.arg(ap, T)` for scalar, pointer, floating-point, and SIMD vector types (`F-Pack`).
-	va_arg_scalar_t : type = (ap_reg: compiler.assembler.register, out_reg: compiler.assembler.register, arg_type: compiler.entity)
-	_ : type = compiler.never_comptime(va_arg_scalar_t)
-	sysv_va_arg_scalar : va_arg_scalar_t = {
-		%0 : compiler.pointer_sized = 0
-		%4 : compiler.pointer_sized = 4
-		%8 : compiler.pointer_sized = 8
-		%16 : compiler.pointer_sized = 16
-		%32 : compiler.pointer_sized = 32
-		%40 : compiler.pointer_sized = 40
-		%64 : compiler.pointer_sized = 64
-		%160 : compiler.pointer_sized = 160
-		op_add : compiler.pointer_sized = 0x03
-		op_cmp_eax : compiler.pointer_sized = 0x3D
-		op_add_eax : compiler.pointer_sized = 0x05
-		cc_ja : compiler.pointer_sized = 0x87
-		u0 : machine.u1 = 0
-		is_xmm : machine.u1 = uses_xmm(arg_type)
-		is_vec : machine.u1 = std.meta.types.is_vector(arg_type)
-		is_flt : machine.u1 = std.meta.numbers.is_float(arg_type)
-		bits : compiler.pointer_sized = std.meta.types.size_bits(arg_type)
-		signed_raw : machine.u1 = std.meta.numbers.is_signed(arg_type)
-		not_flt : machine.u1 = std.logical_not(is_flt)
-		is_signed : machine.u1 = std.logical_and(signed_raw, not_flt)
-		// Move `ap_reg` to `r11` first so `out_reg == ap_reg` or `out_reg == r10` never conflicts.
-		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, ap_reg)
-		off_field : compiler.pointer_sized = x64.pick(is_xmm, %4, %0)
-		max_off : compiler.pointer_sized = x64.pick(is_xmm, %160, %40)
-		reg_step : compiler.pointer_sized = x64.pick(is_xmm, %16, %8)
-		_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.r11, off_field, %32, u0, u0)
-		_ : compiler.pointer_sized = x64.emit_byte(op_cmp_eax)
-		_ : compiler.pointer_sized = x64.emit_u32(max_off)
-		ovf_jump : compiler.pointer_sized = emit_jcc32(cc_ja)
-		// Register-save-area path: `r10 = reg_save_area + offset; offset += reg_step`.
-		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r11, %16)
-		_ : compiler.pointer_sized = x64.binop_gpr(op_add, machine.r10, machine.r10, machine.rax)
-		_ : compiler.pointer_sized = x64.emit_byte(op_add_eax)
-		_ : compiler.pointer_sized = x64.emit_u32(reg_step)
-		_ : compiler.pointer_sized = x64.store_typed(machine.r11, off_field, machine.rax, %32, u0)
-		done_jump : compiler.pointer_sized = emit_jmp32()
-		// Overflow-stack path: align to 16 bytes for wide SIMD vectors and advance `overflow_arg_area`.
-		_ : void = patch_rel32(ovf_jump)
-		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r11, %8)
-		wide_vec_bits : machine.u1 = std.integer.is_greater(bits, %64)
-		wide_vec : machine.u1 = std.logical_and(is_vec, wide_vec_bits)
-		ovf_align : compiler.pointer_sized = x64.pick(wide_vec, %16, %8)
-		ovf_step : compiler.pointer_sized = x64.pick(wide_vec, %16, %8)
-		_ : void = align_r10(ovf_align)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.rax, machine.r10, ovf_step)
-		_ : compiler.pointer_sized = x64.store64(machine.r11, %8, machine.rax)
-		// Load scalar/float/vector from `[r10]` into `out_reg` (`f32` narrows from promoted `f64`).
-		_ : void = patch_rel32(done_jump)
-		is_f32_bits : machine.u1 = std.integer.is_equal(bits, %32)
-		not_vec : machine.u1 = std.logical_not(is_vec)
-		is_scalar_f32 : machine.u1 = std.logical_and(is_flt, is_f32_bits)
-		is_promoted_f32 : machine.u1 = std.logical_and(is_scalar_f32, not_vec)
-		f32_blk : block = {
-			pf2 : compiler.pointer_sized = 0xF2
-			op_0f : compiler.pointer_sized = 0x0F
-			op_5a : compiler.pointer_sized = 0x5A
-			three : compiler.pointer_sized = 3
-			_ : compiler.pointer_sized = x64.load_sse_mem(pf2, out_reg, machine.r10, %0)
-			_ : compiler.pointer_sized = x64.emit_byte(pf2)
-			_ : compiler.pointer_sized = x64.emit_rex_opt(out_reg, out_reg)
-			_ : compiler.pointer_sized = x64.emit_byte(op_0f)
-			_ : compiler.pointer_sized = x64.emit_byte(op_5a)
-			_ : compiler.pointer_sized = x64.emit_modrm(three, out_reg, out_reg)
-		}
-		norm_blk : block = {
-			_ : compiler.pointer_sized = x64.load_typed(out_reg, machine.r10, %0, bits, is_flt, is_signed)
-		}
-		_ : void = std.if(is_promoted_f32, f32_blk, norm_blk)
-	}
-
-	// Emits `std.variadic.arg(ap, AggT)` for `MEMORY`-class aggregates passed in `overflow_arg_area` (`F-Pack`).
-	va_arg_mem_t : type = (ap_reg: compiler.assembler.register, dst_frame_offset: compiler.pointer_sized, byte_count: compiler.pointer_sized, align_bytes: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(va_arg_mem_t)
-	sysv_va_arg_memory : va_arg_mem_t = {
-		%0 : compiler.pointer_sized = 0
-		%7 : compiler.pointer_sized = 7
-		%8 : compiler.pointer_sized = 8
-		mask_8 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFF8
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		padded_raw : compiler.pointer_sized = std.integer.add(byte_count, %7)
-		padded : compiler.pointer_sized = std.bitwise_and(padded_raw, mask_8)
-		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, ap_reg)
-		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r11, %8)
-		_ : void = align_r10(align_bytes)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.rax, machine.r10, padded)
-		_ : compiler.pointer_sized = x64.store64(machine.r11, %8, machine.rax)
-		_ : void = lea_frame_slot(machine.r11, dummy, dst_frame_offset)
-		_ : void = copy_memory_loop(machine.r11, machine.r10, %0, byte_count)
-	}
-
-	// Copies one register-passed eightbyte from `reg_save_area` into `[r11 + chunk_off]` using `ap` saved at `[rsp]`.
-	va_copy_reg_eb_t : type = (eb_class: compiler.pointer_sized, chunk_off: compiler.pointer_sized, chunk_bytes: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(va_copy_reg_eb_t)
-	sysv_va_copy_reg_eb : va_copy_reg_eb_t = {
-		%0 : compiler.pointer_sized = 0
-		%1 : compiler.pointer_sized = 1
-		%4 : compiler.pointer_sized = 4
-		%8 : compiler.pointer_sized = 8
-		%16 : compiler.pointer_sized = 16
-		%32 : compiler.pointer_sized = 32
-		op_add : compiler.pointer_sized = 0x03
-		op_add_eax : compiler.pointer_sized = 0x05
-		u0 : machine.u1 = 0
-		is_sse : machine.u1 = std.integer.is_equal(eb_class, %1)
-		off_field : compiler.pointer_sized = x64.pick(is_sse, %4, %0)
-		step_val : compiler.pointer_sized = x64.pick(is_sse, %16, %8)
-		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.rsp, %0)
-		_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.r10, off_field, %32, u0, u0)
-		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r10, %16)
-		_ : compiler.pointer_sized = x64.binop_gpr(op_add, machine.r10, machine.r10, machine.rax)
-		// Advance `r11` to chunk destination if `chunk_off != 0`.
-		has_off : machine.u1 = std.integer.is_greater(chunk_off, %0)
-		do_off : block = {
-			_ : compiler.pointer_sized = x64.lea_mem(machine.r11, machine.r11, chunk_off)
-		}
-		no_off : block = {}
-		_ : void = std.if(has_off, do_off, no_off)
-		_ : void = copy_memory_loop(machine.r11, machine.r10, %0, chunk_bytes)
-		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.rsp, %0)
-		_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.r10, off_field, %32, u0, u0)
-		_ : compiler.pointer_sized = x64.emit_byte(op_add_eax)
-		_ : compiler.pointer_sized = x64.emit_u32(step_val)
-		_ : compiler.pointer_sized = x64.store_typed(machine.r10, off_field, machine.rax, %32, u0)
-	}
-
-	// Emits `std.variadic.arg(ap, AggT)` for `<= 16`-byte register-classified System V aggregates (`F-Pack`).
-	va_arg_reg_agg_t : type = (ap_reg: compiler.assembler.register, dst_frame_offset: compiler.pointer_sized, byte_count: compiler.pointer_sized, align_bytes: compiler.pointer_sized, eb0_class: compiler.pointer_sized, eb1_class: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(va_arg_reg_agg_t)
-	sysv_va_arg_reg_agg : va_arg_reg_agg_t = {
-		%0 : compiler.pointer_sized = 0
-		%1 : compiler.pointer_sized = 1
-		%2 : compiler.pointer_sized = 2
-		%4 : compiler.pointer_sized = 4
-		%7 : compiler.pointer_sized = 7
-		%8 : compiler.pointer_sized = 8
-		%16 : compiler.pointer_sized = 16
-		%32 : compiler.pointer_sized = 32
-		%48 : compiler.pointer_sized = 48
-		%176 : compiler.pointer_sized = 176
-		mask_8 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFF8
-		op_cmp_eax : compiler.pointer_sized = 0x3D
-		cc_ja : compiler.pointer_sized = 0x87
-		u0 : machine.u1 = 0
-		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		eb0_sse : machine.u1 = std.integer.is_equal(eb0_class, %1)
-		eb0_int : machine.u1 = std.integer.is_equal(eb0_class, %2)
-		eb1_sse : machine.u1 = std.integer.is_equal(eb1_class, %1)
-		eb1_int : machine.u1 = std.integer.is_equal(eb1_class, %2)
-		gp0 : compiler.pointer_sized = x64.pick(eb0_int, %8, %0)
-		gp1 : compiler.pointer_sized = x64.pick(eb1_int, %8, %0)
-		need_gp : compiler.pointer_sized = std.integer.add(gp0, gp1)
-		fp0 : compiler.pointer_sized = x64.pick(eb0_sse, %16, %0)
-		fp1 : compiler.pointer_sized = x64.pick(eb1_sse, %16, %0)
-		need_fp : compiler.pointer_sized = std.integer.add(fp0, fp1)
-		has_gp : machine.u1 = std.integer.is_greater(need_gp, %0)
-		has_fp : machine.u1 = std.integer.is_greater(need_fp, %0)
-		// Save `ap_reg` on `[rsp]` while checking both `gp_offset` and `fp_offset` bounds.
-		_ : compiler.pointer_sized = x64.push_r(ap_reg)
-		_ : compiler.pointer_sized = x64.load64(machine.r11, machine.rsp, %0)
-		chk_gp : block = {
-			max_gp : compiler.pointer_sized = std.integer.subtract(%48, need_gp)
-			_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.r11, %0, %32, u0, u0)
-			_ : compiler.pointer_sized = x64.emit_byte(op_cmp_eax)
-			_ : compiler.pointer_sized = x64.emit_u32(max_gp)
-			p : compiler.pointer_sized = emit_jcc32(cc_ja)
-			_ : _ = std.block_result(p)
-		}
-		no_gp : block = { _ : _ = std.block_result(%0) ; }
-		gp_jump : compiler.pointer_sized = std.if(has_gp, chk_gp, no_gp)
-		chk_fp : block = {
-			max_fp : compiler.pointer_sized = std.integer.subtract(%176, need_fp)
-			_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.r11, %4, %32, u0, u0)
-			_ : compiler.pointer_sized = x64.emit_byte(op_cmp_eax)
-			_ : compiler.pointer_sized = x64.emit_u32(max_fp)
-			p : compiler.pointer_sized = emit_jcc32(cc_ja)
-			_ : _ = std.block_result(p)
-		}
-		no_fp : block = { _ : _ = std.block_result(%0) ; }
-		fp_jump : compiler.pointer_sized = std.if(has_fp, chk_fp, no_fp)
-		// Register path: reassemble each eightbyte into the destination frame slot.
-		_ : void = lea_frame_slot(machine.r11, dummy, dst_frame_offset)
-		over8 : machine.u1 = std.integer.is_greater(byte_count, %8)
-		eb0_bytes : compiler.pointer_sized = x64.pick(over8, %8, byte_count)
-		_ : void = sysv_va_copy_reg_eb(eb0_class, %0, eb0_bytes)
-		has_eb1 : machine.u1 = std.integer.is_not_equal(eb1_class, %0)
-		do_eb1 : block = {
-			eb1_bytes : compiler.pointer_sized = std.integer.subtract(byte_count, %8)
-			_ : void = sysv_va_copy_reg_eb(eb1_class, %8, eb1_bytes)
-		}
-		skip_eb1 : block = {}
-		_ : void = std.if(has_eb1, do_eb1, skip_eb1)
-		done_jump : compiler.pointer_sized = emit_jmp32()
-		// Overflow path: patch both `ja` checks and read contiguously from `overflow_arg_area`.
-		patch_gp : block = { _ : void = patch_rel32(gp_jump) ; }
-		patch_fp : block = { _ : void = patch_rel32(fp_jump) ; }
-		nop_blk : block = {}
-		_ : void = std.if(has_gp, patch_gp, nop_blk)
-		_ : void = std.if(has_fp, patch_fp, nop_blk)
-		padded_raw : compiler.pointer_sized = std.integer.add(byte_count, %7)
-		padded : compiler.pointer_sized = std.bitwise_and(padded_raw, mask_8)
-		_ : compiler.pointer_sized = x64.load64(machine.r11, machine.rsp, %0)
-		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r11, %8)
-		_ : void = align_r10(align_bytes)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.rax, machine.r10, padded)
-		_ : compiler.pointer_sized = x64.store64(machine.r11, %8, machine.rax)
-		_ : void = lea_frame_slot(machine.r11, dummy, dst_frame_offset)
-		_ : void = copy_memory_loop(machine.r11, machine.r10, %0, byte_count)
-		_ : void = patch_rel32(done_jump)
-		_ : compiler.pointer_sized = x64.add_rsp(%8)
+		op_e8 : compiler.pointer_sized = 0xE8
+		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+		p0f : compiler.pointer_sized = 0x0F
+		p0b : compiler.pointer_sized = 0x0B
+		src : compiler.assembler.register = compiler.assembler.register_for(compiler.byte_pointer, exception)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rdi, src)
+		_ : compiler.pointer_sized = x64.emit_byte(op_e8)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, resume_target, compiler.relocations.pc_relative_32, neg4)
+		_ : compiler.pointer_sized = x64.emit_byte(p0f)
+		_ : compiler.pointer_sized = x64.emit_byte(p0b)
 	}
 
 	// Emits `function` as a System V AMD64 callable entry point for cross-target bridges (`T-Bridge`).
@@ -1531,6 +1109,101 @@ export compiler_impl : namespace = {
 	bridges : namespace = {}
 }
 
+// Low-level inline machine emitters used by pure-DOIR System V AMD64 ABI lowering (`abi.x86_64.sysv_lower.doir`).
+export abi_sysv : namespace = {
+	set_u64_t : type = (v: machine.u64) -> void
+	_ : type = compiler.never_comptime(set_u64_t)
+	get_u64_t : type = () -> machine.u64
+	_ : type = compiler.never_comptime(get_u64_t)
+	set_f64_t : type = (v: machine.f64) -> void
+	_ : type = compiler.never_comptime(set_f64_t)
+	get_f64_t : type = () -> machine.f64
+	_ : type = compiler.never_comptime(get_f64_t)
+	set_f32_t : type = (v: machine.f32) -> void
+	_ : type = compiler.never_comptime(set_f32_t)
+	get_f32_t : type = () -> machine.f32
+	_ : type = compiler.never_comptime(get_f32_t)
+	store_xmm_t : type = (dst: compiler.byte_pointer, v: machine.f64) -> void
+	_ : type = compiler.never_comptime(store_xmm_t)
+	stack_arg_ptr_t : type = (offset: compiler.pointer_sized) -> compiler.byte_pointer
+	_ : type = compiler.never_comptime(stack_arg_ptr_t)
+
+	set_ret_rdx : set_u64_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rdx)
+		src : compiler.assembler.register = compiler.assembler.register_for(machine.u64, v)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rdx, src)
+	}
+	get_ret_rdx : get_u64_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rdx)
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.u64)
+		_ : compiler.pointer_sized = x64.mov_rr(out, machine.rdx)
+	}
+	set_ret_rax : set_u64_t = {
+		src : compiler.assembler.register = compiler.assembler.register_for(machine.u64, v)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rax, src)
+	}
+	get_ret_rax : get_u64_t = {
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.u64)
+		_ : compiler.pointer_sized = x64.mov_rr(out, machine.rax)
+	}
+	set_ret_xmm1_f64 : set_f64_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.xmm1)
+		src : compiler.assembler.register = compiler.assembler.register_for(machine.f64, v)
+		_ : compiler.pointer_sized = x64.mov_xmm(machine.xmm1, src)
+	}
+	set_ret_xmm1_f32 : set_f32_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.xmm1)
+		src : compiler.assembler.register = compiler.assembler.register_for(machine.f32, v)
+		_ : compiler.pointer_sized = x64.mov_xmm(machine.xmm1, src)
+	}
+	get_ret_xmm1_f64 : get_f64_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.xmm1)
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.f64)
+		_ : compiler.pointer_sized = x64.mov_xmm(out, machine.xmm1)
+	}
+	get_ret_xmm1_f32 : get_f32_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.xmm1)
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.f32)
+		_ : compiler.pointer_sized = x64.mov_xmm(out, machine.xmm1)
+	}
+	set_ret_xmm0_f64 : set_f64_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.xmm0)
+		src : compiler.assembler.register = compiler.assembler.register_for(machine.f64, v)
+		_ : compiler.pointer_sized = x64.mov_xmm(machine.xmm0, src)
+	}
+	set_ret_xmm0_f32 : set_f32_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.xmm0)
+		src : compiler.assembler.register = compiler.assembler.register_for(machine.f32, v)
+		_ : compiler.pointer_sized = x64.mov_xmm(machine.xmm0, src)
+	}
+	get_ret_xmm0_f64 : get_f64_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.xmm0)
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.f64)
+		_ : compiler.pointer_sized = x64.mov_xmm(out, machine.xmm0)
+	}
+	get_ret_xmm0_f32 : get_f32_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.xmm0)
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.f32)
+		_ : compiler.pointer_sized = x64.mov_xmm(out, machine.xmm0)
+	}
+	store_xmm128 : store_xmm_t = {
+		zero : compiler.pointer_sized = 0
+		base : compiler.assembler.register = compiler.assembler.register_for(compiler.byte_pointer, dst)
+		src : compiler.assembler.register = compiler.assembler.register_for(machine.f64, v)
+		_ : compiler.pointer_sized = x64.store_xmm128(base, zero, src)
+	}
+	caller_stack_arg_ptr : stack_arg_ptr_t = {
+		sixteen : compiler.pointer_sized = 16
+		out : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
+		disp : compiler.pointer_sized = std.integer.add(sixteen, offset)
+		_ : compiler.pointer_sized = x64.lea_mem(out, machine.rbp, disp)
+	}
+}
+
 // Optional 128-bit integer (`u128`/`i128`) and x87 80-bit extended float (`f80`) ISA/ABI extension (`T-Optional`, `H-Det`).
 x86_64_wide_path : compiler.byte_pointer = "../architectures/architecture.x86.64.wide.doir"
 _ : compiler.pointer_sized = compiler.paste_file(x86_64_wide_path)
+
+// Pure-DOIR System V AMD64 aggregate, wide-scalar, and C variadic ABI lowering pass (`compiler_impl.lower_abi`).
+x86_64_sysv_lower_path : compiler.byte_pointer = "./abi.x86_64.sysv_lower.doir"
+_ : compiler.pointer_sized = compiler.paste_file(x86_64_sysv_lower_path)

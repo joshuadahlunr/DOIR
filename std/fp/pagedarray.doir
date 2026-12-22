@@ -1,0 +1,305 @@
+// Opt-in paged array (`fp.pagedarray`) whose element addresses never move across growth.
+// Ideal for ECRS and graph stores where pointers into existing elements must remain stable.
+
+export fp : namespace = {
+	export pagedarray : namespace = {
+		// Memoized paged array struct storing fixed-size power-of-two pages and a pluggable allocator.
+		paged_array_t : type = (T: type) -> type
+		_ : type = std.types.always_comptime(paged_array_t)
+		export paged_array : paged_array_t = {
+			Tptr : type = std.types.pointer(T)
+			PageList : type = std.types.pointer(Tptr)
+			res : type = {
+				page_shift : std.pointer_sized
+				count : std.pointer_sized
+				pages : PageList
+				page_count : std.pointer_sized
+				page_capacity : std.pointer_sized
+				allocator : std.fat_pointers.allocator_fn
+			}
+			_ : _ = std.return(res)
+		}
+
+		// Creates an empty `paged_array(T)` with `2^page_shift` elements per page and pluggable `alloc` (type deduced from destination).
+		export create_with : (Tret: deduced type, page_shift: std.pointer_sized, alloc: std.fat_pointers.allocator_fn) -> Tret = {
+			i2 : std.pointer_sized = 2
+			PageList : type = std.types.field_type(Tret, i2)
+			nil_c : PageList = std.pointers.null()
+			nil : PageList = std.comptime_to_runtime_if_needed(nil_c)
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			out : Tret = Tret(page_shift, zero, nil, zero, zero, alloc)
+			_ : _ = std.return(out)
+		}
+
+		// Creates an empty `paged_array(T)` using `std.fat_pointers.default_allocator` with 64 elements per page.
+		export create : (Tret: deduced type) -> Tret = {
+			sh_c : std.pointer_sized = 6
+			sh : std.pointer_sized = std.comptime_to_runtime_if_needed(sh_c)
+			def_c : std.fat_pointers.allocator_fn = std.functions.address(std.fat_pointers.default_allocator)
+			def : std.fat_pointers.allocator_fn = std.comptime_to_runtime_if_needed(def_c)
+			out : Tret = create_with(sh, def)
+			_ : _ = std.return(out)
+		}
+
+		// Creates an empty `paged_array(T)` with `2^page_shift` elements per page using `std.fat_pointers.default_allocator`.
+		export create_shifted : (Tret: deduced type, page_shift: std.pointer_sized) -> Tret = {
+			def_c : std.fat_pointers.allocator_fn = std.functions.address(std.fat_pointers.default_allocator)
+			def : std.fat_pointers.allocator_fn = std.comptime_to_runtime_if_needed(def_c)
+			out : Tret = create_with(page_shift, def)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the number of live elements in `*arr`.
+		export size : (Tarr_ptr: deduced type, arr: Tarr_ptr) -> std.pointer_sized = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i1 : std.pointer_sized = 1
+			f_count : std.meta.entity = std.types.field(Arr, i1)
+			out : std.pointer_sized = std.pointers.load_field(arr, f_count)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` when `*arr` has zero elements.
+		export empty : (Tarr_ptr: deduced type, arr: Tarr_ptr) -> std.u1 = {
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			n : std.pointer_sized = size(arr)
+			out : std.u1 = std.integer.is_equal(n, zero)
+			_ : _ = std.return(out)
+		}
+
+		// Returns a stable pointer to element `index` of `*arr` that stays valid across future `push_back` calls.
+		export at : (Tret: deduced type, Tarr_ptr: deduced type, arr: Tarr_ptr, index: std.pointer_sized) -> Tret = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			i2 : std.pointer_sized = 2
+			f_shift : std.meta.entity = std.types.field(Arr, i0)
+			f_count : std.meta.entity = std.types.field(Arr, i1)
+			f_pages : std.meta.entity = std.types.field(Arr, i2)
+			PageList : type = std.types.field_type(Arr, i2)
+
+			n : std.pointer_sized = std.pointers.load_field(arr, f_count)
+			in_b : std.u1 = std.integer.is_less(index, n)
+			ok_b : block = { _ : _ = std.block_result(std.nothing) }
+			bad_b : block = {
+				is_ct : std.u1 = std.is_comptime_evaluation()
+				ct_b : block = {
+					msg : std.null_terminated_string = "fp.pagedarray.at: index out of bounds"
+					_ : _ = std.diagnostics.assert(in_b, msg)
+					_ : _ = std.block_result(std.nothing)
+				}
+				rt_b : block = {
+					_ : void = std.halt()
+				}
+				_ : void = std.if(is_ct, ct_b, rt_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(in_b, ok_b, bad_b)
+
+			one_c : std.pointer_sized = 1
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			sh : std.pointer_sized = std.pointers.load_field(arr, f_shift)
+			per_page : std.pointer_sized = std.shift_left(one, sh)
+			mask : std.pointer_sized = std.integer.subtract(per_page, one)
+			page_idx : std.pointer_sized = std.shift_right(index, sh)
+			slot_idx : std.pointer_sized = std.bitwise_and(index, mask)
+
+			pages : PageList = std.pointers.load_field(arr, f_pages)
+			page_ptr_slot : PageList = std.pointers.element_pointer(pages, page_idx)
+			page_base : Tret = std.pointers.load(page_ptr_slot)
+			out : Tret = std.pointers.element_pointer(page_base, slot_idx)
+			_ : _ = std.return(out)
+		}
+
+		// Loads element `index` of `*arr` by value.
+		export get : (Tret: deduced type, Tarr_ptr: deduced type, arr: Tarr_ptr, index: std.pointer_sized) -> Tret = {
+			Tptr : type = std.types.pointer(Tret)
+			p : Tptr = at(arr, index)
+			out : Tret = std.pointers.load(p)
+			_ : _ = std.return(out)
+		}
+
+		// Overwrites element `index` of `*arr` with `value`.
+		export set : (Tarr_ptr: deduced type, Tval: deduced type, arr: Tarr_ptr, index: std.pointer_sized, value: Tval) -> void = {
+			Tptr : type = std.types.pointer(Tval)
+			p : Tptr = at(arr, index)
+			_ : Tval = std.pointers.store(p, value)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Appends `value` to `*arr`, allocating a new page only when the current page fills; returns `1` on success, `0` on refusal.
+		export push_back : (Tarr_ptr: deduced type, Tval: deduced type, arr: Tarr_ptr, value: Tval) -> std.u1 = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			i2 : std.pointer_sized = 2
+			i3 : std.pointer_sized = 3
+			i4 : std.pointer_sized = 4
+			i5 : std.pointer_sized = 5
+			f_shift : std.meta.entity = std.types.field(Arr, i0)
+			f_count : std.meta.entity = std.types.field(Arr, i1)
+			f_pages : std.meta.entity = std.types.field(Arr, i2)
+			f_pcnt : std.meta.entity = std.types.field(Arr, i3)
+			f_pcap : std.meta.entity = std.types.field(Arr, i4)
+			f_alloc : std.meta.entity = std.types.field(Arr, i5)
+			PageList : type = std.types.field_type(Arr, i2)
+			Tptr : type = std.types.element_type(PageList)
+
+			one_c : std.pointer_sized = 1
+			two_c : std.pointer_sized = 2
+			eight_c : std.pointer_sized = 8
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			two : std.pointer_sized = std.comptime_to_runtime_if_needed(two_c)
+			eight : std.pointer_sized = std.comptime_to_runtime_if_needed(eight_c)
+			t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+			f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+
+			sh : std.pointer_sized = std.pointers.load_field(arr, f_shift)
+			per_page : std.pointer_sized = std.shift_left(one, sh)
+			mask : std.pointer_sized = std.integer.subtract(per_page, one)
+			cur_cnt : std.pointer_sized = std.pointers.load_field(arr, f_count)
+			page_idx : std.pointer_sized = std.shift_right(cur_cnt, sh)
+			slot_idx : std.pointer_sized = std.bitwise_and(cur_cnt, mask)
+			pcnt : std.pointer_sized = std.pointers.load_field(arr, f_pcnt)
+			need_page : std.u1 = std.integer.is_greater_equal(page_idx, pcnt)
+
+			ok_b : block = { _ : _ = std.block_result(t_rt) }
+			fail_b : block = { _ : _ = std.block_result(f_rt) }
+
+			alloc_page_b : block = {
+				alloc : std.fat_pointers.allocator_fn = std.pointers.load_field(arr, f_alloc)
+				pcap : std.pointer_sized = std.pointers.load_field(arr, f_pcap)
+				need_dir : std.u1 = std.integer.is_greater_equal(pcnt, pcap)
+				grow_dir_b : block = {
+					dbl : std.pointer_sized = std.integer.multiply(pcap, two)
+					ncap : std.pointer_sized = std.integer.maximum(dbl, eight)
+					old_pages : PageList = std.pointers.load_field(arr, f_pages)
+					new_pages : PageList = std.fat_pointers.resize_with(old_pages, ncap, alloc)
+					bad_d : std.u1 = std.pointers.is_null(new_pages)
+					save_d : block = {
+						_ : PageList = std.pointers.store_field(arr, f_pages, new_pages)
+						_ : std.pointer_sized = std.pointers.store_field(arr, f_pcap, ncap)
+						_ : _ = std.block_result(t_rt)
+					}
+					r : std.u1 = std.if(bad_d, fail_b, save_d)
+					_ : _ = std.block_result(r)
+				}
+				dir_ok : std.u1 = std.if(need_dir, grow_dir_b, ok_b)
+				mk_page_b : block = {
+					new_page : Tptr = std.fat_pointers.allocate_with(per_page, alloc)
+					bad_p : std.u1 = std.pointers.is_null(new_page)
+					save_p : block = {
+						pages : PageList = std.pointers.load_field(arr, f_pages)
+						dst : PageList = std.pointers.element_pointer(pages, pcnt)
+						_ : Tptr = std.pointers.store(dst, new_page)
+						npcnt : std.pointer_sized = std.integer.add(pcnt, one)
+						_ : std.pointer_sized = std.pointers.store_field(arr, f_pcnt, npcnt)
+						_ : _ = std.block_result(t_rt)
+					}
+					r : std.u1 = std.if(bad_p, fail_b, save_p)
+					_ : _ = std.block_result(r)
+				}
+				r : std.u1 = std.if(dir_ok, mk_page_b, fail_b)
+				_ : _ = std.block_result(r)
+			}
+
+			ready : std.u1 = std.if(need_page, alloc_page_b, ok_b)
+			store_b : block = {
+				pages : PageList = std.pointers.load_field(arr, f_pages)
+				p_slot : PageList = std.pointers.element_pointer(pages, page_idx)
+				p_base : Tptr = std.pointers.load(p_slot)
+				dst : Tptr = std.pointers.element_pointer(p_base, slot_idx)
+				_ : Tval = std.pointers.store(dst, value)
+				ncnt : std.pointer_sized = std.integer.add(cur_cnt, one)
+				_ : std.pointer_sized = std.pointers.store_field(arr, f_count, ncnt)
+				_ : _ = std.block_result(t_rt)
+			}
+			out : std.u1 = std.if(ready, store_b, fail_b)
+			_ : _ = std.return(out)
+		}
+
+		// Removes and returns the last element of non-empty `*arr`.
+		export pop_back : (Tret: deduced type, Tarr_ptr: deduced type, arr: Tarr_ptr) -> Tret = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i1 : std.pointer_sized = 1
+			f_count : std.meta.entity = std.types.field(Arr, i1)
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			cur_cnt : std.pointer_sized = std.pointers.load_field(arr, f_count)
+			non_empty : std.u1 = std.integer.is_greater(cur_cnt, zero)
+			ok_b : block = { _ : _ = std.block_result(std.nothing) }
+			bad_b : block = {
+				is_ct : std.u1 = std.is_comptime_evaluation()
+				ct_b : block = {
+					msg : std.null_terminated_string = "fp.pagedarray.pop_back: array is empty"
+					_ : _ = std.diagnostics.assert(non_empty, msg)
+					_ : _ = std.block_result(std.nothing)
+				}
+				rt_b : block = {
+					_ : void = std.halt()
+				}
+				_ : void = std.if(is_ct, ct_b, rt_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(non_empty, ok_b, bad_b)
+			last : std.pointer_sized = std.integer.subtract(cur_cnt, one)
+			val : Tret = get(arr, last)
+			_ : std.pointer_sized = std.pointers.store_field(arr, f_count, last)
+			_ : _ = std.return(val)
+		}
+
+		// Releases all allocated pages and the page directory via `*arr`'s allocator.
+		export free : (Tarr_ptr: deduced type, arr: Tarr_ptr) -> void = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i1 : std.pointer_sized = 1
+			i2 : std.pointer_sized = 2
+			i3 : std.pointer_sized = 3
+			i4 : std.pointer_sized = 4
+			i5 : std.pointer_sized = 5
+			f_count : std.meta.entity = std.types.field(Arr, i1)
+			f_pages : std.meta.entity = std.types.field(Arr, i2)
+			f_pcnt : std.meta.entity = std.types.field(Arr, i3)
+			f_pcap : std.meta.entity = std.types.field(Arr, i4)
+			f_alloc : std.meta.entity = std.types.field(Arr, i5)
+			PageList : type = std.types.field_type(Arr, i2)
+			Tptr : type = std.types.element_type(PageList)
+			ps_ptr : type = std.types.pointer(std.pointer_sized)
+
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			pages : PageList = std.pointers.load_field(arr, f_pages)
+			pcnt : std.pointer_sized = std.pointers.load_field(arr, f_pcnt)
+			alloc : std.fat_pointers.allocator_fn = std.pointers.load_field(arr, f_alloc)
+			i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+			cond : block = {
+				idx : std.pointer_sized = std.pointers.load(i_cell)
+				more : std.u1 = std.integer.is_less(idx, pcnt)
+				_ : _ = std.block_result(more)
+			}
+			body : block = {
+				idx : std.pointer_sized = std.pointers.load(i_cell)
+				pslot : PageList = std.pointers.element_pointer(pages, idx)
+				pbase : Tptr = std.pointers.load(pslot)
+				_ : void = std.fat_pointers.free_with(pbase, alloc)
+				nxt : std.pointer_sized = std.integer.add(idx, one)
+				_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			_ : void = std.fat_pointers.free_with(pages, alloc)
+			nil_c : PageList = std.pointers.null()
+			nil : PageList = std.comptime_to_runtime_if_needed(nil_c)
+			_ : PageList = std.pointers.store_field(arr, f_pages, nil)
+			_ : std.pointer_sized = std.pointers.store_field(arr, f_count, zero)
+			_ : std.pointer_sized = std.pointers.store_field(arr, f_pcnt, zero)
+			_ : std.pointer_sized = std.pointers.store_field(arr, f_pcap, zero)
+			_ : _ = std.return(std.nothing)
+		}
+	}
+}

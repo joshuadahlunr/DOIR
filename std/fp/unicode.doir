@@ -1,0 +1,271 @@
+// Opt-in standalone Unicode scalar classification, case mapping, and display width (`fp.unicode`).
+// Kept strictly separate from `std/fp/string.doir` so ASCII/UTF-8 users never pay for Unicode tables.
+
+export fp : namespace = {
+	export unicode : namespace = {
+		// Returns `1` when `cp` is a valid Unicode scalar value (`0..0x10FFFF` excluding UTF-16 surrogates).
+		export is_valid_scalar : (cp: std.u32) -> std.u1 = {
+			max_c : std.u32 = 0x10FFFF
+			sur_lo_c : std.u32 = 0xD800
+			sur_hi_c : std.u32 = 0xDFFF
+			max_v : std.u32 = std.comptime_to_runtime_if_needed(max_c)
+			sur_lo : std.u32 = std.comptime_to_runtime_if_needed(sur_lo_c)
+			sur_hi : std.u32 = std.comptime_to_runtime_if_needed(sur_hi_c)
+			in_r : std.u1 = std.integer.is_less_equal(cp, max_v)
+			s_ge : std.u1 = std.integer.is_greater_equal(cp, sur_lo)
+			s_le : std.u1 = std.integer.is_less_equal(cp, sur_hi)
+			is_sur : std.u1 = std.logical_and(s_ge, s_le)
+			not_sur : std.u1 = std.logical_not(is_sur)
+			out : std.u1 = std.logical_and(in_r, not_sur)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` when `cp` has the Unicode `White_Space` property.
+		export is_whitespace : (cp: std.u32) -> std.u1 = {
+			c09_c : std.u32 = 0x0009
+			c0D_c : std.u32 = 0x000D
+			c20_c : std.u32 = 0x0020
+			c85_c : std.u32 = 0x0085
+			cA0_c : std.u32 = 0x00A0
+			c1680_c : std.u32 = 0x1680
+			c2000_c : std.u32 = 0x2000
+			c200A_c : std.u32 = 0x200A
+			c2028_c : std.u32 = 0x2028
+			c2029_c : std.u32 = 0x2029
+			c202F_c : std.u32 = 0x202F
+			c205F_c : std.u32 = 0x205F
+			c3000_c : std.u32 = 0x3000
+			c09 : std.u32 = std.comptime_to_runtime_if_needed(c09_c)
+			c0D : std.u32 = std.comptime_to_runtime_if_needed(c0D_c)
+			c20 : std.u32 = std.comptime_to_runtime_if_needed(c20_c)
+			c85 : std.u32 = std.comptime_to_runtime_if_needed(c85_c)
+			cA0 : std.u32 = std.comptime_to_runtime_if_needed(cA0_c)
+			c1680 : std.u32 = std.comptime_to_runtime_if_needed(c1680_c)
+			c2000 : std.u32 = std.comptime_to_runtime_if_needed(c2000_c)
+			c200A : std.u32 = std.comptime_to_runtime_if_needed(c200A_c)
+			c2028 : std.u32 = std.comptime_to_runtime_if_needed(c2028_c)
+			c2029 : std.u32 = std.comptime_to_runtime_if_needed(c2029_c)
+			c202F : std.u32 = std.comptime_to_runtime_if_needed(c202F_c)
+			c205F : std.u32 = std.comptime_to_runtime_if_needed(c205F_c)
+			c3000 : std.u32 = std.comptime_to_runtime_if_needed(c3000_c)
+
+			g1 : std.u1 = std.integer.is_greater_equal(cp, c09)
+			l1 : std.u1 = std.integer.is_less_equal(cp, c0D)
+			r1 : std.u1 = std.logical_and(g1, l1)
+			r2 : std.u1 = std.integer.is_equal(cp, c20)
+			r3 : std.u1 = std.integer.is_equal(cp, c85)
+			r4 : std.u1 = std.integer.is_equal(cp, cA0)
+			r5 : std.u1 = std.integer.is_equal(cp, c1680)
+			g6 : std.u1 = std.integer.is_greater_equal(cp, c2000)
+			l6 : std.u1 = std.integer.is_less_equal(cp, c200A)
+			r6 : std.u1 = std.logical_and(g6, l6)
+			r7 : std.u1 = std.integer.is_equal(cp, c2028)
+			r8 : std.u1 = std.integer.is_equal(cp, c2029)
+			r9 : std.u1 = std.integer.is_equal(cp, c202F)
+			r10 : std.u1 = std.integer.is_equal(cp, c205F)
+			r11 : std.u1 = std.integer.is_equal(cp, c3000)
+
+			a1 : std.u1 = std.logical_or(r1, r2)
+			a2 : std.u1 = std.logical_or(r3, r4)
+			a3 : std.u1 = std.logical_or(r5, r6)
+			a4 : std.u1 = std.logical_or(r7, r8)
+			a5 : std.u1 = std.logical_or(r9, r10)
+			b1 : std.u1 = std.logical_or(a1, a2)
+			b2 : std.u1 = std.logical_or(a3, a4)
+			b3 : std.u1 = std.logical_or(a5, r11)
+			c1 : std.u1 = std.logical_or(b1, b2)
+			out : std.u1 = std.logical_or(c1, b3)
+			_ : _ = std.return(out)
+		}
+
+		// Simple lowercase mapping covering ASCII, Latin-1 Supplement, Greek, and Cyrillic.
+		export to_lower : (cp: std.u32) -> std.u32 = {
+			d32_c : std.u32 = 32
+			d32 : std.u32 = std.comptime_to_runtime_if_needed(d32_c)
+			// ASCII 'A'..'Z'
+			a_lo_c : std.u32 = 0x41
+			a_hi_c : std.u32 = 0x5A
+			a_lo : std.u32 = std.comptime_to_runtime_if_needed(a_lo_c)
+			a_hi : std.u32 = std.comptime_to_runtime_if_needed(a_hi_c)
+			// Latin-1 0xC0..0xD6 and 0xD8..0xDE
+			l1_lo_c : std.u32 = 0xC0
+			l1_hi_c : std.u32 = 0xD6
+			l2_lo_c : std.u32 = 0xD8
+			l2_hi_c : std.u32 = 0xDE
+			l1_lo : std.u32 = std.comptime_to_runtime_if_needed(l1_lo_c)
+			l1_hi : std.u32 = std.comptime_to_runtime_if_needed(l1_hi_c)
+			l2_lo : std.u32 = std.comptime_to_runtime_if_needed(l2_lo_c)
+			l2_hi : std.u32 = std.comptime_to_runtime_if_needed(l2_hi_c)
+			// Greek 0x0391..0x03A1, 0x03A3..0x03AB
+			g1_lo_c : std.u32 = 0x0391
+			g1_hi_c : std.u32 = 0x03A1
+			g2_lo_c : std.u32 = 0x03A3
+			g2_hi_c : std.u32 = 0x03AB
+			g1_lo : std.u32 = std.comptime_to_runtime_if_needed(g1_lo_c)
+			g1_hi : std.u32 = std.comptime_to_runtime_if_needed(g1_hi_c)
+			g2_lo : std.u32 = std.comptime_to_runtime_if_needed(g2_lo_c)
+			g2_hi : std.u32 = std.comptime_to_runtime_if_needed(g2_hi_c)
+			// Cyrillic 0x0410..0x042F
+			cy_lo_c : std.u32 = 0x0410
+			cy_hi_c : std.u32 = 0x042F
+			cy_lo : std.u32 = std.comptime_to_runtime_if_needed(cy_lo_c)
+			cy_hi : std.u32 = std.comptime_to_runtime_if_needed(cy_hi_c)
+
+			a_g : std.u1 = std.integer.is_greater_equal(cp, a_lo)
+			a_l : std.u1 = std.integer.is_less_equal(cp, a_hi)
+			r_a : std.u1 = std.logical_and(a_g, a_l)
+			l1_g : std.u1 = std.integer.is_greater_equal(cp, l1_lo)
+			l1_l : std.u1 = std.integer.is_less_equal(cp, l1_hi)
+			r_l1 : std.u1 = std.logical_and(l1_g, l1_l)
+			l2_g : std.u1 = std.integer.is_greater_equal(cp, l2_lo)
+			l2_l : std.u1 = std.integer.is_less_equal(cp, l2_hi)
+			r_l2 : std.u1 = std.logical_and(l2_g, l2_l)
+			g1_g : std.u1 = std.integer.is_greater_equal(cp, g1_lo)
+			g1_l : std.u1 = std.integer.is_less_equal(cp, g1_hi)
+			r_g1 : std.u1 = std.logical_and(g1_g, g1_l)
+			g2_g : std.u1 = std.integer.is_greater_equal(cp, g2_lo)
+			g2_l : std.u1 = std.integer.is_less_equal(cp, g2_hi)
+			r_g2 : std.u1 = std.logical_and(g2_g, g2_l)
+			cy_g : std.u1 = std.integer.is_greater_equal(cp, cy_lo)
+			cy_l : std.u1 = std.integer.is_less_equal(cp, cy_hi)
+			r_cy : std.u1 = std.logical_and(cy_g, cy_l)
+			m1 : std.u1 = std.logical_or(r_a, r_l1)
+			m2 : std.u1 = std.logical_or(r_l2, r_g1)
+			m3 : std.u1 = std.logical_or(r_g2, r_cy)
+			m12 : std.u1 = std.logical_or(m1, m2)
+			shift : std.u1 = std.logical_or(m12, m3)
+			add_b : block = {
+				v : std.u32 = std.integer.add(cp, d32)
+				_ : _ = std.block_result(v)
+			}
+			keep_b : block = { _ : _ = std.block_result(cp) }
+			out : std.u32 = std.if(shift, add_b, keep_b)
+			_ : _ = std.return(out)
+		}
+
+		// Simple uppercase mapping covering ASCII, Latin-1 Supplement, Greek, and Cyrillic.
+		export to_upper : (cp: std.u32) -> std.u32 = {
+			d32_c : std.u32 = 32
+			d32 : std.u32 = std.comptime_to_runtime_if_needed(d32_c)
+			a_lo_c : std.u32 = 0x61
+			a_hi_c : std.u32 = 0x7A
+			l1_lo_c : std.u32 = 0xE0
+			l1_hi_c : std.u32 = 0xF6
+			l2_lo_c : std.u32 = 0xF8
+			l2_hi_c : std.u32 = 0xFE
+			g1_lo_c : std.u32 = 0x03B1
+			g1_hi_c : std.u32 = 0x03C1
+			g2_lo_c : std.u32 = 0x03C3
+			g2_hi_c : std.u32 = 0x03CB
+			cy_lo_c : std.u32 = 0x0430
+			cy_hi_c : std.u32 = 0x044F
+			a_lo : std.u32 = std.comptime_to_runtime_if_needed(a_lo_c)
+			a_hi : std.u32 = std.comptime_to_runtime_if_needed(a_hi_c)
+			l1_lo : std.u32 = std.comptime_to_runtime_if_needed(l1_lo_c)
+			l1_hi : std.u32 = std.comptime_to_runtime_if_needed(l1_hi_c)
+			l2_lo : std.u32 = std.comptime_to_runtime_if_needed(l2_lo_c)
+			l2_hi : std.u32 = std.comptime_to_runtime_if_needed(l2_hi_c)
+			g1_lo : std.u32 = std.comptime_to_runtime_if_needed(g1_lo_c)
+			g1_hi : std.u32 = std.comptime_to_runtime_if_needed(g1_hi_c)
+			g2_lo : std.u32 = std.comptime_to_runtime_if_needed(g2_lo_c)
+			g2_hi : std.u32 = std.comptime_to_runtime_if_needed(g2_hi_c)
+			cy_lo : std.u32 = std.comptime_to_runtime_if_needed(cy_lo_c)
+			cy_hi : std.u32 = std.comptime_to_runtime_if_needed(cy_hi_c)
+
+			a_g : std.u1 = std.integer.is_greater_equal(cp, a_lo)
+			a_l : std.u1 = std.integer.is_less_equal(cp, a_hi)
+			r_a : std.u1 = std.logical_and(a_g, a_l)
+			l1_g : std.u1 = std.integer.is_greater_equal(cp, l1_lo)
+			l1_l : std.u1 = std.integer.is_less_equal(cp, l1_hi)
+			r_l1 : std.u1 = std.logical_and(l1_g, l1_l)
+			l2_g : std.u1 = std.integer.is_greater_equal(cp, l2_lo)
+			l2_l : std.u1 = std.integer.is_less_equal(cp, l2_hi)
+			r_l2 : std.u1 = std.logical_and(l2_g, l2_l)
+			g1_g : std.u1 = std.integer.is_greater_equal(cp, g1_lo)
+			g1_l : std.u1 = std.integer.is_less_equal(cp, g1_hi)
+			r_g1 : std.u1 = std.logical_and(g1_g, g1_l)
+			g2_g : std.u1 = std.integer.is_greater_equal(cp, g2_lo)
+			g2_l : std.u1 = std.integer.is_less_equal(cp, g2_hi)
+			r_g2 : std.u1 = std.logical_and(g2_g, g2_l)
+			cy_g : std.u1 = std.integer.is_greater_equal(cp, cy_lo)
+			cy_l : std.u1 = std.integer.is_less_equal(cp, cy_hi)
+			r_cy : std.u1 = std.logical_and(cy_g, cy_l)
+			m1 : std.u1 = std.logical_or(r_a, r_l1)
+			m2 : std.u1 = std.logical_or(r_l2, r_g1)
+			m3 : std.u1 = std.logical_or(r_g2, r_cy)
+			m12 : std.u1 = std.logical_or(m1, m2)
+			shift : std.u1 = std.logical_or(m12, m3)
+			sub_b : block = {
+				v : std.u32 = std.integer.subtract(cp, d32)
+				_ : _ = std.block_result(v)
+			}
+			keep_b : block = { _ : _ = std.block_result(cp) }
+			out : std.u32 = std.if(shift, sub_b, keep_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns terminal column display width (`0` control/combining, `2` CJK/Fullwidth/Emoji, `1` default).
+		export display_width : (cp: std.u32) -> std.u8 = {
+			w0_c : std.u8 = 0
+			w1_c : std.u8 = 1
+			w2_c : std.u8 = 2
+			w0 : std.u8 = std.comptime_to_runtime_if_needed(w0_c)
+			w1 : std.u8 = std.comptime_to_runtime_if_needed(w1_c)
+			w2 : std.u8 = std.comptime_to_runtime_if_needed(w2_c)
+
+			c20_c : std.u32 = 0x20
+			c7F_c : std.u32 = 0x7F
+			cA0_c : std.u32 = 0xA0
+			cmb_lo_c : std.u32 = 0x0300
+			cmb_hi_c : std.u32 = 0x036F
+			cjk_lo_c : std.u32 = 0x4E00
+			cjk_hi_c : std.u32 = 0x9FFF
+			fw_lo_c : std.u32 = 0xFF01
+			fw_hi_c : std.u32 = 0xFF60
+			em_lo_c : std.u32 = 0x1F300
+			em_hi_c : std.u32 = 0x1FAFF
+			c20 : std.u32 = std.comptime_to_runtime_if_needed(c20_c)
+			c7F : std.u32 = std.comptime_to_runtime_if_needed(c7F_c)
+			cA0 : std.u32 = std.comptime_to_runtime_if_needed(cA0_c)
+			cmb_lo : std.u32 = std.comptime_to_runtime_if_needed(cmb_lo_c)
+			cmb_hi : std.u32 = std.comptime_to_runtime_if_needed(cmb_hi_c)
+			cjk_lo : std.u32 = std.comptime_to_runtime_if_needed(cjk_lo_c)
+			cjk_hi : std.u32 = std.comptime_to_runtime_if_needed(cjk_hi_c)
+			fw_lo : std.u32 = std.comptime_to_runtime_if_needed(fw_lo_c)
+			fw_hi : std.u32 = std.comptime_to_runtime_if_needed(fw_hi_c)
+			em_lo : std.u32 = std.comptime_to_runtime_if_needed(em_lo_c)
+			em_hi : std.u32 = std.comptime_to_runtime_if_needed(em_hi_c)
+
+			z_1 : std.u1 = std.integer.is_less(cp, c20)
+			z_2a : std.u1 = std.integer.is_greater_equal(cp, c7F)
+			z_2b : std.u1 = std.integer.is_less(cp, cA0)
+			z_2 : std.u1 = std.logical_and(z_2a, z_2b)
+			z_3a : std.u1 = std.integer.is_greater_equal(cp, cmb_lo)
+			z_3b : std.u1 = std.integer.is_less_equal(cp, cmb_hi)
+			z_3 : std.u1 = std.logical_and(z_3a, z_3b)
+			z12 : std.u1 = std.logical_or(z_1, z_2)
+			is_zero : std.u1 = std.logical_or(z12, z_3)
+
+			ret0 : block = { _ : _ = std.block_result(w0) }
+			chk_wide : block = {
+				w_1a : std.u1 = std.integer.is_greater_equal(cp, cjk_lo)
+				w_1b : std.u1 = std.integer.is_less_equal(cp, cjk_hi)
+				w_1 : std.u1 = std.logical_and(w_1a, w_1b)
+				w_2a : std.u1 = std.integer.is_greater_equal(cp, fw_lo)
+				w_2b : std.u1 = std.integer.is_less_equal(cp, fw_hi)
+				w_2 : std.u1 = std.logical_and(w_2a, w_2b)
+				w_3a : std.u1 = std.integer.is_greater_equal(cp, em_lo)
+				w_3b : std.u1 = std.integer.is_less_equal(cp, em_hi)
+				w_3 : std.u1 = std.logical_and(w_3a, w_3b)
+				w12 : std.u1 = std.logical_or(w_1, w_2)
+				is_wide : std.u1 = std.logical_or(w12, w_3)
+				ret2 : block = { _ : _ = std.block_result(w2) }
+				ret1 : block = { _ : _ = std.block_result(w1) }
+				r : std.u8 = std.if(is_wide, ret2, ret1)
+				_ : _ = std.block_result(r)
+			}
+			out : std.u8 = std.if(is_zero, ret0, chk_wide)
+			_ : _ = std.return(out)
+		}
+	}
+}

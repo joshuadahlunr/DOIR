@@ -1,0 +1,111 @@
+// Mizu end-to-end test for aligned `std.stack.push`/`std.stack.restore`, `std.fat_pointers.allocate_on_stack`, and pure `std.for` into `array(T, n)`.
+// expect: u64 = 123,
+
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
+u64_ptr : type = std.types.pointer(std.u64)
+arr_len_c : std.pointer_sized = 4
+u64_arr4 : type = std.types.array(std.u64, arr_len_c)
+u64_arr4_ptr : type = std.types.pointer(u64_arr4)
+
+callee_helper : (a: std.u64, b: std.u64) -> std.u64 = {
+	s : std.u64 = std.integer.add(a, b)
+	_ : _ = std.return(s)
+}
+
+run_all : (bias: std.u64) -> std.u64 = {
+	c24 : std.pointer_sized = 24
+	c64 : std.pointer_sized = 64
+	c63 : std.pointer_sized = 63
+	c0 : std.pointer_sized = 0
+	c1 : std.pointer_sized = 1
+	c3 : std.pointer_sized = 3
+	c10 : std.u64 = 10
+	c20 : std.u64 = 20
+	c0_64 : std.u64 = 0
+	c1_64 : std.u64 = 1
+	c4_64 : std.u64 = 4
+	sz : std.pointer_sized = std.comptime_to_runtime(c24)
+	al : std.pointer_sized = std.comptime_to_runtime(c64)
+	m63 : std.pointer_sized = std.comptime_to_runtime(c63)
+	z_ps : std.pointer_sized = std.comptime_to_runtime(c0)
+	one_ps : std.pointer_sized = std.comptime_to_runtime(c1)
+	three_ps : std.pointer_sized = std.comptime_to_runtime(c3)
+	v10 : std.u64 = std.comptime_to_runtime(c10)
+	v20 : std.u64 = std.comptime_to_runtime(c20)
+	z64 : std.u64 = std.comptime_to_runtime(c0_64)
+	one64 : std.u64 = std.comptime_to_runtime(c1_64)
+	four64 : std.u64 = std.comptime_to_runtime(c4_64)
+
+	// 1. Dynamic stack push (64B aligned) + nested call + restore
+	p : std.byte_pointer = std.stack.push(sz, al)
+	p_u64 : u64_ptr = std.reinterpret_bits(p)
+	_ : std.u64 = std.pointers.store(p_u64, v10)
+	addr : std.pointer_sized = std.reinterpret_bits(p)
+	rem : std.pointer_sized = std.bitwise_and(addr, m63)
+	al_ok : std.u1 = std.integer.is_equal(rem, z_ps)
+	called : std.u64 = callee_helper(v10, v20)
+	stored : std.u64 = std.pointers.load(p_u64)
+	_ : void = std.stack.restore(p)
+
+	// 2. Stack fat pointer
+	fp : u64_ptr = std.fat_pointers.allocate_on_stack(three_ps)
+	f_ok : std.u1 = std.fat_pointers.valid(fp)
+	fn_sz : std.pointer_sized = std.fat_pointers.size(fp)
+	fe1 : u64_ptr = std.pointers.element_pointer(fp, one_ps)
+	_ : std.u64 = std.pointers.store(fe1, v20)
+	fv1 : std.u64 = std.pointers.load(fe1)
+	_ : void = std.fat_pointers.restore_stack(fp)
+
+	// 3. Pure std.for into array(u64, 4): [10, 11, 12, 13] -> arr[0] + arr[3] = 23
+	idx : u64_ptr = std.stack.allocate(std.u64)
+	a_init : block = {
+		_ : std.u64 = std.pointers.store(idx, z64)
+		_ : _ = std.block_result(std.nothing)
+	}
+	a_cond : block = {
+		i : std.u64 = std.pointers.load(idx)
+		ok : std.u1 = std.integer.is_less(i, four64)
+		_ : _ = std.block_result(ok)
+	}
+	a_step : block = {
+		i : std.u64 = std.pointers.load(idx)
+		ni : std.u64 = std.integer.add(i, one64)
+		_ : std.u64 = std.pointers.store(idx, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	a_body : block = {
+		i : std.u64 = std.pointers.load(idx)
+		v : std.u64 = std.integer.add(i, v10)
+		_ : _ = std.block_result(v)
+	}
+	arr : u64_arr4 = std.for(a_init, a_cond, a_step, a_body)
+	slot : u64_arr4_ptr = std.stack.allocate(u64_arr4)
+	_ : u64_arr4 = std.pointers.store(slot, arr)
+	base : u64_ptr = std.reinterpret_bits(slot)
+	e0 : u64_ptr = std.pointers.element_pointer(base, z_ps)
+	e3 : u64_ptr = std.pointers.element_pointer(base, three_ps)
+	v0 : std.u64 = std.pointers.load(e0)
+	v3 : std.u64 = std.pointers.load(e3)
+
+	both_ok : std.u1 = std.logical_and(al_ok, f_ok)
+	// Expected: called(30) + stored(10) + fv1(20) + fn_sz(3) + v0(10) + v3(13) + 37 = 123
+	c37 : std.u64 = 37
+	v37 : std.u64 = std.comptime_to_runtime(c37)
+	s1 : std.u64 = std.integer.add(called, stored)
+	s2 : std.u64 = std.integer.add(s1, fv1)
+	s3 : std.u64 = std.integer.add(s2, fn_sz)
+	s4 : std.u64 = std.integer.add(s3, v0)
+	s5 : std.u64 = std.integer.add(s4, v3)
+	s6 : std.u64 = std.integer.add(s5, v37)
+	total : std.u64 = std.integer.add(s6, bias)
+	ok_b : block = { _ : _ = std.block_result(total) ; }
+	bad_b : block = { _ : _ = std.block_result(z64) ; }
+	out : std.u64 = std.if(both_ok, ok_b, bad_b)
+	_ : _ = std.return(out)
+}
+
+seed_c : std.u64 = 0
+seed : std.u64 = std.comptime_to_runtime(seed_c)
+res : std.u64 = run_all(seed)
+_ : void = mizu.debug_print(res)
+_ : _ = std.halt()

@@ -196,7 +196,10 @@ version(unittest) {
 				assert(span == fp.string.slice(text)[record.spanStart .. record.spanEnd], "span == fp.string.slice(text)[record.spanStart .. record....");
 				if (auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, entity)) {
 					const spelled = doir.core.strings.text(strings, name.value);
-					assert(span[0 .. spelled.length] == spelled || span[0 .. 7] == "export ", "span[0 .. spelled.length] == spelled || span[0 .. 7] == \"...");
+					immutable matches = (span.length >= spelled.length && span[0 .. spelled.length] == spelled)
+						|| (span.length >= 7 && span[0 .. 7] == "export ")
+						|| (span.length >= 9 && span[0 .. 9] == "internal ");
+					assert(matches, "declaration span starts with its name or visibility modifier");
 				}
 			} else if (ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(store, entity)) {
 				assert(span[0] == '(', "function type span starts with '('");

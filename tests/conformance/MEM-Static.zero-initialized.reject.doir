@@ -7,5 +7,5 @@ read_slot : () -> std.u8 = {
 got : std.u8 = read_slot()
 zero : std.u8 = 0
 nonzero : std.u1 = std.is_not_equal(got, zero)
-message : std.c_string = "MEM-Static: the slot is zero-initialized, so this assertion fails"
+message : std.null_terminated_string = "MEM-Static: the slot is zero-initialized, so this assertion fails"
 _ : void = std.diagnostics.assert(nonzero, message)

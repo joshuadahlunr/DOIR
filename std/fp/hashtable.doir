@@ -1,0 +1,654 @@
+// Opt-in open-addressing hash table (`fp.hashtable`) built on `std.fat_pointers` and `fp.lifecycle`.
+// Uses reflection-driven `fp.lifecycle.content_hash` and `fp.lifecycle.equal` automatically for any POD key type.
+
+lc_path : std.null_terminated_string = "lifecycle.doir"
+_ : std.pointer_sized = std.import(lc_path)
+lc_mod : alias = fp.lifecycle
+
+export fp : namespace = {
+	export hashtable : namespace = {
+		// Slot states: `0` = empty, `1` = occupied, `2` = tombstone.
+		internal st_empty : std.u8 = 0
+		internal st_used : std.u8 = 1
+		internal st_tomb : std.u8 = 2
+
+		// Memoized entry slot type for `hash_table(K, V)`.
+		pair_type_t : type = (K: type, V: type) -> type
+		_ : type = std.types.always_comptime(pair_type_t)
+		export entry : pair_type_t = {
+			res : type = {
+				key : K
+				value : V
+				state : std.u8
+			}
+			_ : _ = std.return(res)
+		}
+
+		// Memoized open-addressing hash table type parameterized by key type `K` and value type `V`.
+		export hash_table : pair_type_t = {
+			Ent : type = entry(K, V)
+			EntPtr : type = std.types.pointer(Ent)
+			res : type = {
+				entries : EntPtr
+				capacity : std.pointer_sized
+				count : std.pointer_sized
+				tombstones : std.pointer_sized
+				allocator : std.fat_pointers.allocator_fn
+			}
+			_ : _ = std.return(res)
+		}
+
+		// Rounds `n` up to a power of two >= 16.
+		internal next_pow2 : (n: std.pointer_sized) -> std.pointer_sized = {
+			c16_c : std.pointer_sized = 16
+			c1_c : std.pointer_sized = 1
+			c16 : std.pointer_sized = std.comptime_to_runtime_if_needed(c16_c)
+			c1 : std.pointer_sized = std.comptime_to_runtime_if_needed(c1_c)
+			ps_ptr : type = std.types.pointer(std.pointer_sized)
+			p_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(p_cell, c16)
+			cond : block = {
+				cur : std.pointer_sized = std.pointers.load(p_cell)
+				less : std.u1 = std.integer.is_less(cur, n)
+				_ : _ = std.block_result(less)
+			}
+			body : block = {
+				cur : std.pointer_sized = std.pointers.load(p_cell)
+				nxt : std.pointer_sized = std.shift_left(cur, c1)
+				_ : std.pointer_sized = std.pointers.store(p_cell, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : std.pointer_sized = std.pointers.load(p_cell)
+			_ : _ = std.return(out)
+		}
+
+		// Initializes `count` entries at `entries` to `st_empty`.
+		internal clear_entries : (Tent_ptr: deduced type, entries: Tent_ptr, count: std.pointer_sized) -> void = {
+			Ent : type = std.types.element_type(Tent_ptr)
+			i2 : std.pointer_sized = 2
+			f_state : std.meta.entity = std.types.field(Ent, i2)
+			ps_ptr : type = std.types.pointer(std.pointer_sized)
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			emp : std.u8 = std.comptime_to_runtime_if_needed(st_empty)
+			i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+			cond : block = {
+				idx : std.pointer_sized = std.pointers.load(i_cell)
+				more : std.u1 = std.integer.is_less(idx, count)
+				_ : _ = std.block_result(more)
+			}
+			body : block = {
+				idx : std.pointer_sized = std.pointers.load(i_cell)
+				slot : Tent_ptr = std.pointers.element_pointer(entries, idx)
+				_ : std.u8 = std.pointers.store_field(slot, f_state, emp)
+				nxt : std.pointer_sized = std.integer.add(idx, one)
+				_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Creates an empty `hash_table(K, V)` with initial capacity >= `initial_cap` and pluggable allocator `alloc` (type deduced from destination).
+		export create_with : (Tret: deduced type, initial_cap: std.pointer_sized, alloc: std.fat_pointers.allocator_fn) -> Tret = {
+			i0 : std.pointer_sized = 0
+			EntPtr : type = std.types.field_type(Tret, i0)
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			cap : std.pointer_sized = next_pow2(initial_cap)
+			buf : EntPtr = std.fat_pointers.allocate_with(cap, alloc)
+			failed : std.u1 = std.pointers.is_null(buf)
+			fail_b : block = {
+				out : Tret = Tret(buf, zero, zero, zero, alloc)
+				_ : _ = std.block_result(out)
+			}
+			ok_b : block = {
+				_ : void = clear_entries(buf, cap)
+				tag : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.pointer_type.hash_table)
+				_ : void = std.fat_pointers.set_kind(buf, tag)
+				out : Tret = Tret(buf, cap, zero, zero, alloc)
+				_ : _ = std.block_result(out)
+			}
+			res : Tret = std.if(failed, fail_b, ok_b)
+			_ : _ = std.return(res)
+		}
+
+		// Creates an empty `hash_table(K, V)` with default capacity 16 using `std.fat_pointers.default_allocator`.
+		export create : (Tret: deduced type) -> Tret = {
+			c16_c : std.pointer_sized = 16
+			cap_rt : std.pointer_sized = std.comptime_to_runtime_if_needed(c16_c)
+			def_c : std.fat_pointers.allocator_fn = std.functions.address(std.fat_pointers.default_allocator)
+			def : std.fat_pointers.allocator_fn = std.comptime_to_runtime_if_needed(def_c)
+			out : Tret = create_with(cap_rt, def)
+			_ : _ = std.return(out)
+		}
+
+		// Creates an empty `hash_table(K, V)` with initial capacity >= `initial_cap` using `std.fat_pointers.default_allocator`.
+		export create_sized : (Tret: deduced type, initial_cap: std.pointer_sized) -> Tret = {
+			def_c : std.fat_pointers.allocator_fn = std.functions.address(std.fat_pointers.default_allocator)
+			def : std.fat_pointers.allocator_fn = std.comptime_to_runtime_if_needed(def_c)
+			out : Tret = create_with(initial_cap, def)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the number of live entries in `*tab`.
+		export size : (Ttab_ptr: deduced type, tab: Ttab_ptr) -> std.pointer_sized = {
+			Tab : type = std.types.element_type(Ttab_ptr)
+			i2 : std.pointer_sized = 2
+			f_cnt : std.meta.entity = std.types.field(Tab, i2)
+			out : std.pointer_sized = std.pointers.load_field(tab, f_cnt)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the slot capacity of `*tab`.
+		export capacity : (Ttab_ptr: deduced type, tab: Ttab_ptr) -> std.pointer_sized = {
+			Tab : type = std.types.element_type(Ttab_ptr)
+			i1 : std.pointer_sized = 1
+			f_cap : std.meta.entity = std.types.field(Tab, i1)
+			out : std.pointer_sized = std.pointers.load_field(tab, f_cap)
+			_ : _ = std.return(out)
+		}
+
+		// Probes `*tab` for `*key_ptr`, returning the slot index or `std.fat_pointers.not_found`.
+		internal find_slot : (Ttab_ptr: deduced type, Tk_ptr: deduced type, tab: Ttab_ptr, key_ptr: Tk_ptr) -> std.pointer_sized = {
+			Tab : type = std.types.element_type(Ttab_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			i2 : std.pointer_sized = 2
+			f_ent : std.meta.entity = std.types.field(Tab, i0)
+			f_cap : std.meta.entity = std.types.field(Tab, i1)
+			EntPtr : type = std.types.field_type(Tab, i0)
+			Ent : type = std.types.element_type(EntPtr)
+			fe_key : std.meta.entity = std.types.field(Ent, i0)
+			fe_st : std.meta.entity = std.types.field(Ent, i2)
+
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.not_found)
+			emp : std.u8 = std.comptime_to_runtime_if_needed(st_empty)
+			used : std.u8 = std.comptime_to_runtime_if_needed(st_used)
+			t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+			f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+
+			cap : std.pointer_sized = std.pointers.load_field(tab, f_cap)
+			is_zero : std.u1 = std.integer.is_equal(cap, zero)
+			empty_b : block = { _ : _ = std.block_result(nf) }
+			probe_b : block = {
+				ps_ptr : type = std.types.pointer(std.pointer_sized)
+				u1_ptr : type = std.types.pointer(std.u1)
+				entries : EntPtr = std.pointers.load_field(tab, f_ent)
+				mask : std.pointer_sized = std.integer.subtract(cap, one)
+				h64 : std.u64 = lc_mod.content_hash(key_ptr)
+				h_ps : std.pointer_sized = std.numbers.truncate(h64)
+				start : std.pointer_sized = std.bitwise_and(h_ps, mask)
+
+				step_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				res_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				go_c : u1_ptr = std.stack.allocate(std.u1)
+				_ : std.pointer_sized = std.pointers.store(step_c, zero)
+				_ : std.pointer_sized = std.pointers.store(res_c, nf)
+				_ : std.u1 = std.pointers.store(go_c, t_rt)
+
+				cond : block = {
+					go : std.u1 = std.pointers.load(go_c)
+					step : std.pointer_sized = std.pointers.load(step_c)
+					in_b : std.u1 = std.integer.is_less(step, cap)
+					more : std.u1 = std.logical_and(go, in_b)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					step : std.pointer_sized = std.pointers.load(step_c)
+					raw_idx : std.pointer_sized = std.integer.add(start, step)
+					idx : std.pointer_sized = std.bitwise_and(raw_idx, mask)
+					slot : EntPtr = std.pointers.element_pointer(entries, idx)
+					st : std.u8 = std.pointers.load_field(slot, fe_st)
+					is_emp : std.u1 = std.integer.is_equal(st, emp)
+					stop_b : block = {
+						_ : std.u1 = std.pointers.store(go_c, f_rt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					chk_used : block = {
+						is_u : std.u1 = std.integer.is_equal(st, used)
+						cmp_b : block = {
+							sk : Tk_ptr = std.types.field_pointer(slot, fe_key)
+							eq : std.u1 = lc_mod.equal(sk, key_ptr)
+							hit_b : block = {
+								_ : std.pointer_sized = std.pointers.store(res_c, idx)
+								_ : std.u1 = std.pointers.store(go_c, f_rt)
+								_ : _ = std.block_result(std.nothing)
+							}
+							miss_b : block = { _ : _ = std.block_result(std.nothing) }
+							_ : void = std.if(eq, hit_b, miss_b)
+							_ : _ = std.block_result(std.nothing)
+						}
+						skip_b : block = { _ : _ = std.block_result(std.nothing) }
+						_ : void = std.if(is_u, cmp_b, skip_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_emp, stop_b, chk_used)
+					nxt : std.pointer_sized = std.integer.add(step, one)
+					_ : std.pointer_sized = std.pointers.store(step_c, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				r : std.pointer_sized = std.pointers.load(res_c)
+				_ : _ = std.block_result(r)
+			}
+			out : std.pointer_sized = std.if(is_zero, empty_b, probe_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns a pointer to the stored value for `*key_ptr`, or null if absent.
+		export find : (Tret: deduced type, Ttab_ptr: deduced type, Tk_ptr: deduced type, tab: Ttab_ptr, key_ptr: Tk_ptr) -> Tret = {
+			Tab : type = std.types.element_type(Ttab_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			f_ent : std.meta.entity = std.types.field(Tab, i0)
+			EntPtr : type = std.types.field_type(Tab, i0)
+			Ent : type = std.types.element_type(EntPtr)
+			fe_val : std.meta.entity = std.types.field(Ent, i1)
+
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.not_found)
+			nil_c : Tret = std.pointers.null()
+			nil : Tret = std.comptime_to_runtime_if_needed(nil_c)
+			pos : std.pointer_sized = find_slot(tab, key_ptr)
+			missing : std.u1 = std.integer.is_equal(pos, nf)
+			miss_b : block = { _ : _ = std.block_result(nil) }
+			hit_b : block = {
+				entries : EntPtr = std.pointers.load_field(tab, f_ent)
+				slot : EntPtr = std.pointers.element_pointer(entries, pos)
+				vp : Tret = std.types.field_pointer(slot, fe_val)
+				_ : _ = std.block_result(vp)
+			}
+			out : Tret = std.if(missing, miss_b, hit_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` when `*key_ptr` is present in `*tab`.
+		export contains : (Ttab_ptr: deduced type, Tk_ptr: deduced type, tab: Ttab_ptr, key_ptr: Tk_ptr) -> std.u1 = {
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.not_found)
+			pos : std.pointer_sized = find_slot(tab, key_ptr)
+			out : std.u1 = std.integer.is_not_equal(pos, nf)
+			_ : _ = std.return(out)
+		}
+
+		// Rehashes `*tab` into a fresh power-of-two table of `new_cap` slots; returns `1` on success, `0` on refusal.
+		internal rehash : (Ttab_ptr: deduced type, tab: Ttab_ptr, new_cap: std.pointer_sized) -> std.u1 = {
+			Tab : type = std.types.element_type(Ttab_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			i2 : std.pointer_sized = 2
+			i3 : std.pointer_sized = 3
+			i4 : std.pointer_sized = 4
+			f_ent : std.meta.entity = std.types.field(Tab, i0)
+			f_cap : std.meta.entity = std.types.field(Tab, i1)
+			f_cnt : std.meta.entity = std.types.field(Tab, i2)
+			f_tomb : std.meta.entity = std.types.field(Tab, i3)
+			f_alloc : std.meta.entity = std.types.field(Tab, i4)
+			EntPtr : type = std.types.field_type(Tab, i0)
+			Ent : type = std.types.element_type(EntPtr)
+			fe_key : std.meta.entity = std.types.field(Ent, i0)
+			fe_val : std.meta.entity = std.types.field(Ent, i1)
+			fe_st : std.meta.entity = std.types.field(Ent, i2)
+			K : type = std.types.field_type(Ent, i0)
+			V : type = std.types.field_type(Ent, i1)
+			Kptr : type = std.types.pointer(K)
+			ps_ptr : type = std.types.pointer(std.pointer_sized)
+
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			used : std.u8 = std.comptime_to_runtime_if_needed(st_used)
+			emp : std.u8 = std.comptime_to_runtime_if_needed(st_empty)
+			t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+			f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+
+			alloc : std.fat_pointers.allocator_fn = std.pointers.load_field(tab, f_alloc)
+			new_ent : EntPtr = std.fat_pointers.allocate_with(new_cap, alloc)
+			bad : std.u1 = std.pointers.is_null(new_ent)
+			fail_b : block = { _ : _ = std.block_result(f_rt) }
+			move_b : block = {
+				_ : void = clear_entries(new_ent, new_cap)
+				tag : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.pointer_type.hash_table)
+				_ : void = std.fat_pointers.set_kind(new_ent, tag)
+				old_ent : EntPtr = std.pointers.load_field(tab, f_ent)
+				old_cap : std.pointer_sized = std.pointers.load_field(tab, f_cap)
+				mask : std.pointer_sized = std.integer.subtract(new_cap, one)
+
+				i_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(i_c, zero)
+				cond : block = {
+					idx : std.pointer_sized = std.pointers.load(i_c)
+					more : std.u1 = std.integer.is_less(idx, old_cap)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					idx : std.pointer_sized = std.pointers.load(i_c)
+					oslot : EntPtr = std.pointers.element_pointer(old_ent, idx)
+					st : std.u8 = std.pointers.load_field(oslot, fe_st)
+					is_u : std.u1 = std.integer.is_equal(st, used)
+					copy_b : block = {
+						kp : Kptr = std.types.field_pointer(oslot, fe_key)
+						h64 : std.u64 = lc_mod.content_hash(kp)
+						h_ps : std.pointer_sized = std.numbers.truncate(h64)
+						pos_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+						start : std.pointer_sized = std.bitwise_and(h_ps, mask)
+						_ : std.pointer_sized = std.pointers.store(pos_c, start)
+						pcond : block = {
+							p : std.pointer_sized = std.pointers.load(pos_c)
+							ns : EntPtr = std.pointers.element_pointer(new_ent, p)
+							nst : std.u8 = std.pointers.load_field(ns, fe_st)
+							busy : std.u1 = std.integer.is_not_equal(nst, emp)
+							_ : _ = std.block_result(busy)
+						}
+						pbody : block = {
+							p : std.pointer_sized = std.pointers.load(pos_c)
+							p1 : std.pointer_sized = std.integer.add(p, one)
+							np : std.pointer_sized = std.bitwise_and(p1, mask)
+							_ : std.pointer_sized = std.pointers.store(pos_c, np)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.while(pcond, pbody)
+						dst_idx : std.pointer_sized = std.pointers.load(pos_c)
+						dst : EntPtr = std.pointers.element_pointer(new_ent, dst_idx)
+						kv : K = std.pointers.load_field(oslot, fe_key)
+						vv : V = std.pointers.load_field(oslot, fe_val)
+						_ : K = std.pointers.store_field(dst, fe_key, kv)
+						_ : V = std.pointers.store_field(dst, fe_val, vv)
+						_ : std.u8 = std.pointers.store_field(dst, fe_st, used)
+						_ : _ = std.block_result(std.nothing)
+					}
+					skip_b : block = { _ : _ = std.block_result(std.nothing) }
+					_ : void = std.if(is_u, copy_b, skip_b)
+					nxt : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_c, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				_ : void = std.fat_pointers.free_with(old_ent, alloc)
+				_ : EntPtr = std.pointers.store_field(tab, f_ent, new_ent)
+				_ : std.pointer_sized = std.pointers.store_field(tab, f_cap, new_cap)
+				_ : std.pointer_sized = std.pointers.store_field(tab, f_tomb, zero)
+				_ : _ = std.block_result(t_rt)
+			}
+			out : std.u1 = std.if(bad, fail_b, move_b)
+			_ : _ = std.return(out)
+		}
+
+		// Inserts or updates `(*key_ptr -> *val_ptr)` in `*tab`, growing at > 70% load; returns `1` on success, `0` on refusal.
+		export insert : (Ttab_ptr: deduced type, Tk_ptr: deduced type, Tv_ptr: deduced type, tab: Ttab_ptr, key_ptr: Tk_ptr, val_ptr: Tv_ptr) -> std.u1 = {
+			Tab : type = std.types.element_type(Ttab_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			i2 : std.pointer_sized = 2
+			i3 : std.pointer_sized = 3
+			f_ent : std.meta.entity = std.types.field(Tab, i0)
+			f_cap : std.meta.entity = std.types.field(Tab, i1)
+			f_cnt : std.meta.entity = std.types.field(Tab, i2)
+			f_tomb : std.meta.entity = std.types.field(Tab, i3)
+			EntPtr : type = std.types.field_type(Tab, i0)
+			Ent : type = std.types.element_type(EntPtr)
+			fe_key : std.meta.entity = std.types.field(Ent, i0)
+			fe_val : std.meta.entity = std.types.field(Ent, i1)
+			fe_st : std.meta.entity = std.types.field(Ent, i2)
+			K : type = std.types.field_type(Ent, i0)
+			V : type = std.types.field_type(Ent, i1)
+			ps_ptr : type = std.types.pointer(std.pointer_sized)
+			u1_ptr : type = std.types.pointer(std.u1)
+
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			two_c : std.pointer_sized = 2
+			seven_c : std.pointer_sized = 7
+			ten_c : std.pointer_sized = 10
+			c16_c : std.pointer_sized = 16
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			two : std.pointer_sized = std.comptime_to_runtime_if_needed(two_c)
+			seven : std.pointer_sized = std.comptime_to_runtime_if_needed(seven_c)
+			ten : std.pointer_sized = std.comptime_to_runtime_if_needed(ten_c)
+			c16 : std.pointer_sized = std.comptime_to_runtime_if_needed(c16_c)
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.not_found)
+			emp : std.u8 = std.comptime_to_runtime_if_needed(st_empty)
+			used : std.u8 = std.comptime_to_runtime_if_needed(st_used)
+			tomb : std.u8 = std.comptime_to_runtime_if_needed(st_tomb)
+			t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+			f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+
+			cap0 : std.pointer_sized = std.pointers.load_field(tab, f_cap)
+			cnt0 : std.pointer_sized = std.pointers.load_field(tab, f_cnt)
+			tmb0 : std.pointer_sized = std.pointers.load_field(tab, f_tomb)
+			occ0 : std.pointer_sized = std.integer.add(cnt0, tmb0)
+			occ1 : std.pointer_sized = std.integer.add(occ0, one)
+			lhs : std.pointer_sized = std.integer.multiply(occ1, ten)
+			rhs : std.pointer_sized = std.integer.multiply(cap0, seven)
+			no_cap : std.u1 = std.integer.is_equal(cap0, zero)
+			over : std.u1 = std.integer.is_greater(lhs, rhs)
+			need_grow : std.u1 = std.logical_or(no_cap, over)
+
+			ok_b : block = { _ : _ = std.block_result(t_rt) }
+			fail_b : block = { _ : _ = std.block_result(f_rt) }
+			grow_b : block = {
+				dbl : std.pointer_sized = std.integer.multiply(cap0, two)
+				ncap : std.pointer_sized = std.integer.maximum(dbl, c16)
+				ok_r : std.u1 = rehash(tab, ncap)
+				_ : _ = std.block_result(ok_r)
+			}
+			ready : std.u1 = std.if(need_grow, grow_b, ok_b)
+
+			do_ins : block = {
+				entries : EntPtr = std.pointers.load_field(tab, f_ent)
+				cap : std.pointer_sized = std.pointers.load_field(tab, f_cap)
+				mask : std.pointer_sized = std.integer.subtract(cap, one)
+				h64 : std.u64 = lc_mod.content_hash(key_ptr)
+				h_ps : std.pointer_sized = std.numbers.truncate(h64)
+				start : std.pointer_sized = std.bitwise_and(h_ps, mask)
+
+				step_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				tomb_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				dst_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				upd_c : u1_ptr = std.stack.allocate(std.u1)
+				go_c : u1_ptr = std.stack.allocate(std.u1)
+				_ : std.pointer_sized = std.pointers.store(step_c, zero)
+				_ : std.pointer_sized = std.pointers.store(tomb_c, nf)
+				_ : std.pointer_sized = std.pointers.store(dst_c, nf)
+				_ : std.u1 = std.pointers.store(upd_c, f_rt)
+				_ : std.u1 = std.pointers.store(go_c, t_rt)
+
+				cond : block = {
+					go : std.u1 = std.pointers.load(go_c)
+					step : std.pointer_sized = std.pointers.load(step_c)
+					in_b : std.u1 = std.integer.is_less(step, cap)
+					more : std.u1 = std.logical_and(go, in_b)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					step : std.pointer_sized = std.pointers.load(step_c)
+					raw_idx : std.pointer_sized = std.integer.add(start, step)
+					idx : std.pointer_sized = std.bitwise_and(raw_idx, mask)
+					slot : EntPtr = std.pointers.element_pointer(entries, idx)
+					st : std.u8 = std.pointers.load_field(slot, fe_st)
+					is_emp : std.u1 = std.integer.is_equal(st, emp)
+					emp_b : block = {
+						ft : std.pointer_sized = std.pointers.load(tomb_c)
+						has_t : std.u1 = std.integer.is_not_equal(ft, nf)
+						use_t : block = {
+							_ : std.pointer_sized = std.pointers.store(dst_c, ft)
+							_ : _ = std.block_result(std.nothing)
+						}
+						use_e : block = {
+							_ : std.pointer_sized = std.pointers.store(dst_c, idx)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(has_t, use_t, use_e)
+						_ : std.u1 = std.pointers.store(go_c, f_rt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					nemp_b : block = {
+						is_tmb : std.u1 = std.integer.is_equal(st, tomb)
+						tmb_b : block = {
+							ft : std.pointer_sized = std.pointers.load(tomb_c)
+							no_t : std.u1 = std.integer.is_equal(ft, nf)
+							rec_t : block = {
+								_ : std.pointer_sized = std.pointers.store(tomb_c, idx)
+								_ : _ = std.block_result(std.nothing)
+							}
+							skip_t : block = { _ : _ = std.block_result(std.nothing) }
+							_ : void = std.if(no_t, rec_t, skip_t)
+							_ : _ = std.block_result(std.nothing)
+						}
+						used_b : block = {
+							sk : Tk_ptr = std.types.field_pointer(slot, fe_key)
+							eq : std.u1 = lc_mod.equal(sk, key_ptr)
+							hit_b : block = {
+								_ : std.pointer_sized = std.pointers.store(dst_c, idx)
+								_ : std.u1 = std.pointers.store(upd_c, t_rt)
+								_ : std.u1 = std.pointers.store(go_c, f_rt)
+								_ : _ = std.block_result(std.nothing)
+							}
+							miss_b : block = { _ : _ = std.block_result(std.nothing) }
+							_ : void = std.if(eq, hit_b, miss_b)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(is_tmb, tmb_b, used_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_emp, emp_b, nemp_b)
+					nxt : std.pointer_sized = std.integer.add(step, one)
+					_ : std.pointer_sized = std.pointers.store(step_c, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+
+				dst_idx : std.pointer_sized = std.pointers.load(dst_c)
+				slot : EntPtr = std.pointers.element_pointer(entries, dst_idx)
+				kv : K = std.pointers.load(key_ptr)
+				vv : V = std.pointers.load(val_ptr)
+				is_upd : std.u1 = std.pointers.load(upd_c)
+				upd_b : block = {
+					_ : V = std.pointers.store_field(slot, fe_val, vv)
+					_ : _ = std.block_result(std.nothing)
+				}
+				new_b : block = {
+					prev_st : std.u8 = std.pointers.load_field(slot, fe_st)
+					was_tmb : std.u1 = std.integer.is_equal(prev_st, tomb)
+					dec_t : block = {
+						cur_t : std.pointer_sized = std.pointers.load_field(tab, f_tomb)
+						nt : std.pointer_sized = std.integer.subtract(cur_t, one)
+						_ : std.pointer_sized = std.pointers.store_field(tab, f_tomb, nt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					nop_t : block = { _ : _ = std.block_result(std.nothing) }
+					_ : void = std.if(was_tmb, dec_t, nop_t)
+					_ : K = std.pointers.store_field(slot, fe_key, kv)
+					_ : V = std.pointers.store_field(slot, fe_val, vv)
+					_ : std.u8 = std.pointers.store_field(slot, fe_st, used)
+					cur_c : std.pointer_sized = std.pointers.load_field(tab, f_cnt)
+					nc : std.pointer_sized = std.integer.add(cur_c, one)
+					_ : std.pointer_sized = std.pointers.store_field(tab, f_cnt, nc)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_upd, upd_b, new_b)
+				_ : _ = std.block_result(t_rt)
+			}
+			out : std.u1 = std.if(ready, do_ins, fail_b)
+			_ : _ = std.return(out)
+		}
+
+		// Removes `*key_ptr` from `*tab` if present, returning `1` if removed or `0` if absent.
+		export remove : (Ttab_ptr: deduced type, Tk_ptr: deduced type, tab: Ttab_ptr, key_ptr: Tk_ptr) -> std.u1 = {
+			Tab : type = std.types.element_type(Ttab_ptr)
+			i0 : std.pointer_sized = 0
+			i2 : std.pointer_sized = 2
+			i3 : std.pointer_sized = 3
+			f_ent : std.meta.entity = std.types.field(Tab, i0)
+			f_cnt : std.meta.entity = std.types.field(Tab, i2)
+			f_tomb : std.meta.entity = std.types.field(Tab, i3)
+			EntPtr : type = std.types.field_type(Tab, i0)
+			Ent : type = std.types.element_type(EntPtr)
+			fe_st : std.meta.entity = std.types.field(Ent, i2)
+
+			one_c : std.pointer_sized = 1
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.not_found)
+			tomb : std.u8 = std.comptime_to_runtime_if_needed(st_tomb)
+			t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+			f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+
+			pos : std.pointer_sized = find_slot(tab, key_ptr)
+			missing : std.u1 = std.integer.is_equal(pos, nf)
+			miss_b : block = { _ : _ = std.block_result(f_rt) }
+			rm_b : block = {
+				entries : EntPtr = std.pointers.load_field(tab, f_ent)
+				slot : EntPtr = std.pointers.element_pointer(entries, pos)
+				_ : std.u8 = std.pointers.store_field(slot, fe_st, tomb)
+				cnt : std.pointer_sized = std.pointers.load_field(tab, f_cnt)
+				ncnt : std.pointer_sized = std.integer.subtract(cnt, one)
+				tmb : std.pointer_sized = std.pointers.load_field(tab, f_tomb)
+				ntmb : std.pointer_sized = std.integer.add(tmb, one)
+				_ : std.pointer_sized = std.pointers.store_field(tab, f_cnt, ncnt)
+				_ : std.pointer_sized = std.pointers.store_field(tab, f_tomb, ntmb)
+				_ : _ = std.block_result(t_rt)
+			}
+			out : std.u1 = std.if(missing, miss_b, rm_b)
+			_ : _ = std.return(out)
+		}
+
+		// Removes all entries from `*tab` without freeing its backing allocation.
+		export clear : (Ttab_ptr: deduced type, tab: Ttab_ptr) -> void = {
+			Tab : type = std.types.element_type(Ttab_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			i2 : std.pointer_sized = 2
+			i3 : std.pointer_sized = 3
+			f_ent : std.meta.entity = std.types.field(Tab, i0)
+			f_cap : std.meta.entity = std.types.field(Tab, i1)
+			f_cnt : std.meta.entity = std.types.field(Tab, i2)
+			f_tomb : std.meta.entity = std.types.field(Tab, i3)
+			EntPtr : type = std.types.field_type(Tab, i0)
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			entries : EntPtr = std.pointers.load_field(tab, f_ent)
+			cap : std.pointer_sized = std.pointers.load_field(tab, f_cap)
+			_ : void = clear_entries(entries, cap)
+			_ : std.pointer_sized = std.pointers.store_field(tab, f_cnt, zero)
+			_ : std.pointer_sized = std.pointers.store_field(tab, f_tomb, zero)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Frees `*tab`'s backing array via its allocator and resets `*tab` to empty.
+		export free : (Ttab_ptr: deduced type, tab: Ttab_ptr) -> void = {
+			Tab : type = std.types.element_type(Ttab_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			i2 : std.pointer_sized = 2
+			i3 : std.pointer_sized = 3
+			i4 : std.pointer_sized = 4
+			f_ent : std.meta.entity = std.types.field(Tab, i0)
+			f_cap : std.meta.entity = std.types.field(Tab, i1)
+			f_cnt : std.meta.entity = std.types.field(Tab, i2)
+			f_tomb : std.meta.entity = std.types.field(Tab, i3)
+			f_alloc : std.meta.entity = std.types.field(Tab, i4)
+			EntPtr : type = std.types.field_type(Tab, i0)
+			entries : EntPtr = std.pointers.load_field(tab, f_ent)
+			alloc : std.fat_pointers.allocator_fn = std.pointers.load_field(tab, f_alloc)
+			_ : void = std.fat_pointers.free_with(entries, alloc)
+			nil_c : EntPtr = std.pointers.null()
+			nil : EntPtr = std.comptime_to_runtime_if_needed(nil_c)
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			_ : EntPtr = std.pointers.store_field(tab, f_ent, nil)
+			_ : std.pointer_sized = std.pointers.store_field(tab, f_cap, zero)
+			_ : std.pointer_sized = std.pointers.store_field(tab, f_cnt, zero)
+			_ : std.pointer_sized = std.pointers.store_field(tab, f_tomb, zero)
+			_ : _ = std.return(std.nothing)
+		}
+	}
+}

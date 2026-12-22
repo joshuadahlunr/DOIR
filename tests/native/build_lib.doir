@@ -1,17 +1,17 @@
 // Native library fixture exercising `O-Visibility`, `O-Linker`, `.init_array`/`.fini_array`, COMDAT, and symbol versioning.
 
-u64_ptr : type = std.types.pointer(std.numbers.u64)
+u64_ptr : type = std.types.pointer(std.u64)
 
-ctor_flag : u64_ptr = std.static.allocate(std.numbers.u64)
+ctor_flag : u64_ptr = std.static.allocate(std.u64)
 
 // Internal helper (not `export`): `STB_LOCAL` in `.o`, absent from `.dynsym` in `.so`.
-private_scale_t : type = (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64
+private_scale_t : type = (a: std.u64, b: std.u64) -> std.u64
 _ : type = std.types.never_comptime(private_scale_t)
 private_scale : private_scale_t = {
-	two_c : std.numbers.u64 = 2
-	two : std.numbers.u64 = std.comptime_to_runtime(two_c)
-	doubled : std.numbers.u64 = std.integer.multiply(a, two)
-	out : std.numbers.u64 = std.integer.add(doubled, b)
+	two_c : std.u64 = 2
+	two : std.u64 = std.comptime_to_runtime(two_c)
+	doubled : std.u64 = std.integer.multiply(a, two)
+	out : std.u64 = std.integer.add(doubled, b)
 	_ : _ = std.return(out)
 }
 
@@ -19,85 +19,85 @@ private_scale : private_scale_t = {
 init_ctor_t : type = () -> void
 _ : type = std.types.never_comptime(init_ctor_t)
 init_ctor : init_ctor_t = {
-	seven_c : std.numbers.u64 = 7
-	seven : std.numbers.u64 = std.comptime_to_runtime(seven_c)
+	seven_c : std.u64 = 7
+	seven : std.u64 = std.comptime_to_runtime(seven_c)
 	slot : u64_ptr = std.comptime_to_runtime(ctor_flag)
-	cur : std.numbers.u64 = std.pointers.load(slot)
-	nxt : std.numbers.u64 = std.integer.add(cur, seven)
-	_ : std.numbers.u64 = std.pointers.store(slot, nxt)
+	cur : std.u64 = std.pointers.load(slot)
+	nxt : std.u64 = std.integer.add(cur, seven)
+	_ : std.u64 = std.pointers.store(slot, nxt)
 	_ : _ = std.return(std.nothing)
 }
 prio_init : compiler.i32 = 101
-_ : init_ctor_t = std.functions.set_initialization_priority(init_ctor, prio_init)
+_ : init_ctor_t = std.symbols.set_initialization_priority(init_ctor, prio_init)
 
 // Shutdown destructor (`.fini_array`, priority -101): resets `ctor_flag`.
 fini_dtor_t : type = () -> void
 _ : type = std.types.never_comptime(fini_dtor_t)
 fini_dtor : fini_dtor_t = {
-	zero_c : std.numbers.u64 = 0
-	zero : std.numbers.u64 = std.comptime_to_runtime(zero_c)
+	zero_c : std.u64 = 0
+	zero : std.u64 = std.comptime_to_runtime(zero_c)
 	slot : u64_ptr = std.comptime_to_runtime(ctor_flag)
-	_ : std.numbers.u64 = std.pointers.store(slot, zero)
+	_ : std.u64 = std.pointers.store(slot, zero)
 	_ : _ = std.return(std.nothing)
 }
 prio_fini : compiler.i32 = -101
-_ : fini_dtor_t = std.functions.set_initialization_priority(fini_dtor, prio_fini)
+_ : fini_dtor_t = std.symbols.set_initialization_priority(fini_dtor, prio_fini)
 
 // Root-exported function combining `private_scale(a, b)` with `.init_array` `ctor_flag`.
-export used_add_t : type = (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64
+export used_add_t : type = (a: std.u64, b: std.u64) -> std.u64
 _ : type = std.types.never_comptime(used_add_t)
 export used_add : used_add_t = {
-	base : std.numbers.u64 = private_scale(a, b)
+	base : std.u64 = private_scale(a, b)
 	slot : u64_ptr = std.comptime_to_runtime(ctor_flag)
-	bonus : std.numbers.u64 = std.pointers.load(slot)
-	out : std.numbers.u64 = std.integer.add(base, bonus)
+	bonus : std.u64 = std.pointers.load(slot)
+	out : std.u64 = std.integer.add(base, bonus)
 	_ : _ = std.return(out)
 }
 
 // Exported function left unreferenced by C caller to verify `--gc-sections` dead-stripping.
-unary_u64_t : type = (x: std.numbers.u64) -> std.numbers.u64
+unary_u64_t : type = (x: std.u64) -> std.u64
 _ : type = std.types.never_comptime(unary_u64_t)
 export unused_dead_fn : unary_u64_t = {
-	c99 : std.numbers.u64 = 99
-	r99 : std.numbers.u64 = std.comptime_to_runtime(c99)
-	out : std.numbers.u64 = std.integer.add(x, r99)
+	c99 : std.u64 = 99
+	r99 : std.u64 = std.comptime_to_runtime(c99)
+	out : std.u64 = std.integer.add(x, r99)
 	_ : _ = std.return(out)
 }
 
 // Weak fallback symbol (`STB_WEAK`) overridden by a strong C definition in mixed-C linking.
 export weak_hook : unary_u64_t = {
-	c1 : std.numbers.u64 = 1
-	r1 : std.numbers.u64 = std.comptime_to_runtime(c1)
-	out : std.numbers.u64 = std.integer.add(x, r1)
+	c1 : std.u64 = 1
+	r1 : std.u64 = std.comptime_to_runtime(c1)
+	out : std.u64 = std.integer.add(x, r1)
 	_ : _ = std.return(out)
 }
-_ : unary_u64_t = std.functions.set_weak(weak_hook)
+_ : unary_u64_t = std.symbols.set_weak(weak_hook)
 
 // Hidden symbol (`STV_HIDDEN`): linkable from peer `.o` files, absent from `.so` `.dynsym`.
 export hidden_helper : unary_u64_t = {
-	c10 : std.numbers.u64 = 10
-	r10 : std.numbers.u64 = std.comptime_to_runtime(c10)
-	out : std.numbers.u64 = std.integer.add(x, r10)
+	c10 : std.u64 = 10
+	r10 : std.u64 = std.comptime_to_runtime(c10)
+	out : std.u64 = std.integer.add(x, r10)
 	_ : _ = std.return(out)
 }
-_ : unary_u64_t = std.functions.set_visibility(hidden_helper, std.functions.visibility_hidden)
+_ : unary_u64_t = std.symbols.set_visibility(hidden_helper, std.symbols.visibility_hidden)
 
 // COMDAT-grouped function (`SHT_GROUP`, `GRP_COMDAT`).
 export comdat_fn : unary_u64_t = {
-	c5 : std.numbers.u64 = 5
-	r5 : std.numbers.u64 = std.comptime_to_runtime(c5)
-	out : std.numbers.u64 = std.integer.multiply(x, r5)
+	c5 : std.u64 = 5
+	r5 : std.u64 = std.comptime_to_runtime(c5)
+	out : std.u64 = std.integer.multiply(x, r5)
 	_ : _ = std.return(out)
 }
 grp_name : std.byte_pointer = "doir_comdat_group"
-_ : unary_u64_t = std.functions.set_section_group(comdat_fn, grp_name)
+_ : unary_u64_t = std.symbols.set_section_group(comdat_fn, grp_name)
 
 // Versioned exported symbol (`DOIR_1.0`) exercising `.gnu.version` and `.gnu.version_d`.
 export versioned_api : unary_u64_t = {
-	c42 : std.numbers.u64 = 42
-	r42 : std.numbers.u64 = std.comptime_to_runtime(c42)
-	out : std.numbers.u64 = std.integer.add(x, r42)
+	c42 : std.u64 = 42
+	r42 : std.u64 = std.comptime_to_runtime(c42)
+	out : std.u64 = std.integer.add(x, r42)
 	_ : _ = std.return(out)
 }
 ver_tag : std.byte_pointer = "DOIR_1.0"
-_ : unary_u64_t = std.functions.set_symbol_version(versioned_api, ver_tag)
+_ : unary_u64_t = std.symbols.set_symbol_version(versioned_api, ver_tag)

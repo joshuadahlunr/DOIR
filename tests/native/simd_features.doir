@@ -7,43 +7,43 @@ _ : compiler.pointer_sized = compiler.paste_file(suite_path)
 // Verifies true single-rounding hardware FMA3 on `vec4<f32>` and `vec2<f64>` plus SSE4.1 `pcmpeqq` on `vec2<i64>`:
 // `(1 + 2^-13) * (1 - 2^-13) + (-1) == -2^-26` (`0xB2800000`, whereas unfused `mulps+addps` rounds to `0.0`).
 // `(1 + 2^-27) * (1 - 2^-27) + (-1) == -2^-54` (`0xBC90000000000000`, whereas unfused `mulpd+addpd` rounds to `0.0`).
-check_fma_rounding : (fc: std.numbers.f32) -> std.u1 = {
+check_fma_rounding : (fc: std.f32) -> std.u1 = {
 	c0 : std.pointer_sized = 0
 	i0 : std.pointer_sized = std.comptime_to_runtime(c0)
 
-	f32_a_bits_c : std.numbers.u32 = 0x3F800400
-	f32_b_bits_c : std.numbers.u32 = 0x3F7FF800
-	f32_exp_c : std.numbers.u32 = 0xB2800000
-	f32_a_bits : std.numbers.u32 = std.comptime_to_runtime(f32_a_bits_c)
-	f32_b_bits : std.numbers.u32 = std.comptime_to_runtime(f32_b_bits_c)
-	f32_exp : std.numbers.u32 = std.comptime_to_runtime(f32_exp_c)
-	fa : std.numbers.f32 = std.reinterpret_bits(f32_a_bits)
-	fb : std.numbers.f32 = std.reinterpret_bits(f32_b_bits)
+	f32_a_bits_c : std.u32 = 0x3F800400
+	f32_b_bits_c : std.u32 = 0x3F7FF800
+	f32_exp_c : std.u32 = 0xB2800000
+	f32_a_bits : std.u32 = std.comptime_to_runtime(f32_a_bits_c)
+	f32_b_bits : std.u32 = std.comptime_to_runtime(f32_b_bits_c)
+	f32_exp : std.u32 = std.comptime_to_runtime(f32_exp_c)
+	fa : std.f32 = std.reinterpret_bits(f32_a_bits)
+	fb : std.f32 = std.reinterpret_bits(f32_b_bits)
 	va : simd_suite.v4f32 = std.vector.splat(fa)
 	vb : simd_suite.v4f32 = std.vector.splat(fb)
 	vc : simd_suite.v4f32 = std.vector.splat(fc)
 	vfma : simd_suite.v4f32 = std.vector.fused_multiply_add(vc, va, vb)
-	f32_lane : std.numbers.f32 = std.vector.extract_lane(vfma, i0)
-	f32_got : std.numbers.u32 = std.reinterpret_bits(f32_lane)
+	f32_lane : std.f32 = std.vector.extract_lane(vfma, i0)
+	f32_got : std.u32 = std.reinterpret_bits(f32_lane)
 	ok32 : std.u1 = std.integer.is_equal(f32_got, f32_exp)
 
-	f64_a_bits_c : std.numbers.u64 = 0x3FF0000002000000
-	f64_b_bits_c : std.numbers.u64 = 0x3FEFFFFFFC000000
-	f64_c_bits_c : std.numbers.u64 = 0xBFF0000000000000
-	f64_exp_c : std.numbers.u64 = 0xBC90000000000000
-	f64_a_bits : std.numbers.u64 = std.comptime_to_runtime(f64_a_bits_c)
-	f64_b_bits : std.numbers.u64 = std.comptime_to_runtime(f64_b_bits_c)
-	f64_c_bits : std.numbers.u64 = std.comptime_to_runtime(f64_c_bits_c)
-	f64_exp : std.numbers.u64 = std.comptime_to_runtime(f64_exp_c)
-	da : std.numbers.f64 = std.reinterpret_bits(f64_a_bits)
-	db : std.numbers.f64 = std.reinterpret_bits(f64_b_bits)
-	dc : std.numbers.f64 = std.reinterpret_bits(f64_c_bits)
+	f64_a_bits_c : std.u64 = 0x3FF0000002000000
+	f64_b_bits_c : std.u64 = 0x3FEFFFFFFC000000
+	f64_c_bits_c : std.u64 = 0xBFF0000000000000
+	f64_exp_c : std.u64 = 0xBC90000000000000
+	f64_a_bits : std.u64 = std.comptime_to_runtime(f64_a_bits_c)
+	f64_b_bits : std.u64 = std.comptime_to_runtime(f64_b_bits_c)
+	f64_c_bits : std.u64 = std.comptime_to_runtime(f64_c_bits_c)
+	f64_exp : std.u64 = std.comptime_to_runtime(f64_exp_c)
+	da : std.f64 = std.reinterpret_bits(f64_a_bits)
+	db : std.f64 = std.reinterpret_bits(f64_b_bits)
+	dc : std.f64 = std.reinterpret_bits(f64_c_bits)
 	vda : simd_suite.v2f64 = std.vector.splat(da)
 	vdb : simd_suite.v2f64 = std.vector.splat(db)
 	vdc : simd_suite.v2f64 = std.vector.splat(dc)
 	vdfma : simd_suite.v2f64 = std.vector.fused_multiply_add(vdc, vda, vdb)
-	f64_lane : std.numbers.f64 = std.vector.extract_lane(vdfma, i0)
-	f64_got : std.numbers.u64 = std.reinterpret_bits(f64_lane)
+	f64_lane : std.f64 = std.vector.extract_lane(vdfma, i0)
+	f64_got : std.u64 = std.reinterpret_bits(f64_lane)
 	ok64 : std.u1 = std.integer.is_equal(f64_got, f64_exp)
 
 	// Exercise SSE4.1 `pcmpeqq` on `vec2<u64>`.
@@ -60,21 +60,21 @@ check_fma_rounding : (fc: std.numbers.f32) -> std.u1 = {
 	_ : _ = std.return(all)
 }
 
-seed_c : std.numbers.u64 = 14695981039346656037
-seed_rt : std.numbers.u64 = std.comptime_to_runtime(seed_c)
-ct_digest_c : std.numbers.u64 = simd_suite.simd_digest(seed_c)
-ct_digest : std.numbers.u64 = std.comptime_to_runtime(ct_digest_c)
-rt_digest : std.numbers.u64 = simd_suite.simd_digest(seed_rt)
+seed_c : std.u64 = 14695981039346656037
+seed_rt : std.u64 = std.comptime_to_runtime(seed_c)
+ct_digest_c : std.u64 = simd_suite.simd_digest(seed_c)
+ct_digest : std.u64 = std.comptime_to_runtime(ct_digest_c)
+rt_digest : std.u64 = simd_suite.simd_digest(seed_rt)
 eq_digest : std.u1 = std.integer.is_equal(rt_digest, ct_digest)
-neg1_c : std.numbers.f32 = -1.0
-neg1_rt : std.numbers.f32 = std.comptime_to_runtime(neg1_c)
+neg1_c : std.f32 = -1.0
+neg1_rt : std.f32 = std.comptime_to_runtime(neg1_c)
 fma_ok : std.u1 = check_fma_rounding(neg1_rt)
 both_ok : std.u1 = std.logical_and(eq_digest, fma_ok)
 
-c42 : std.numbers.u8 = 42
-c1 : std.numbers.u8 = 1
-r42 : std.numbers.u8 = std.comptime_to_runtime(c42)
-r1 : std.numbers.u8 = std.comptime_to_runtime(c1)
+c42 : std.u8 = 42
+c1 : std.u8 = 1
+r42 : std.u8 = std.comptime_to_runtime(c42)
+r1 : std.u8 = std.comptime_to_runtime(c1)
 ok_lit : std.byte_pointer = "simd features ok\n"
 ok_ro : std.byte_pointer = std.static.allocate_read_only(ok_lit)
 ok_msg : std.byte_pointer = std.comptime_to_runtime(ok_ro)
@@ -94,5 +94,5 @@ bad_blk : block = {
 	_ : std.pointer_difference = std.os.files.write(stdout, bad_msg, bad_len)
 	_ : _ = std.block_result(r1)
 }
-code : std.numbers.u8 = std.if(both_ok, ok_blk, bad_blk)
+code : std.u8 = std.if(both_ok, ok_blk, bad_blk)
 _ : void = std.os.process.exit(code)

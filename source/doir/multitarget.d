@@ -405,7 +405,8 @@ private bool walkBridgeBlock(ref MultiTargetPlan plan, ref const doir.tower.Towe
 			continue;
 		}
 		if (entryType == doir.core.resolution.builtinNamed(evaluation, "namespace") && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entry)) {
-			if (!walkBridgeBlock(plan, tower, evaluation, entry, callerMask, depth + 1, subjectRoot))
+			immutable nsMask = liveMaskOf(plan, entry);
+			if (nsMask != 0 && !walkBridgeBlock(plan, tower, evaluation, entry, nsMask, depth + 1, subjectRoot))
 				return false;
 			continue;
 		}

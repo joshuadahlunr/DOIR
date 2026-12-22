@@ -8,7 +8,7 @@ _ : compiler.level = compiler.levels.set_host(targets.mizu)
 wave_a_pass_t : type = (blk: compiler.entity) -> void
 _ : type = std.types.always_comptime(wave_a_pass_t)
 wave_a_pass : wave_a_pass_t = {
-	err_msg : std.c_string = "Wave A assertion failed"
+	err_msg : std.null_terminated_string = "Wave A assertion failed"
 	ok_before : compiler.bit = compiler.builder.verify(blk)
 	_ : void = std.diagnostics.assert(ok_before, err_msg)
 
@@ -116,26 +116,26 @@ wave_a_pass : wave_a_pass_t = {
 pass_name : compiler.byte_pointer = "wave_a_pass"
 _ : wave_a_pass_t = compiler.levels.bind_pass(wave_a_pass, pass_name)
 
-compute : (extra: std.numbers.u64) -> std.numbers.u64 = {
+compute : (extra: std.u64) -> std.u64 = {
 	hot_blk : block = {
-		c10 : std.numbers.u64 = 10
-		c40 : std.numbers.u64 = 40
-		r10 : std.numbers.u64 = std.comptime_to_runtime(c10)
-		r40 : std.numbers.u64 = std.comptime_to_runtime(c40)
-		s1 : std.numbers.u64 = std.integer.add(r10, r10)
-		s2 : std.numbers.u64 = std.integer.add(s1, r10)
+		c10 : std.u64 = 10
+		c40 : std.u64 = 40
+		r10 : std.u64 = std.comptime_to_runtime(c10)
+		r40 : std.u64 = std.comptime_to_runtime(c40)
+		s1 : std.u64 = std.integer.add(r10, r10)
+		s2 : std.u64 = std.integer.add(s1, r10)
 		_ : _ = std.block_result(s2)
 	}
 	blk_e : compiler.entity = compiler.entity_of(hot_blk)
 	sched : compiler.attributes.core.block_passes = compiler.attributes.core.block_passes(pass_name)
 	_ : compiler.attributes.core.block_passes = compiler.attributes.set(blk_e, compiler.attributes.core.id_block_passes, sched)
-	base : std.numbers.u64 = std.run_block(hot_blk)
-	total : std.numbers.u64 = std.integer.add(base, extra)
+	base : std.u64 = std.run_block(hot_blk)
+	total : std.u64 = std.integer.add(base, extra)
 	_ : _ = std.return(total)
 }
 
-c40_in : std.numbers.u64 = 40
-r40_in : std.numbers.u64 = std.comptime_to_runtime(c40_in)
-out : std.numbers.u64 = compute(r40_in)
+c40_in : std.u64 = 40
+r40_in : std.u64 = std.comptime_to_runtime(c40_in)
+out : std.u64 = compute(r40_in)
 _ : _ = mizu.debug_print(out)
 _ : _ = std.halt()

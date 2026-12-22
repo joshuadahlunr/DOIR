@@ -1,22 +1,22 @@
 // backends: backends.linux_elf.doir
 // Multi-file `std.import` execution natively on Linux x86-64 (`I-Import`, `I-Export`, `I-ExportNS`, `R-Order`), importing the exact same library file as `tests/mizu/imports.doir`.
-five_c : std.numbers.u64 = 5
-five : std.numbers.u64 = std.comptime_to_runtime(five_c)
-seventeen : std.numbers.u64 = scale_and_bump(five)
+five_c : std.u64 = 5
+five : std.u64 = std.comptime_to_runtime(five_c)
+seventeen : std.u64 = scale_and_bump(five)
 
-twenty_five_c : std.numbers.u64 = 25
-twenty_five : std.numbers.u64 = std.comptime_to_runtime(twenty_five_c)
-forty_two : std.numbers.u64 = math_ns.sum_two(seventeen, twenty_five)
+twenty_five_c : std.u64 = 25
+twenty_five : std.u64 = std.comptime_to_runtime(twenty_five_c)
+forty_two : std.u64 = math_ns.sum_two(seventeen, twenty_five)
 
 pair_bits_c : std.pointer_sized = std.types.size_bits(pair)
-pair_bits_u64_c : std.numbers.u64 = std.numbers.widen(pair_bits_c)
-pair_bits : std.numbers.u64 = std.comptime_to_runtime(pair_bits_u64_c)
-factor_rt : std.numbers.u64 = std.comptime_to_runtime(factor)
+pair_bits_u64_c : std.u64 = std.numbers.widen(pair_bits_c)
+pair_bits : std.u64 = std.comptime_to_runtime(pair_bits_u64_c)
+factor_rt : std.u64 = std.comptime_to_runtime(factor)
 
 // 17 + 42 + 128 + 3 = 190.
-s1 : std.numbers.u64 = std.integer.add(seventeen, forty_two)
-s2 : std.numbers.u64 = std.integer.add(s1, pair_bits)
-total : std.numbers.u64 = std.integer.add(s2, factor_rt)
+s1 : std.u64 = std.integer.add(seventeen, forty_two)
+s2 : std.u64 = std.integer.add(s1, pair_bits)
+total : std.u64 = std.integer.add(s2, factor_rt)
 
 ok_lit : std.byte_pointer = "imports ok\n"
 ok_static : std.byte_pointer = std.static.allocate_read_only(ok_lit)
@@ -29,5 +29,5 @@ _ : std.pointer_difference = std.os.files.write(stdout, ok_ptr, ok_len)
 code : std.u8 = std.numbers.truncate(total)
 _ : void = std.os.process.exit(code)
 
-lib_path : std.c_string = "../mizu/support/math_lib.doir"
+lib_path : std.null_terminated_string = "../mizu/support/math_lib.doir"
 _ : _ = std.import(lib_path)

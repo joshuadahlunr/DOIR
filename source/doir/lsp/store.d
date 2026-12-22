@@ -163,11 +163,12 @@ private Found entryNamed(ref doir.lsp.session.Session session, ecrs.registry.Ent
 
 private enum size_t maxImportDepth = 16;
 
-// Whether `entry` is visible to importers (`I-Export`, `I-ExportNS`): exported directly, or a namespace containing an exported entry.
+// Whether `entry` is visible to importers (`I-Export`, `I-ExportNS`): exported directly (and not `internal`), or a namespace containing an exported entry.
 // bounded: `maxImportDepth`
 private bool isExportedForLsp(ref const ecrs.context.Context store, ecrs.registry.EntityId entry, size_t depth = 0) {
 	if (depth >= maxImportDepth) return false;
 	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, entry);
+	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Internal)) return false;
 	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Export)) return true;
 	if (flags is null || (flags.flags & doir.core.components.ast.Flags.Namespace) == 0) return false;
 	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, entry);
@@ -393,6 +394,21 @@ package(doir) Found resolve(ref doir.lsp.session.Session session, ecrs.registry.
 	return found;
 }
 
+/// Extends `first` (`TokenKind.identifier`) across contiguous `.` + `identifier` segments, advancing `cursor` past the full `Path`.
+package(doir) size_t extendPath(ref doir.core.syntax.lexer.Cursor cursor, doir.core.syntax.lexer.Token first) {
+	size_t end = first.start + first.length;
+	while (cursor.at == end && cursor.at < cursor.source.length) {
+		auto probe = cursor;
+		immutable dotTok = doir.core.syntax.lexer.next(probe);
+		if (dotTok.kind != doir.core.syntax.lexer.TokenKind.dot || dotTok.start != end || probe.at >= probe.source.length) break;
+		immutable segTok = doir.core.syntax.lexer.next(probe);
+		if (segTok.kind != doir.core.syntax.lexer.TokenKind.identifier || segTok.start != end + 1) break;
+		end = segTok.start + segTok.length;
+		cursor = probe;
+	}
+	return end;
+}
+
 /// The identifier, dotted names included, that byte `at` of `text` is in, as a new fp string, and where it starts; null if there is none, or on refusal.
 ///
 /// Identifier token found at a cursor offset and its starting byte.
@@ -426,14 +442,16 @@ package(doir) IdentifierMatch identifierAt(const fp.rope.Rope text, size_t at, b
 	auto source = fp.string.slice(bytes);
 	auto cursor = doir.core.syntax.lexer.Cursor(source);
 	while (cursor.at < source.length) {
-		immutable targetType = doir.core.syntax.lexer.next(cursor);
-		if (targetType.kind != doir.core.syntax.lexer.TokenKind.identifier || lineStart + targetType.start > at || lineStart + targetType.start + targetType.length < at) continue;
-		auto cloned = fp.string.clone(doir.core.syntax.lexer.text(targetType, source));
+		immutable first = doir.core.syntax.lexer.next(cursor);
+		if (first.kind != doir.core.syntax.lexer.TokenKind.identifier) continue;
+		immutable pathEnd = extendPath(cursor, first);
+		if (lineStart + first.start > at || lineStart + pathEnd < at) continue;
+		auto cloned = fp.string.clone(source[first.start .. pathEnd]);
 		if (cloned.isNull) {
 			if (refused !is null) *refused = true;
 			return IdentifierMatch.init;
 		}
-		return IdentifierMatch(cloned.get, lineStart + targetType.start);
+		return IdentifierMatch(cloned.get, lineStart + first.start);
 	}
 	return IdentifierMatch.init;
 }

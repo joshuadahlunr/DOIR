@@ -1,4 +1,4 @@
-// 64-bit x86-64 and SSE2 ISA extension pasted by `abis/abi.x86_64.sysv.doir` and `abis/abi.x86_64.win64.doir` alongside `architectures/architecture.x86.doir` (`roadmap.md` Phase 15, `T-Optional`, `I-Extern`).
+// 64-bit x86-64 and SSE2 ISA extension pasted by `abis/abi.x86_64.sysv.doir` alongside `architectures/architecture.x86.doir` (`roadmap.md` Phase 15, `T-Optional`, `I-Extern`).
 // Adds `x86_bits = 64`, `u64`/`i64`/`f64`, `pointer_sized = u64`, `pointer_difference = i64`, `r8..r15`, `xmm0..xmm15`, 64-bit/SSE2 instruction encoders, and hardware-accelerated overrides for the emulated `std` operations.
 // Its signatures name only level-0 and `machine` entities (`L-Mono`).
 
@@ -95,22 +95,73 @@ export x64 : namespace = {
 		_ : _ = std.return(zero)
 	}
 
-	// Emits conflict-free 64-bit signed or unsigned division or remainder preserving `rax`, `rdx`, and `rcx`.
+	// Moves `left -> rax` and `right -> rcx` without stack traffic, using `swap_reg` only for the `left == rcx && right == rax` swap.
+	marshal_rax_rcx_t : type = (left: compiler.assembler.register, right: compiler.assembler.register, swap_reg: compiler.assembler.register) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(marshal_rax_rcx_t)
+	marshal_rax_rcx : marshal_rax_rcx_t = {
+		zero : compiler.pointer_sized = 0
+		left_is_rcx : machine.u1 = std.integer.is_equal(left, machine.rcx)
+		right_is_rax : machine.u1 = std.integer.is_equal(right, machine.rax)
+		is_swap : machine.u1 = std.logical_and(left_is_rcx, right_is_rax)
+		do_swap : block = {
+			_ : compiler.pointer_sized = mov_rr(swap_reg, machine.rcx)
+			_ : compiler.pointer_sized = mov_rr(machine.rcx, machine.rax)
+			_ : compiler.pointer_sized = mov_rr(machine.rax, swap_reg)
+		}
+		no_swap : block = {
+			left_first : block = {
+				_ : compiler.pointer_sized = mov_rr(machine.rax, machine.rcx)
+				_ : compiler.pointer_sized = mov_rr(machine.rcx, right)
+			}
+			right_first : block = {
+				_ : compiler.pointer_sized = mov_rr(machine.rcx, right)
+				_ : compiler.pointer_sized = mov_rr(machine.rax, left)
+			}
+			_ : void = std.if(left_is_rcx, left_first, right_first)
+		}
+		_ : void = std.if(is_swap, do_swap, no_swap)
+		_ : _ = std.return(zero)
+	}
+
+	// Emits stack-free 64-bit signed or unsigned division or remainder; caller declares `clobber_registers(machine.rax, machine.rdx)`.
 	divmod_gpr_t : type = (out: compiler.assembler.register, left: compiler.assembler.register, right: compiler.assembler.register, is_signed: machine.u1, is_rem: machine.u1, bits: compiler.pointer_sized) -> compiler.pointer_sized
 	_ : type = compiler.never_comptime(divmod_gpr_t)
 	divmod_gpr : divmod_gpr_t = {
 		one : compiler.pointer_sized = 1
 		three : compiler.pointer_sized = 3
-		eight : compiler.pointer_sized = 8
-		d24 : compiler.pointer_sized = 24
-		d32 : compiler.pointer_sized = 32
-		_ : compiler.pointer_sized = push_r(left)
-		_ : compiler.pointer_sized = push_r(right)
-		_ : compiler.pointer_sized = push_r(machine.rax)
-		_ : compiler.pointer_sized = push_r(machine.rdx)
-		_ : compiler.pointer_sized = push_r(machine.rcx)
-		_ : compiler.pointer_sized = load64(machine.rax, machine.rsp, d32)
-		_ : compiler.pointer_sized = load64(machine.rcx, machine.rsp, d24)
+		right_is_rax : machine.u1 = std.integer.is_equal(right, machine.rax)
+		right_is_rdx : machine.u1 = std.integer.is_equal(right, machine.rdx)
+		need_r11 : machine.u1 = std.logical_or(right_is_rax, right_is_rdx)
+		divisor : compiler.assembler.register = pick_reg(need_r11, machine.r11, right)
+		prep_right_rax : block = {
+			left_is_rax : machine.u1 = std.integer.is_equal(left, machine.rax)
+			same_rax : block = {
+				_ : compiler.pointer_sized = mov_rr(machine.r11, machine.rax)
+			}
+			diff_left : block = {
+				left_is_r11 : machine.u1 = std.integer.is_equal(left, machine.r11)
+				swap_r11 : block = {
+					_ : compiler.pointer_sized = mov_rr(machine.rdx, machine.r11)
+					_ : compiler.pointer_sized = mov_rr(machine.r11, machine.rax)
+					_ : compiler.pointer_sized = mov_rr(machine.rax, machine.rdx)
+				}
+				direct_r11 : block = {
+					_ : compiler.pointer_sized = mov_rr(machine.r11, machine.rax)
+					_ : compiler.pointer_sized = mov_rr(machine.rax, left)
+				}
+				_ : void = std.if(left_is_r11, swap_r11, direct_r11)
+			}
+			_ : void = std.if(left_is_rax, same_rax, diff_left)
+		}
+		prep_general : block = {
+			_ : compiler.pointer_sized = mov_rr(machine.rax, left)
+			save_rdx : block = {
+				_ : compiler.pointer_sized = mov_rr(machine.r11, machine.rdx)
+			}
+			keep_right : block = {}
+			_ : void = std.if(right_is_rdx, save_rdx, keep_right)
+		}
+		_ : void = std.if(right_is_rax, prep_right_rax, prep_general)
 		signed_div : block = {
 			op48 : compiler.pointer_sized = 0x48
 			op99 : compiler.pointer_sized = 0x99
@@ -118,9 +169,9 @@ export x64 : namespace = {
 			seven : compiler.pointer_sized = 7
 			_ : compiler.pointer_sized = emit_byte(op48)
 			_ : compiler.pointer_sized = emit_byte(op99)
-			_ : compiler.pointer_sized = emit_rex(one, machine.rax, machine.rcx)
+			_ : compiler.pointer_sized = emit_rex(one, machine.rax, divisor)
 			_ : compiler.pointer_sized = emit_byte(opf7)
-			_ : compiler.pointer_sized = emit_modrm_ext(three, seven, machine.rcx)
+			_ : compiler.pointer_sized = emit_modrm_ext(three, seven, divisor)
 		}
 		unsigned_div : block = {
 			op31 : compiler.pointer_sized = 0x31
@@ -129,52 +180,84 @@ export x64 : namespace = {
 			six : compiler.pointer_sized = 6
 			_ : compiler.pointer_sized = emit_byte(op31)
 			_ : compiler.pointer_sized = emit_byte(opd2)
-			_ : compiler.pointer_sized = emit_rex(one, machine.rax, machine.rcx)
+			_ : compiler.pointer_sized = emit_rex(one, machine.rax, divisor)
 			_ : compiler.pointer_sized = emit_byte(opf7)
-			_ : compiler.pointer_sized = emit_modrm_ext(three, six, machine.rcx)
+			_ : compiler.pointer_sized = emit_modrm_ext(three, six, divisor)
 		}
 		_ : void = std.if(is_signed, signed_div, unsigned_div)
-		store_rem : block = {
-			_ : compiler.pointer_sized = store64(machine.rsp, d32, machine.rdx)
-		}
-		store_quo : block = {
-			_ : compiler.pointer_sized = store64(machine.rsp, d32, machine.rax)
-		}
-		_ : void = std.if(is_rem, store_rem, store_quo)
-		_ : compiler.pointer_sized = pop_r(machine.rcx)
-		_ : compiler.pointer_sized = pop_r(machine.rdx)
-		_ : compiler.pointer_sized = pop_r(machine.rax)
-		_ : compiler.pointer_sized = add_rsp(eight)
-		_ : compiler.pointer_sized = pop_r(out)
+		result_reg : compiler.assembler.register = pick_reg(is_rem, machine.rdx, machine.rax)
+		_ : compiler.pointer_sized = mov_rr(out, result_reg)
 		_ : compiler.pointer_sized = normalize_int(out, bits, is_signed)
 		_ : _ = std.return(bits)
 	}
 
-	// Emits conflict-free 64-bit shift (`ext=4` shl, `5` shr, `7` sar) preserving `rax` and `rcx`.
+	// Emits stack-free 64-bit shift (`ext=4` shl, `5` shr, `7` sar); caller declares `clobber_registers(machine.rax, machine.rcx)`.
 	shift_gpr_t : type = (out: compiler.assembler.register, left: compiler.assembler.register, right: compiler.assembler.register, ext: compiler.pointer_sized, bits: compiler.pointer_sized, is_signed: machine.u1) -> compiler.pointer_sized
 	_ : type = compiler.never_comptime(shift_gpr_t)
 	shift_gpr : shift_gpr_t = {
 		one : compiler.pointer_sized = 1
 		three : compiler.pointer_sized = 3
-		eight : compiler.pointer_sized = 8
-		d16 : compiler.pointer_sized = 16
-		d24 : compiler.pointer_sized = 24
 		opd3 : compiler.pointer_sized = 0xD3
-		_ : compiler.pointer_sized = push_r(left)
-		_ : compiler.pointer_sized = push_r(right)
-		_ : compiler.pointer_sized = push_r(machine.rax)
-		_ : compiler.pointer_sized = push_r(machine.rcx)
-		_ : compiler.pointer_sized = load64(machine.rax, machine.rsp, d24)
-		_ : compiler.pointer_sized = load64(machine.rcx, machine.rsp, d16)
+		_ : compiler.pointer_sized = marshal_rax_rcx(left, right, machine.r11)
 		_ : compiler.pointer_sized = emit_rex(one, machine.rax, machine.rax)
 		_ : compiler.pointer_sized = emit_byte(opd3)
 		_ : compiler.pointer_sized = emit_modrm_ext(three, ext, machine.rax)
-		_ : compiler.pointer_sized = store64(machine.rsp, d24, machine.rax)
-		_ : compiler.pointer_sized = pop_r(machine.rcx)
-		_ : compiler.pointer_sized = pop_r(machine.rax)
-		_ : compiler.pointer_sized = add_rsp(eight)
-		_ : compiler.pointer_sized = pop_r(out)
+		_ : compiler.pointer_sized = mov_rr(out, machine.rax)
 		_ : compiler.pointer_sized = normalize_int(out, bits, is_signed)
+		_ : _ = std.return(bits)
+	}
+
+	// Emits stack-free width-accurate `rol` (`ext=0`) or `ror` (`ext=1`) for `8/16/32/64`-bit GPRs; caller declares `clobber_registers(machine.rax, machine.rcx)`.
+	rotate_gpr_t : type = (out: compiler.assembler.register, left: compiler.assembler.register, right: compiler.assembler.register, ext: compiler.pointer_sized, bits: compiler.pointer_sized, is_signed: machine.u1) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(rotate_gpr_t)
+	rotate_gpr : rotate_gpr_t = {
+		one : compiler.pointer_sized = 1
+		three : compiler.pointer_sized = 3
+		eight : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%32 : compiler.pointer_sized = 32
+		p66 : compiler.pointer_sized = 0x66
+		opd2 : compiler.pointer_sized = 0xD2
+		opd3 : compiler.pointer_sized = 0xD3
+		is1 : machine.u1 = std.integer.is_equal(bits, one)
+		do1 : block = {
+			_ : compiler.pointer_sized = mov_rr(out, left)
+			_ : compiler.pointer_sized = normalize_int(out, bits, is_signed)
+		}
+		do_rot : block = {
+			is8 : machine.u1 = std.integer.is_equal(bits, eight)
+			is16 : machine.u1 = std.integer.is_equal(bits, %16)
+			is32 : machine.u1 = std.integer.is_equal(bits, %32)
+			_ : compiler.pointer_sized = marshal_rax_rcx(left, right, machine.r11)
+			r8 : block = {
+				_ : compiler.pointer_sized = emit_byte(opd2)
+				_ : compiler.pointer_sized = emit_modrm_ext(three, ext, machine.rax)
+			}
+			r_wide : block = {
+				r16 : block = {
+					_ : compiler.pointer_sized = emit_byte(p66)
+					_ : compiler.pointer_sized = emit_byte(opd3)
+					_ : compiler.pointer_sized = emit_modrm_ext(three, ext, machine.rax)
+				}
+				r3264 : block = {
+					r32 : block = {
+						_ : compiler.pointer_sized = emit_byte(opd3)
+						_ : compiler.pointer_sized = emit_modrm_ext(three, ext, machine.rax)
+					}
+					r64 : block = {
+						_ : compiler.pointer_sized = emit_rex(one, machine.rax, machine.rax)
+						_ : compiler.pointer_sized = emit_byte(opd3)
+						_ : compiler.pointer_sized = emit_modrm_ext(three, ext, machine.rax)
+					}
+					_ : void = std.if(is32, r32, r64)
+				}
+				_ : void = std.if(is16, r16, r3264)
+			}
+			_ : void = std.if(is8, r8, r_wide)
+			_ : compiler.pointer_sized = mov_rr(out, machine.rax)
+			_ : compiler.pointer_sized = normalize_int(out, bits, is_signed)
+		}
+		_ : void = std.if(is1, do1, do_rot)
 		_ : _ = std.return(bits)
 	}
 
@@ -303,18 +386,18 @@ export x64 : namespace = {
 		%32 : compiler.pointer_sized = 32
 		r_part : compiler.pointer_sized = std.integer.multiply(r_inv, %128)
 		b_part : compiler.pointer_sized = std.integer.multiply(b_inv, %32)
-		rb : compiler.pointer_sized = std.bitwise_or(r_part, %64)
-		rxb : compiler.pointer_sized = std.bitwise_or(rb, b_part)
-		byte1 : compiler.pointer_sized = std.bitwise_or(rxb, mmmmm)
+		rb : compiler.pointer_sized = std.integer.bitwise_or(r_part, %64)
+		rxb : compiler.pointer_sized = std.integer.bitwise_or(rb, b_part)
+		byte1 : compiler.pointer_sized = std.integer.bitwise_or(rxb, mmmmm)
 		fifteen : compiler.pointer_sized = 15
 		v_raw : compiler.pointer_sized = reg_num(vvvv_reg)
-		v_low4 : compiler.pointer_sized = std.bitwise_and(v_raw, fifteen)
+		v_low4 : compiler.pointer_sized = std.integer.bitwise_and(v_raw, fifteen)
 		v_inv : compiler.pointer_sized = std.integer.subtract(fifteen, v_low4)
 		eight : compiler.pointer_sized = 8
 		w_part : compiler.pointer_sized = std.integer.multiply(w, %128)
 		v_part : compiler.pointer_sized = std.integer.multiply(v_inv, eight)
-		wv : compiler.pointer_sized = std.bitwise_or(w_part, v_part)
-		byte2 : compiler.pointer_sized = std.bitwise_or(wv, pp)
+		wv : compiler.pointer_sized = std.integer.bitwise_or(w_part, v_part)
+		byte2 : compiler.pointer_sized = std.integer.bitwise_or(wv, pp)
 		_ : compiler.pointer_sized = emit_byte(c4)
 		_ : compiler.pointer_sized = emit_byte(byte1)
 		_ : compiler.pointer_sized = emit_byte(byte2)
@@ -328,7 +411,7 @@ export x64 : namespace = {
 		zero : compiler.pointer_sized = 0
 		three : compiler.pointer_sized = 3
 		sixteen : compiler.pointer_sized = 16
-		both : compiler.pointer_sized = std.bitwise_or(lo, hi)
+		both : compiler.pointer_sized = std.integer.bitwise_or(lo, hi)
 		is_zero : machine.u1 = std.integer.is_equal(both, zero)
 		zero_blk : block = {
 			p66 : compiler.pointer_sized = 0x66
@@ -862,6 +945,287 @@ export x64 : namespace = {
 		_ : void = std.if(is16, half_blk, sse_blk)
 		_ : _ = std.return(bits)
 	}
+
+	// --- User-callable x86-64 SSA inline-assembly wrappers (`REG-Phys`) ---
+
+	asm_void_t : type = () -> void
+	_ : type = compiler.never_comptime(asm_void_t)
+
+	// Emits `pause` (`F3 90`) spin-wait hint with zero register clobbers.
+	pause : asm_void_t = {
+		pf3 : compiler.pointer_sized = 0xF3
+		op90 : compiler.pointer_sized = 0x90
+		_ : compiler.pointer_sized = emit_byte(pf3)
+		_ : compiler.pointer_sized = emit_byte(op90)
+	}
+
+	// Emits bare `ret` (`C3`) without tearing down a frame (for `naked` functions).
+	ret : asm_void_t = {
+		opc3 : compiler.pointer_sized = 0xC3
+		_ : compiler.pointer_sized = emit_byte(opc3)
+	}
+
+	// Moves `val` into `rax` and emits bare `ret` (`C3`) without tearing down a frame (for `naked` functions).
+	ret_u64_t : type = (val: machine.u64) -> void
+	_ : type = compiler.never_comptime(ret_u64_t)
+	ret_u64 : ret_u64_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rax)
+		opc3 : compiler.pointer_sized = 0xC3
+		r_val : compiler.assembler.register = compiler.assembler.register_for(machine.u64, val)
+		_ : compiler.pointer_sized = mov_rr(machine.rax, r_val)
+		_ : compiler.pointer_sized = emit_byte(opc3)
+	}
+
+	// Emits full memory barrier `mfence` (`0F AE F0`) with zero register clobbers.
+	mfence : asm_void_t = {
+		p0f : compiler.pointer_sized = 0x0F
+		opae : compiler.pointer_sized = 0xAE
+		opf0 : compiler.pointer_sized = 0xF0
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(opae)
+		_ : compiler.pointer_sized = emit_byte(opf0)
+	}
+
+	// Emits load fence `lfence` (`0F AE E8`) with zero register clobbers.
+	lfence : asm_void_t = {
+		p0f : compiler.pointer_sized = 0x0F
+		opae : compiler.pointer_sized = 0xAE
+		ope8 : compiler.pointer_sized = 0xE8
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(opae)
+		_ : compiler.pointer_sized = emit_byte(ope8)
+	}
+
+	// Emits store fence `sfence` (`0F AE F8`) with zero register clobbers.
+	sfence : asm_void_t = {
+		p0f : compiler.pointer_sized = 0x0F
+		opae : compiler.pointer_sized = 0xAE
+		opf8 : compiler.pointer_sized = 0xF8
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(opae)
+		_ : compiler.pointer_sized = emit_byte(opf8)
+	}
+
+	// Reads the 64-bit CPU time-stamp counter (`rdtsc`, combining `edx:eax` into `u64`).
+	rdtsc_t : type = () -> machine.u64
+	_ : type = compiler.never_comptime(rdtsc_t)
+	rdtsc : rdtsc_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rdx)
+		p0f : compiler.pointer_sized = 0x0F
+		op31 : compiler.pointer_sized = 0x31
+		op48 : compiler.pointer_sized = 0x48
+		opc1 : compiler.pointer_sized = 0xC1
+		ope2 : compiler.pointer_sized = 0xE2
+		imm32 : compiler.pointer_sized = 32
+		op09 : compiler.pointer_sized = 0x09
+		opd0 : compiler.pointer_sized = 0xD0
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.u64)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(op31)
+		_ : compiler.pointer_sized = emit_byte(op48)
+		_ : compiler.pointer_sized = emit_byte(opc1)
+		_ : compiler.pointer_sized = emit_byte(ope2)
+		_ : compiler.pointer_sized = emit_byte(imm32)
+		_ : compiler.pointer_sized = emit_byte(op48)
+		_ : compiler.pointer_sized = emit_byte(op09)
+		_ : compiler.pointer_sized = emit_byte(opd0)
+		_ : compiler.pointer_sized = mov_rr(out, machine.rax)
+	}
+
+	// Executes `cpuid` for `(leaf, subleaf)` and writes `[eax, ebx, ecx, edx]` as four `u32` words to `out_regs`.
+	cpuid_t : type = (leaf: machine.u32, subleaf: machine.u32, out_regs: compiler.byte_pointer) -> void
+	_ : type = compiler.never_comptime(cpuid_t)
+	cpuid : cpuid_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rbx, machine.rcx, machine.rdx)
+		zero : compiler.pointer_sized = 0
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		twelve : compiler.pointer_sized = 12
+		%32 : compiler.pointer_sized = 32
+		u0 : machine.u1 = 0
+		p0f : compiler.pointer_sized = 0x0F
+		opa2 : compiler.pointer_sized = 0xA2
+		leaf_reg : compiler.assembler.register = compiler.assembler.register_for(machine.u32, leaf)
+		subleaf_reg : compiler.assembler.register = compiler.assembler.register_for(machine.u32, subleaf)
+		ptr_reg : compiler.assembler.register = compiler.assembler.register_for(compiler.byte_pointer, out_regs)
+		_ : compiler.pointer_sized = push_r(ptr_reg)
+		_ : compiler.pointer_sized = marshal_rax_rcx(leaf_reg, subleaf_reg, machine.rdx)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(opa2)
+		_ : compiler.pointer_sized = pop_r(machine.r11)
+		_ : compiler.pointer_sized = store_typed(machine.r11, zero, machine.rax, %32, u0)
+		_ : compiler.pointer_sized = store_typed(machine.r11, four, machine.rbx, %32, u0)
+		_ : compiler.pointer_sized = store_typed(machine.r11, eight, machine.rcx, %32, u0)
+		_ : compiler.pointer_sized = store_typed(machine.r11, twelve, machine.rdx, %32, u0)
+	}
+
+	// Direct x86-64 Linux `syscall` wrappers (`0F 05`): `nr` in `rax`, args in `rdi, rsi, rdx, r10, r8, r9`, returning `rax` as `i64`.
+	syscall0_t : type = (nr: machine.u64) -> machine.i64
+	_ : type = compiler.never_comptime(syscall0_t)
+	syscall0 : syscall0_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx)
+		p0f : compiler.pointer_sized = 0x0F
+		op05 : compiler.pointer_sized = 0x05
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.i64)
+		r_nr : compiler.assembler.register = compiler.assembler.register_for(machine.u64, nr)
+		_ : compiler.pointer_sized = mov_rr(machine.rax, r_nr)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(op05)
+		_ : compiler.pointer_sized = mov_rr(out, machine.rax)
+	}
+
+	syscall1_t : type = (nr: machine.u64, a0: machine.u64) -> machine.i64
+	_ : type = compiler.never_comptime(syscall1_t)
+	syscall1 : syscall1_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx, machine.rdi)
+		p0f : compiler.pointer_sized = 0x0F
+		op05 : compiler.pointer_sized = 0x05
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.i64)
+		r_nr : compiler.assembler.register = compiler.assembler.register_for(machine.u64, nr)
+		r_a0 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a0)
+		_ : compiler.pointer_sized = push_r(r_nr)
+		_ : compiler.pointer_sized = push_r(r_a0)
+		_ : compiler.pointer_sized = pop_r(machine.rdi)
+		_ : compiler.pointer_sized = pop_r(machine.rax)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(op05)
+		_ : compiler.pointer_sized = mov_rr(out, machine.rax)
+	}
+
+	syscall2_t : type = (nr: machine.u64, a0: machine.u64, a1: machine.u64) -> machine.i64
+	_ : type = compiler.never_comptime(syscall2_t)
+	syscall2 : syscall2_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx, machine.rdi, machine.rsi)
+		p0f : compiler.pointer_sized = 0x0F
+		op05 : compiler.pointer_sized = 0x05
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.i64)
+		r_nr : compiler.assembler.register = compiler.assembler.register_for(machine.u64, nr)
+		r_a0 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a0)
+		r_a1 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a1)
+		_ : compiler.pointer_sized = push_r(r_nr)
+		_ : compiler.pointer_sized = push_r(r_a0)
+		_ : compiler.pointer_sized = push_r(r_a1)
+		_ : compiler.pointer_sized = pop_r(machine.rsi)
+		_ : compiler.pointer_sized = pop_r(machine.rdi)
+		_ : compiler.pointer_sized = pop_r(machine.rax)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(op05)
+		_ : compiler.pointer_sized = mov_rr(out, machine.rax)
+	}
+
+	syscall3_t : type = (nr: machine.u64, a0: machine.u64, a1: machine.u64, a2: machine.u64) -> machine.i64
+	_ : type = compiler.never_comptime(syscall3_t)
+	syscall3 : syscall3_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx, machine.rdi, machine.rsi, machine.rdx)
+		p0f : compiler.pointer_sized = 0x0F
+		op05 : compiler.pointer_sized = 0x05
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.i64)
+		r_nr : compiler.assembler.register = compiler.assembler.register_for(machine.u64, nr)
+		r_a0 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a0)
+		r_a1 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a1)
+		r_a2 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a2)
+		_ : compiler.pointer_sized = push_r(r_nr)
+		_ : compiler.pointer_sized = push_r(r_a0)
+		_ : compiler.pointer_sized = push_r(r_a1)
+		_ : compiler.pointer_sized = push_r(r_a2)
+		_ : compiler.pointer_sized = pop_r(machine.rdx)
+		_ : compiler.pointer_sized = pop_r(machine.rsi)
+		_ : compiler.pointer_sized = pop_r(machine.rdi)
+		_ : compiler.pointer_sized = pop_r(machine.rax)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(op05)
+		_ : compiler.pointer_sized = mov_rr(out, machine.rax)
+	}
+
+	syscall4_t : type = (nr: machine.u64, a0: machine.u64, a1: machine.u64, a2: machine.u64, a3: machine.u64) -> machine.i64
+	_ : type = compiler.never_comptime(syscall4_t)
+	syscall4 : syscall4_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx, machine.rdi, machine.rsi, machine.rdx)
+		p0f : compiler.pointer_sized = 0x0F
+		op05 : compiler.pointer_sized = 0x05
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.i64)
+		r_nr : compiler.assembler.register = compiler.assembler.register_for(machine.u64, nr)
+		r_a0 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a0)
+		r_a1 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a1)
+		r_a2 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a2)
+		r_a3 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a3)
+		_ : compiler.pointer_sized = push_r(r_nr)
+		_ : compiler.pointer_sized = push_r(r_a0)
+		_ : compiler.pointer_sized = push_r(r_a1)
+		_ : compiler.pointer_sized = push_r(r_a2)
+		_ : compiler.pointer_sized = push_r(r_a3)
+		_ : compiler.pointer_sized = pop_r(machine.r10)
+		_ : compiler.pointer_sized = pop_r(machine.rdx)
+		_ : compiler.pointer_sized = pop_r(machine.rsi)
+		_ : compiler.pointer_sized = pop_r(machine.rdi)
+		_ : compiler.pointer_sized = pop_r(machine.rax)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(op05)
+		_ : compiler.pointer_sized = mov_rr(out, machine.rax)
+	}
+
+	syscall5_t : type = (nr: machine.u64, a0: machine.u64, a1: machine.u64, a2: machine.u64, a3: machine.u64, a4: machine.u64) -> machine.i64
+	_ : type = compiler.never_comptime(syscall5_t)
+	syscall5 : syscall5_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx, machine.rdi, machine.rsi, machine.rdx, machine.r8)
+		p0f : compiler.pointer_sized = 0x0F
+		op05 : compiler.pointer_sized = 0x05
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.i64)
+		r_nr : compiler.assembler.register = compiler.assembler.register_for(machine.u64, nr)
+		r_a0 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a0)
+		r_a1 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a1)
+		r_a2 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a2)
+		r_a3 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a3)
+		r_a4 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a4)
+		_ : compiler.pointer_sized = push_r(r_nr)
+		_ : compiler.pointer_sized = push_r(r_a0)
+		_ : compiler.pointer_sized = push_r(r_a1)
+		_ : compiler.pointer_sized = push_r(r_a2)
+		_ : compiler.pointer_sized = push_r(r_a3)
+		_ : compiler.pointer_sized = push_r(r_a4)
+		_ : compiler.pointer_sized = pop_r(machine.r8)
+		_ : compiler.pointer_sized = pop_r(machine.r10)
+		_ : compiler.pointer_sized = pop_r(machine.rdx)
+		_ : compiler.pointer_sized = pop_r(machine.rsi)
+		_ : compiler.pointer_sized = pop_r(machine.rdi)
+		_ : compiler.pointer_sized = pop_r(machine.rax)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(op05)
+		_ : compiler.pointer_sized = mov_rr(out, machine.rax)
+	}
+
+	syscall6_t : type = (nr: machine.u64, a0: machine.u64, a1: machine.u64, a2: machine.u64, a3: machine.u64, a4: machine.u64, a5: machine.u64) -> machine.i64
+	_ : type = compiler.never_comptime(syscall6_t)
+	syscall6 : syscall6_t = {
+		_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx, machine.rdi, machine.rsi, machine.rdx, machine.r8, machine.r9)
+		p0f : compiler.pointer_sized = 0x0F
+		op05 : compiler.pointer_sized = 0x05
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.i64)
+		r_nr : compiler.assembler.register = compiler.assembler.register_for(machine.u64, nr)
+		r_a0 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a0)
+		r_a1 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a1)
+		r_a2 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a2)
+		r_a3 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a3)
+		r_a4 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a4)
+		r_a5 : compiler.assembler.register = compiler.assembler.register_for(machine.u64, a5)
+		_ : compiler.pointer_sized = push_r(r_nr)
+		_ : compiler.pointer_sized = push_r(r_a0)
+		_ : compiler.pointer_sized = push_r(r_a1)
+		_ : compiler.pointer_sized = push_r(r_a2)
+		_ : compiler.pointer_sized = push_r(r_a3)
+		_ : compiler.pointer_sized = push_r(r_a4)
+		_ : compiler.pointer_sized = push_r(r_a5)
+		_ : compiler.pointer_sized = pop_r(machine.r9)
+		_ : compiler.pointer_sized = pop_r(machine.r8)
+		_ : compiler.pointer_sized = pop_r(machine.r10)
+		_ : compiler.pointer_sized = pop_r(machine.rdx)
+		_ : compiler.pointer_sized = pop_r(machine.rsi)
+		_ : compiler.pointer_sized = pop_r(machine.rdi)
+		_ : compiler.pointer_sized = pop_r(machine.rax)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(op05)
+		_ : compiler.pointer_sized = mov_rr(out, machine.rax)
+	}
 }
 
 // ISA-level vector constant loader merged with `compiler_impl` (`R-Merge`, `SIMD-Vector`).
@@ -889,9 +1253,9 @@ export std : namespace = {
 
 	// Structured control flow (`B-If`, `B-Loop`).
 	if : (condition: machine.u1, then: block, else: block) -> _ = {
-		_ : compiler.byte_pointer = std.jump_to_if(condition, take_then)
+		_ : void = std.jump_to_if(condition, take_then)
 		_ : void = std.run_block(else)
-		_ : compiler.byte_pointer = std.jump_to(done)
+		_ : void = std.jump_to(done)
 		take_then : compiler.entity = std.place_label()
 		_ : void = std.run_block(then)
 		done : compiler.entity = std.place_label()
@@ -900,9 +1264,9 @@ export std : namespace = {
 		again : compiler.entity = std.place_label()
 		going : machine.u1 = std.run_block(condition)
 		stopping : machine.u1 = std.logical_not(going)
-		_ : compiler.byte_pointer = std.jump_to_if(stopping, done)
+		_ : void = std.jump_to_if(stopping, done)
 		_ : void = std.run_block(body)
-		_ : compiler.byte_pointer = std.jump_to(again)
+		_ : void = std.jump_to(again)
 		done : compiler.entity = std.place_label()
 	}
 	for : (init: block, condition: block, step: block, body: block) -> _ = {
@@ -910,14 +1274,12 @@ export std : namespace = {
 		again : compiler.entity = std.place_label()
 		going : machine.u1 = std.run_block(condition)
 		stopping : machine.u1 = std.logical_not(going)
-		_ : compiler.byte_pointer = std.jump_to_if(stopping, done)
+		_ : void = std.jump_to_if(stopping, done)
 		_ : void = std.run_block(body)
 		_ : void = std.run_block(step)
-		_ : compiler.byte_pointer = std.jump_to(again)
+		_ : void = std.jump_to(again)
 		done : compiler.entity = std.place_label()
 	}
-	loop_size : (Tptr: deduced type, result: Tptr) -> machine.pointer_sized
-	free_loop_result : (Tptr: deduced type, result: Tptr) -> void
 
 	// Emits `disp32` PIC jump-table entries `[lo .. hi)` in ascending order via O(log N) recursion (depth <= 8, pure-foldable under `x64_comptime_jit`).
 	emit_jt_range_t : type = (call_site: compiler.entity, lo: compiler.pointer_sized, hi: compiler.pointer_sized) -> compiler.pointer_sized
@@ -1015,23 +1377,23 @@ export std : namespace = {
 			r_ext : compiler.pointer_sized = x64.ext_bit(r_cnt)
 			x_ext : compiler.pointer_sized = x64.ext_bit(idx_reg)
 			b_ext : compiler.pointer_sized = x64.ext_bit(r_base)
-			r_sh : compiler.pointer_sized = std.shift_left(r_ext, two)
-			x_sh : compiler.pointer_sized = std.shift_left(x_ext, one)
-			rex0 : compiler.pointer_sized = std.bitwise_or(rex_w, r_sh)
-			rex1 : compiler.pointer_sized = std.bitwise_or(rex0, x_sh)
-			rex_b : compiler.pointer_sized = std.bitwise_or(rex1, b_ext)
+			r_sh : compiler.pointer_sized = std.integer.shift_left(r_ext, two)
+			x_sh : compiler.pointer_sized = std.integer.shift_left(x_ext, one)
+			rex0 : compiler.pointer_sized = std.integer.bitwise_or(rex_w, r_sh)
+			rex1 : compiler.pointer_sized = std.integer.bitwise_or(rex0, x_sh)
+			rex_b : compiler.pointer_sized = std.integer.bitwise_or(rex1, b_ext)
 			_ : compiler.pointer_sized = x64.emit_byte(rex_b)
 			_ : compiler.pointer_sized = x64.emit_byte(op63)
 			cnt_l3 : compiler.pointer_sized = x64.low3(r_cnt)
-			cnt_sh : compiler.pointer_sized = std.shift_left(cnt_l3, three)
-			modrm_sib : compiler.pointer_sized = std.bitwise_or(cnt_sh, four)
+			cnt_sh : compiler.pointer_sized = std.integer.shift_left(cnt_l3, three)
+			modrm_sib : compiler.pointer_sized = std.integer.bitwise_or(cnt_sh, four)
 			_ : compiler.pointer_sized = x64.emit_byte(modrm_sib)
 			sib_scale : compiler.pointer_sized = 0x80
 			idx_l3 : compiler.pointer_sized = x64.low3(idx_reg)
-			idx_sh : compiler.pointer_sized = std.shift_left(idx_l3, three)
+			idx_sh : compiler.pointer_sized = std.integer.shift_left(idx_l3, three)
 			base_l3 : compiler.pointer_sized = x64.low3(r_base)
-			sib0 : compiler.pointer_sized = std.bitwise_or(sib_scale, idx_sh)
-			sib_b : compiler.pointer_sized = std.bitwise_or(sib0, base_l3)
+			sib0 : compiler.pointer_sized = std.integer.bitwise_or(sib_scale, idx_sh)
+			sib_b : compiler.pointer_sized = std.integer.bitwise_or(sib0, base_l3)
 			_ : compiler.pointer_sized = x64.emit_byte(sib_b)
 
 			// 4. Compute destination & branch: `add r_base, r_cnt; jmp r_base`.
@@ -1079,7 +1441,7 @@ export std : namespace = {
 			address : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
 			position : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, index)
 			ptr_kind : compiler.entity = std.meta.entity_of(Tptr)
-			elem_kind : compiler.entity = std.meta.types.pointed_to_type(ptr_kind)
+			elem_kind : compiler.entity = std.meta.types.element_type(ptr_kind)
 			stride_bits : compiler.pointer_sized = std.meta.types.stride_bits(elem_kind)
 			stride : compiler.pointer_sized = x64.bytes(stride_bits)
 			_ : compiler.pointer_sized = x64.push_r(address)
@@ -1184,6 +1546,7 @@ export std : namespace = {
 			_ : compiler.pointer_sized = x64.normalize_int(out, bits, signed)
 		}
 		divide : (T: deduced type, a: T, b: T) -> T = {
+			_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rdx)
 			u0 : machine.u1 = 0
 			out : compiler.assembler.register = compiler.assembler.return_register(T)
 			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
@@ -1194,6 +1557,7 @@ export std : namespace = {
 			_ : compiler.pointer_sized = x64.divmod_gpr(out, left, right, signed, u0, bits)
 		}
 		remainder : (T: deduced type, a: T, b: T) -> T = {
+			_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rdx)
 			u1 : machine.u1 = 1
 			out : compiler.assembler.register = compiler.assembler.return_register(T)
 			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
@@ -1218,8 +1582,8 @@ export std : namespace = {
 			_ : compiler.pointer_sized = x64.emit_modrm_ext(three, three, out)
 			_ : compiler.pointer_sized = x64.normalize_int(out, bits, signed)
 		}
-		max : (T: deduced type, a: T, b: T) -> T
-		min : (T: deduced type, a: T, b: T) -> T
+		maximum : (T: deduced type, a: T, b: T) -> T
+		minimum : (T: deduced type, a: T, b: T) -> T
 		is_negative : (T: deduced type, v: T) -> machine.u1 = {
 			zero : compiler.pointer_sized = 0
 			one : compiler.pointer_sized = 1
@@ -1264,6 +1628,213 @@ export std : namespace = {
 			_ : compiler.pointer_sized = x64.emit_modrm_ext(three, seven, operand)
 			_ : compiler.pointer_sized = x64.emit_byte(zero)
 			_ : compiler.pointer_sized = x64.setcc_out(out, cc)
+		}
+
+		// Hardware `bsr`-based leading-zero count (`0..64`, returning `bits` on zero input).
+		leading_zeros : (T: deduced type, v: T) -> T = {
+			one : compiler.pointer_sized = 1
+			three : compiler.pointer_sized = 3
+			six : compiler.pointer_sized = 6
+			zero_u1 : machine.u1 = 0
+			p0f : compiler.pointer_sized = 0x0F
+			opbd : compiler.pointer_sized = 0xBD
+			op74 : compiler.pointer_sized = 0x74
+			op83 : compiler.pointer_sized = 0x83
+			opeb : compiler.pointer_sized = 0xEB
+			opc7 : compiler.pointer_sized = 0xC7
+			disp6 : compiler.pointer_sized = 6
+			disp7 : compiler.pointer_sized = 7
+			zero : compiler.pointer_sized = 0
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			operand : compiler.assembler.register = compiler.assembler.register_for(T, v)
+			kind : compiler.entity = std.meta.entity_of(T)
+			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			_ : compiler.pointer_sized = x64.mov_rr(out, operand)
+			_ : compiler.pointer_sized = x64.normalize_int(out, bits, zero_u1)
+			is1 : machine.u1 = std.integer.is_equal(bits, one)
+			b1 : block = {
+				_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, out)
+				_ : compiler.pointer_sized = x64.emit_byte(op83)
+				_ : compiler.pointer_sized = x64.emit_modrm_ext(three, six, out)
+				_ : compiler.pointer_sized = x64.emit_byte(one)
+			}
+			bwide : block = {
+				mask : compiler.pointer_sized = std.integer.subtract(bits, one)
+				_ : compiler.pointer_sized = x64.emit_rex(one, out, out)
+				_ : compiler.pointer_sized = x64.emit_byte(p0f)
+				_ : compiler.pointer_sized = x64.emit_byte(opbd)
+				_ : compiler.pointer_sized = x64.emit_modrm(three, out, out)
+				_ : compiler.pointer_sized = x64.emit_byte(op74)
+				_ : compiler.pointer_sized = x64.emit_byte(disp6)
+				_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, out)
+				_ : compiler.pointer_sized = x64.emit_byte(op83)
+				_ : compiler.pointer_sized = x64.emit_modrm_ext(three, six, out)
+				_ : compiler.pointer_sized = x64.emit_byte(mask)
+				_ : compiler.pointer_sized = x64.emit_byte(opeb)
+				_ : compiler.pointer_sized = x64.emit_byte(disp7)
+				_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, out)
+				_ : compiler.pointer_sized = x64.emit_byte(opc7)
+				_ : compiler.pointer_sized = x64.emit_modrm_ext(three, zero, out)
+				_ : compiler.pointer_sized = x64.emit_u32(bits)
+			}
+			_ : void = std.if(is1, b1, bwide)
+		}
+
+		// Hardware `bsf`-based trailing-zero count (`0..64`, returning `bits` on zero input).
+		trailing_zeros : (T: deduced type, v: T) -> T = {
+			one : compiler.pointer_sized = 1
+			three : compiler.pointer_sized = 3
+			six : compiler.pointer_sized = 6
+			zero_u1 : machine.u1 = 0
+			p0f : compiler.pointer_sized = 0x0F
+			opbc : compiler.pointer_sized = 0xBC
+			op75 : compiler.pointer_sized = 0x75
+			op83 : compiler.pointer_sized = 0x83
+			opc7 : compiler.pointer_sized = 0xC7
+			disp7 : compiler.pointer_sized = 7
+			zero : compiler.pointer_sized = 0
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			operand : compiler.assembler.register = compiler.assembler.register_for(T, v)
+			kind : compiler.entity = std.meta.entity_of(T)
+			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			_ : compiler.pointer_sized = x64.mov_rr(out, operand)
+			_ : compiler.pointer_sized = x64.normalize_int(out, bits, zero_u1)
+			is1 : machine.u1 = std.integer.is_equal(bits, one)
+			b1 : block = {
+				_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, out)
+				_ : compiler.pointer_sized = x64.emit_byte(op83)
+				_ : compiler.pointer_sized = x64.emit_modrm_ext(three, six, out)
+				_ : compiler.pointer_sized = x64.emit_byte(one)
+			}
+			bwide : block = {
+				_ : compiler.pointer_sized = x64.emit_rex(one, out, out)
+				_ : compiler.pointer_sized = x64.emit_byte(p0f)
+				_ : compiler.pointer_sized = x64.emit_byte(opbc)
+				_ : compiler.pointer_sized = x64.emit_modrm(three, out, out)
+				_ : compiler.pointer_sized = x64.emit_byte(op75)
+				_ : compiler.pointer_sized = x64.emit_byte(disp7)
+				_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, out)
+				_ : compiler.pointer_sized = x64.emit_byte(opc7)
+				_ : compiler.pointer_sized = x64.emit_modrm_ext(three, zero, out)
+				_ : compiler.pointer_sized = x64.emit_u32(bits)
+			}
+			_ : void = std.if(is1, b1, bwide)
+		}
+
+		// Hardware `bswap` (32/64-bit) and `rol r16, 8` (16-bit) byte reversal.
+		byte_swap : (T: deduced type, v: T) -> T = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			three : compiler.pointer_sized = 3
+			%8 : compiler.pointer_sized = 8
+			%16 : compiler.pointer_sized = 16
+			%32 : compiler.pointer_sized = 32
+			p66 : compiler.pointer_sized = 0x66
+			p0f : compiler.pointer_sized = 0x0F
+			opc1 : compiler.pointer_sized = 0xC1
+			opc8 : compiler.pointer_sized = 0xC8
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			operand : compiler.assembler.register = compiler.assembler.register_for(T, v)
+			kind : compiler.entity = std.meta.entity_of(T)
+			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			signed : machine.u1 = std.meta.numbers.is_signed(kind)
+			_ : compiler.pointer_sized = x64.mov_rr(out, operand)
+			is8 : machine.u1 = std.integer.is_equal(bits, %8)
+			is16 : machine.u1 = std.integer.is_equal(bits, %16)
+			is32 : machine.u1 = std.integer.is_equal(bits, %32)
+			b8 : block = {}
+			bwide : block = {
+				b16 : block = {
+					_ : compiler.pointer_sized = x64.emit_byte(p66)
+					_ : compiler.pointer_sized = x64.emit_rex_opt(machine.rax, out)
+					_ : compiler.pointer_sized = x64.emit_byte(opc1)
+					_ : compiler.pointer_sized = x64.emit_modrm_ext(three, zero, out)
+					_ : compiler.pointer_sized = x64.emit_byte(%8)
+					_ : compiler.pointer_sized = x64.normalize_int(out, bits, signed)
+				}
+				b3264 : block = {
+					low : compiler.pointer_sized = x64.low3(out)
+					op_bswap : compiler.pointer_sized = std.integer.bitwise_or(opc8, low)
+					b32 : block = {
+						_ : compiler.pointer_sized = x64.emit_rex_opt(machine.rax, out)
+						_ : compiler.pointer_sized = x64.emit_byte(p0f)
+						_ : compiler.pointer_sized = x64.emit_byte(op_bswap)
+						_ : compiler.pointer_sized = x64.normalize_int(out, bits, signed)
+					}
+					b64 : block = {
+						_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, out)
+						_ : compiler.pointer_sized = x64.emit_byte(p0f)
+						_ : compiler.pointer_sized = x64.emit_byte(op_bswap)
+					}
+					_ : void = std.if(is32, b32, b64)
+				}
+				_ : void = std.if(is16, b16, b3264)
+			}
+			_ : void = std.if(is8, b8, bwide)
+		}
+
+		// Hardware `rol` rotate left.
+		rotate_left : (T: deduced type, v: T, amount: T) -> T = {
+			_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx)
+			ext_rol : compiler.pointer_sized = 0
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, v)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, amount)
+			kind : compiler.entity = std.meta.entity_of(T)
+			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			signed : machine.u1 = std.meta.numbers.is_signed(kind)
+			_ : compiler.pointer_sized = x64.rotate_gpr(out, left, right, ext_rol, bits, signed)
+		}
+
+		// Hardware `ror` rotate right.
+		rotate_right : (T: deduced type, v: T, amount: T) -> T = {
+			_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx)
+			ext_ror : compiler.pointer_sized = 1
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, v)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, amount)
+			kind : compiler.entity = std.meta.entity_of(T)
+			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			signed : machine.u1 = std.meta.numbers.is_signed(kind)
+			_ : compiler.pointer_sized = x64.rotate_gpr(out, left, right, ext_ror, bits, signed)
+		}
+		shift_left : (T: deduced type, a: T, b: T) -> T = {
+			_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx)
+			ext_shl : compiler.pointer_sized = 4
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			kind : compiler.entity = std.meta.entity_of(T)
+			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			signed : machine.u1 = std.meta.numbers.is_signed(kind)
+			_ : compiler.pointer_sized = x64.shift_gpr(out, left, right, ext_shl, bits, signed)
+		}
+		shift_right : (T: deduced type, a: T, b: T) -> T = {
+			_ : void = compiler.assembler.clobber_registers(machine.rax, machine.rcx)
+			ext_sar : compiler.pointer_sized = 7
+			ext_shr : compiler.pointer_sized = 5
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			kind : compiler.entity = std.meta.entity_of(T)
+			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			signed : machine.u1 = std.meta.numbers.is_signed(kind)
+			ext : compiler.pointer_sized = x64.pick(signed, ext_sar, ext_shr)
+			_ : compiler.pointer_sized = x64.shift_gpr(out, left, right, ext, bits, signed)
+		}
+		bitwise_xor : (T: deduced type, a: T, b: T) -> T = {
+			op_xor : compiler.pointer_sized = 0x33
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = x64.binop_gpr(op_xor, out, left, right)
+		}
+		bitwise_or : (T: deduced type, a: T, b: T) -> T = {
+			op_or : compiler.pointer_sized = 0x0B
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = x64.binop_gpr(op_or, out, left, right)
 		}
 	}
 
@@ -1479,7 +2050,7 @@ export std : namespace = {
 			}
 			_ : void = std.if(is16, neg16, neg_sse)
 		}
-		max : (T: deduced type, a: T, b: T) -> T = {
+		maximum : (T: deduced type, a: T, b: T) -> T = {
 			op : compiler.pointer_sized = 0x5F
 			out : compiler.assembler.register = compiler.assembler.return_register(T)
 			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
@@ -1487,7 +2058,7 @@ export std : namespace = {
 			kind : compiler.entity = std.meta.entity_of(T)
 			_ : compiler.pointer_sized = x64.emit_float_arith(kind, op, out, left, right)
 		}
-		min : (T: deduced type, a: T, b: T) -> T = {
+		minimum : (T: deduced type, a: T, b: T) -> T = {
 			op : compiler.pointer_sized = 0x5D
 			out : compiler.assembler.register = compiler.assembler.return_register(T)
 			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
@@ -1619,12 +2190,89 @@ export std : namespace = {
 					in32 : machine.u1 = std.integer.is_less_equal(eff_in_bits, %32)
 					pref : compiler.pointer_sized = x64.pick(in32, pf3, pf2)
 					op2c : compiler.pointer_sized = 0x2C
-					_ : compiler.pointer_sized = x64.emit_byte(pref)
-					_ : compiler.pointer_sized = x64.emit_rex(one, out, src_reg)
-					_ : compiler.pointer_sized = x64.emit_byte(p0f)
-					_ : compiler.pointer_sized = x64.emit_byte(op2c)
-					_ : compiler.pointer_sized = x64.emit_modrm(three, out, src_reg)
-					_ : compiler.pointer_sized = x64.normalize_int(out, out_bits, to_signed)
+					is_u64_w : machine.u1 = std.integer.is_equal(out_bits, %64)
+					not_to_signed : machine.u1 = std.logical_not(to_signed)
+					is_u64 : machine.u1 = std.logical_and(is_u64_w, not_to_signed)
+					u64_blk : block = {
+						// Handle unsigned 64-bit targets in `[2^63, 2^64)` via threshold compare against `2^63`.
+						five : compiler.pointer_sized = 5
+						%63 : compiler.pointer_sized = 63
+						p66 : compiler.pointer_sized = 0x66
+						op2e : compiler.pointer_sized = 0x2E
+						op5c : compiler.pointer_sized = 0x5C
+						op73 : compiler.pointer_sized = 0x73
+						opba : compiler.pointer_sized = 0xBA
+						opeb : compiler.pointer_sized = 0xEB
+						opf7 : compiler.pointer_sized = 0xF7
+						lim_f32 : compiler.pointer_sized = 0x5F000000
+						lim_f64 : compiler.pointer_sized = 0x43E0000000000000
+						lim_bits : compiler.pointer_sized = x64.pick(in32, lim_f32, lim_f64)
+						w_lim : compiler.pointer_sized = x64.pick(in32, zero, one)
+						_ : compiler.pointer_sized = x64.movabs_imm64(out, lim_bits)
+						_ : compiler.pointer_sized = x64.mov_xmm_gpr(w_lim, machine.xmm15, out)
+						emit_p66 : block = {
+							_ : compiler.pointer_sized = x64.emit_byte(p66)
+						}
+						no_p66 : block = {}
+						not_in32 : machine.u1 = std.logical_not(in32)
+						_ : void = std.if(not_in32, emit_p66, no_p66)
+						_ : compiler.pointer_sized = x64.emit_rex_opt(src_reg, machine.xmm15)
+						_ : compiler.pointer_sized = x64.emit_byte(p0f)
+						_ : compiler.pointer_sized = x64.emit_byte(op2e)
+						_ : compiler.pointer_sized = x64.emit_modrm(three, src_reg, machine.xmm15)
+						// `jae slow` (`CF == 0`, so `src_reg >= 2^63` and not NaN).
+						_ : compiler.pointer_sized = x64.emit_byte(op73)
+						jae_pos : compiler.pointer_sized = compiler.position(object.code)
+						_ : compiler.pointer_sized = x64.emit_byte(zero)
+						// Fast path: `src_reg < 2^63` (or NaN).
+						_ : compiler.pointer_sized = x64.emit_byte(pref)
+						_ : compiler.pointer_sized = x64.emit_rex(one, out, src_reg)
+						_ : compiler.pointer_sized = x64.emit_byte(p0f)
+						_ : compiler.pointer_sized = x64.emit_byte(op2c)
+						_ : compiler.pointer_sized = x64.emit_modrm(three, out, src_reg)
+						// `jmp done`
+						_ : compiler.pointer_sized = x64.emit_byte(opeb)
+						jmp_pos : compiler.pointer_sized = compiler.position(object.code)
+						_ : compiler.pointer_sized = x64.emit_byte(zero)
+						slow_pos : compiler.pointer_sized = compiler.position(object.code)
+						// Slow path: `xmm15 = 2^63 - src_reg; out = cvtts*2si(xmm15); neg out; bts out, 63`.
+						_ : compiler.pointer_sized = x64.emit_byte(pref)
+						_ : compiler.pointer_sized = x64.emit_rex_opt(machine.xmm15, src_reg)
+						_ : compiler.pointer_sized = x64.emit_byte(p0f)
+						_ : compiler.pointer_sized = x64.emit_byte(op5c)
+						_ : compiler.pointer_sized = x64.emit_modrm(three, machine.xmm15, src_reg)
+						_ : compiler.pointer_sized = x64.emit_byte(pref)
+						_ : compiler.pointer_sized = x64.emit_rex(one, out, machine.xmm15)
+						_ : compiler.pointer_sized = x64.emit_byte(p0f)
+						_ : compiler.pointer_sized = x64.emit_byte(op2c)
+						_ : compiler.pointer_sized = x64.emit_modrm(three, out, machine.xmm15)
+						_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, out)
+						_ : compiler.pointer_sized = x64.emit_byte(opf7)
+						_ : compiler.pointer_sized = x64.emit_modrm_ext(three, three, out)
+						_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, out)
+						_ : compiler.pointer_sized = x64.emit_byte(p0f)
+						_ : compiler.pointer_sized = x64.emit_byte(opba)
+						_ : compiler.pointer_sized = x64.emit_modrm_ext(three, five, out)
+						_ : compiler.pointer_sized = x64.emit_byte(%63)
+						done_pos : compiler.pointer_sized = compiler.position(object.code)
+						jae_next : compiler.pointer_sized = std.integer.add(jae_pos, one)
+						jae_disp : compiler.pointer_sized = std.integer.subtract(slow_pos, jae_next)
+						jae_byte : compiler.byte = compiler.truncate_to_byte(jae_disp)
+						_ : compiler.byte = compiler.patch(object.code, jae_pos, jae_byte)
+						jmp_next : compiler.pointer_sized = std.integer.add(jmp_pos, one)
+						jmp_disp : compiler.pointer_sized = std.integer.subtract(done_pos, jmp_next)
+						jmp_byte : compiler.byte = compiler.truncate_to_byte(jmp_disp)
+						_ : compiler.byte = compiler.patch(object.code, jmp_pos, jmp_byte)
+					}
+					direct_blk : block = {
+						_ : compiler.pointer_sized = x64.emit_byte(pref)
+						_ : compiler.pointer_sized = x64.emit_rex(one, out, src_reg)
+						_ : compiler.pointer_sized = x64.emit_byte(p0f)
+						_ : compiler.pointer_sized = x64.emit_byte(op2c)
+						_ : compiler.pointer_sized = x64.emit_modrm(three, out, src_reg)
+						_ : compiler.pointer_sized = x64.normalize_int(out, out_bits, to_signed)
+					}
+					_ : void = std.if(is_u64, u64_blk, direct_blk)
 				}
 				_ : void = std.if(to_flt, flt_to_flt, flt_to_int)
 			}
@@ -1753,42 +2401,20 @@ export std : namespace = {
 		_ : void = std.if(is16, do16, do_sse)
 	}
 
-	shift_left : (T: deduced type, a: T, b: T) -> T = {
-		ext_shl : compiler.pointer_sized = 4
-		out : compiler.assembler.register = compiler.assembler.return_register(T)
-		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
-		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
-		kind : compiler.entity = std.meta.entity_of(T)
-		bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
-		signed : machine.u1 = std.meta.numbers.is_signed(kind)
-		_ : compiler.pointer_sized = x64.shift_gpr(out, left, right, ext_shl, bits, signed)
+	// Baseline SSE1 `prefetcht0 [ptr]` (`0F 18 /1`).
+	prefetch_t : type = (Tptr: deduced type, pointer: Tptr, write: machine.u1 = 0, locality: machine.u8 = 3) -> void
+	_ : type = compiler.never_comptime(prefetch_t)
+	prefetch : prefetch_t = {
+		zero : compiler.pointer_sized = 0
+		p0f : compiler.pointer_sized = 0x0F
+		op18 : compiler.pointer_sized = 0x18
+		ptr : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
+		_ : compiler.pointer_sized = x64.emit_rex_opt(machine.rax, ptr)
+		_ : compiler.pointer_sized = x64.emit_byte(p0f)
+		_ : compiler.pointer_sized = x64.emit_byte(op18)
+		_ : compiler.pointer_sized = x64.emit_mem_disp32(machine.rcx, ptr, zero)
 	}
-	shift_right : (T: deduced type, a: T, b: T) -> T = {
-		ext_sar : compiler.pointer_sized = 7
-		ext_shr : compiler.pointer_sized = 5
-		out : compiler.assembler.register = compiler.assembler.return_register(T)
-		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
-		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
-		kind : compiler.entity = std.meta.entity_of(T)
-		bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
-		signed : machine.u1 = std.meta.numbers.is_signed(kind)
-		ext : compiler.pointer_sized = x64.pick(signed, ext_sar, ext_shr)
-		_ : compiler.pointer_sized = x64.shift_gpr(out, left, right, ext, bits, signed)
-	}
-	bitwise_xor : (T: deduced type, a: T, b: T) -> T = {
-		op_xor : compiler.pointer_sized = 0x33
-		out : compiler.assembler.register = compiler.assembler.return_register(T)
-		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
-		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
-		_ : compiler.pointer_sized = x64.binop_gpr(op_xor, out, left, right)
-	}
-	bitwise_or : (T: deduced type, a: T, b: T) -> T = {
-		op_or : compiler.pointer_sized = 0x0B
-		out : compiler.assembler.register = compiler.assembler.return_register(T)
-		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
-		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
-		_ : compiler.pointer_sized = x64.binop_gpr(op_or, out, left, right)
-	}
+
 	logical_not : (v: machine.u1) -> machine.u1 = {
 		one : compiler.pointer_sized = 1
 		three : compiler.pointer_sized = 3

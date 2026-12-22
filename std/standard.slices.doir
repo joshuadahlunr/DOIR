@@ -1,0 +1,265 @@
+// Canonical non-owning contiguous slice views (`std.slices`) pasted into `std` by `std/standard.doir`.
+// A slice is a two-word `{ data: pointer(T), length: pointer_sized }` value suitable for every frontend (including Creek `T[]`) and target ABI.
+
+export slices : namespace = {
+	// Memoized canonical `{ data: pointer(T), length: pointer_sized }` slice type constructor.
+	slice_t : type = (T: type) -> type
+	_ : type = std.types.always_comptime(slice_t)
+	export slice : slice_t = {
+		Tptr : type = std.types.pointer(T)
+		res : type = {
+			data : Tptr
+			length : std.pointer_sized
+		}
+		_ : _ = std.return(res)
+	}
+
+	// Constructs a slice `Ts` from raw element pointer `ptr` and element count `len`.
+	make_t : type = (Ts: deduced type, Tptr: deduced type, ptr: Tptr, len: std.pointer_sized) -> Ts
+	_ : type = std.functions.always_inline(make_t)
+	export make : make_t = {
+		i0 : std.pointer_sized = 0
+		i1 : std.pointer_sized = 1
+		f_data : std.meta.entity = std.types.field(Ts, i0)
+		f_len : std.meta.entity = std.types.field(Ts, i1)
+		TsPtr : type = std.types.pointer(Ts)
+		slot : TsPtr = std.stack.allocate(Ts)
+		_ : Tptr = std.pointers.store_field(slot, f_data, ptr)
+		_ : std.pointer_sized = std.pointers.store_field(slot, f_len, len)
+		out : Ts = std.pointers.load(slot)
+		_ : _ = std.return(out)
+	}
+
+	// Constructs an empty `{ null, 0 }` slice of deduced slice type `Ts`.
+	empty_t : type = (Ts: deduced type) -> Ts
+	_ : type = std.functions.always_inline(empty_t)
+	export empty : empty_t = {
+		i0 : std.pointer_sized = 0
+		Tptr : type = std.types.field_type(Ts, i0)
+		nil_c : Tptr = std.pointers.null()
+		nil_r : Tptr = std.comptime_to_runtime_if_needed(nil_c)
+		z_c : std.pointer_sized = 0
+		z_r : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+		out : Ts = make(nil_r, z_r)
+		_ : _ = std.return(out)
+	}
+
+	// Returns the base data pointer of slice `s`.
+	pointer_t : type = (Tret: deduced type, Ts: deduced type, s: Ts) -> Tret
+	_ : type = std.functions.always_inline(pointer_t)
+	export pointer : pointer_t = {
+		i0 : std.pointer_sized = 0
+		f_data : std.meta.entity = std.types.field(Ts, i0)
+		TsPtr : type = std.types.pointer(Ts)
+		slot : TsPtr = std.stack.allocate(Ts)
+		_ : Ts = std.pointers.store(slot, s)
+		out : Tret = std.pointers.load_field(slot, f_data)
+		_ : _ = std.return(out)
+	}
+
+	// Returns the element count of slice `s`.
+	length_t : type = (Ts: deduced type, s: Ts) -> std.pointer_sized
+	_ : type = std.functions.always_inline(length_t)
+	export length : length_t = {
+		i1 : std.pointer_sized = 1
+		f_len : std.meta.entity = std.types.field(Ts, i1)
+		TsPtr : type = std.types.pointer(Ts)
+		slot : TsPtr = std.stack.allocate(Ts)
+		_ : Ts = std.pointers.store(slot, s)
+		out : std.pointer_sized = std.pointers.load_field(slot, f_len)
+		_ : _ = std.return(out)
+	}
+
+	// Returns `true` when slice `s` has zero elements.
+	is_empty_t : type = (Ts: deduced type, s: Ts) -> std.u1
+	_ : type = std.functions.always_inline(is_empty_t)
+	export is_empty : is_empty_t = {
+		z_c : std.pointer_sized = 0
+		z_r : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+		n : std.pointer_sized = length(s)
+		out : std.u1 = std.integer.is_equal(n, z_r)
+		_ : _ = std.return(out)
+	}
+
+	// Bounds-checked element pointer `&s[index]`; halts if `index >= s.length`.
+	at_t : type = (Tret: deduced type, Ts: deduced type, s: Ts, index: std.pointer_sized) -> Tret
+	_ : type = std.functions.always_inline(at_t)
+	export at : at_t = {
+		i0 : std.pointer_sized = 0
+		Tptr : type = std.types.field_type(Ts, i0)
+		n : std.pointer_sized = length(s)
+		in_b : std.u1 = std.integer.is_less(index, n)
+		ok_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		trap_b : block = {
+			_ : void = std.halt()
+		}
+		_ : void = std.if(in_b, ok_b, trap_b)
+		base : Tptr = pointer(s)
+		elem : Tptr = std.pointers.element_pointer(base, index)
+		out : Tret = std.reinterpret_bits(elem)
+		_ : _ = std.return(out)
+	}
+
+	// Bounds-checked half-open subslice `s[start ..< stop]`; halts if `start > stop` or `stop > s.length`.
+	subslice_t : type = (Ts: deduced type, s: Ts, start: std.pointer_sized, stop: std.pointer_sized) -> Ts
+	_ : type = std.functions.always_inline(subslice_t)
+	export subslice : subslice_t = {
+		i0 : std.pointer_sized = 0
+		Tptr : type = std.types.field_type(Ts, i0)
+		n : std.pointer_sized = length(s)
+		ok_lo : std.u1 = std.integer.is_less_equal(start, stop)
+		ok_hi : std.u1 = std.integer.is_less_equal(stop, n)
+		ok : std.u1 = std.logical_and(ok_lo, ok_hi)
+		ok_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		trap_b : block = {
+			_ : void = std.halt()
+		}
+		_ : void = std.if(ok, ok_b, trap_b)
+		base : Tptr = pointer(s)
+		new_len : std.pointer_sized = std.integer.subtract(stop, start)
+		z_c : std.pointer_sized = 0
+		z_r : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+		is_z : std.u1 = std.integer.is_equal(start, z_r)
+		keep_b : block = { _ : _ = std.block_result(base) ; }
+		off_b : block = {
+			p : Tptr = std.pointers.element_pointer(base, start)
+			_ : _ = std.block_result(p)
+		}
+		new_ptr : Tptr = std.if(is_z, keep_b, off_b)
+		out : Ts = make(new_ptr, new_len)
+		_ : _ = std.return(out)
+	}
+
+	// Fills every element of slice `s` with `value`.
+	fill_t : type = (Ts: deduced type, Te: deduced type, s: Ts, value: Te) -> void
+	export fill : fill_t = {
+		i0 : std.pointer_sized = 0
+		Tptr : type = std.types.field_type(Ts, i0)
+		PsPtr : type = std.types.pointer(std.pointer_sized)
+		base : Tptr = pointer(s)
+		n : std.pointer_sized = length(s)
+		z_c : std.pointer_sized = 0
+		o_c : std.pointer_sized = 1
+		z_r : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+		o_r : std.pointer_sized = std.comptime_to_runtime_if_needed(o_c)
+		idx_slot : PsPtr = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(idx_slot, z_r)
+		more_b : block = {
+			cur : std.pointer_sized = std.pointers.load(idx_slot)
+			lt : std.u1 = std.integer.is_less(cur, n)
+			_ : _ = std.block_result(lt)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(idx_slot)
+			ep : Tptr = std.pointers.element_pointer(base, cur)
+			_ : Te = std.pointers.store(ep, value)
+			nxt : std.pointer_sized = std.integer.add(cur, o_r)
+			_ : std.pointer_sized = std.pointers.store(idx_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(more_b, step_b)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Copies `min(dst.length, src.length)` elements from `src` to `dst` and returns how many were copied.
+	copy_t : type = (Ts: deduced type, dst: Ts, src: Ts) -> std.pointer_sized
+	export copy : copy_t = {
+		i0 : std.pointer_sized = 0
+		Tptr : type = std.types.field_type(Ts, i0)
+		Te : type = std.types.element_type(Tptr)
+		PsPtr : type = std.types.pointer(std.pointer_sized)
+		dst_p : Tptr = pointer(dst)
+		src_p : Tptr = pointer(src)
+		dn : std.pointer_sized = length(dst)
+		sn : std.pointer_sized = length(src)
+		d_lt : std.u1 = std.integer.is_less(dn, sn)
+		use_d : block = { _ : _ = std.block_result(dn) ; }
+		use_s : block = { _ : _ = std.block_result(sn) ; }
+		count : std.pointer_sized = std.if(d_lt, use_d, use_s)
+		z_c : std.pointer_sized = 0
+		o_c : std.pointer_sized = 1
+		z_r : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+		o_r : std.pointer_sized = std.comptime_to_runtime_if_needed(o_c)
+		idx_slot : PsPtr = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(idx_slot, z_r)
+		more_b : block = {
+			cur : std.pointer_sized = std.pointers.load(idx_slot)
+			lt : std.u1 = std.integer.is_less(cur, count)
+			_ : _ = std.block_result(lt)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(idx_slot)
+			sp : Tptr = std.pointers.element_pointer(src_p, cur)
+			dp : Tptr = std.pointers.element_pointer(dst_p, cur)
+			v : Te = std.pointers.load(sp)
+			_ : Te = std.pointers.store(dp, v)
+			nxt : std.pointer_sized = std.integer.add(cur, o_r)
+			_ : std.pointer_sized = std.pointers.store(idx_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(more_b, step_b)
+		_ : _ = std.return(count)
+	}
+
+	// Element-wise structural equality over two slices `a` and `b` using `std.equals`.
+	equal_t : type = (Ts: deduced type, a: Ts, b: Ts) -> std.u1
+	export equal : equal_t = {
+		i0 : std.pointer_sized = 0
+		Tptr : type = std.types.field_type(Ts, i0)
+		Te : type = std.types.element_type(Tptr)
+		PsPtr : type = std.types.pointer(std.pointer_sized)
+		an : std.pointer_sized = length(a)
+		bn : std.pointer_sized = length(b)
+		same_len : std.u1 = std.integer.is_equal(an, bn)
+		diff_b : block = {
+			f_c : std.u1 = std.false
+			f_r : std.u1 = std.comptime_to_runtime_if_needed(f_c)
+			_ : _ = std.block_result(f_r)
+		}
+		cmp_b : block = {
+			ap : Tptr = pointer(a)
+			bp : Tptr = pointer(b)
+			z_c : std.pointer_sized = 0
+			o_c : std.pointer_sized = 1
+			z_r : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			o_r : std.pointer_sized = std.comptime_to_runtime_if_needed(o_c)
+			t_c : std.u1 = std.true
+			t_r : std.u1 = std.comptime_to_runtime_if_needed(t_c)
+			f_c : std.u1 = std.false
+			f_r : std.u1 = std.comptime_to_runtime_if_needed(f_c)
+			idx_slot : PsPtr = std.stack.allocate(std.pointer_sized)
+			eq_slot : std.u1_pointer = std.stack.allocate(std.u1)
+			_ : std.pointer_sized = std.pointers.store(idx_slot, z_r)
+			_ : std.u1 = std.pointers.store(eq_slot, t_r)
+			more_b : block = {
+				cur : std.pointer_sized = std.pointers.load(idx_slot)
+				still : std.u1 = std.pointers.load(eq_slot)
+				lt : std.u1 = std.integer.is_less(cur, an)
+				go : std.u1 = std.logical_and(still, lt)
+				_ : _ = std.block_result(go)
+			}
+			step_b : block = {
+				cur : std.pointer_sized = std.pointers.load(idx_slot)
+				pa : Tptr = std.pointers.element_pointer(ap, cur)
+				pb : Tptr = std.pointers.element_pointer(bp, cur)
+				va : Te = std.pointers.load(pa)
+				vb : Te = std.pointers.load(pb)
+				same : std.u1 = std.equals(va, vb)
+				keep_b : block = { _ : _ = std.block_result(std.nothing) ; }
+				fail_b : block = {
+					_ : std.u1 = std.pointers.store(eq_slot, f_r)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(same, keep_b, fail_b)
+				nxt : std.pointer_sized = std.integer.add(cur, o_r)
+				_ : std.pointer_sized = std.pointers.store(idx_slot, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more_b, step_b)
+			ans : std.u1 = std.pointers.load(eq_slot)
+			_ : _ = std.block_result(ans)
+		}
+		out : std.u1 = std.if(same_len, cmp_b, diff_b)
+		_ : _ = std.return(out)
+	}
+}

@@ -1023,7 +1023,7 @@ private bool appendImportLine(ref fp.string.String out_, const(char)[] variableN
 	fp.string.String absPath;
 	scope(exit) fp.string.free(absPath);
 	if (!resolveAbsolutePath(rawPath, absPath)) return false;
-	return fp.string.append(out_, variableName, " : std.c_string = \"")
+	return fp.string.append(out_, variableName, " : std.null_terminated_string = \"")
 		&& appendEscapedString(out_, fp.string.slice(absPath))
 		&& fp.string.append(out_, "\"\n_ : std.pointer_sized = std.import(", variableName, ")\n");
 }
@@ -1055,27 +1055,27 @@ private bool buildHarnessSource(const(fp.string.String)[] testFiles, ref const T
 	const entryBody = isPosixX64
 		? "\t__tr_ct : testing.trap_runner_ptr = std.functions.address(testing_posix.run_isolated)\n"
 			~ "\t__tr_rt : testing.trap_runner_ptr = std.comptime_to_runtime(__tr_ct)\n"
-			~ "\t__failed : std.numbers.u64 = testing.run_discovered_tests_with_trap(__tr_rt)\n"
+			~ "\t__failed : std.u64 = testing.run_discovered_tests_with_trap(__tr_rt)\n"
 			~ "\t_ : _ = std.return(__failed)\n}\n"
-		: "\t__failed : std.numbers.u64 = testing.run_discovered_tests()\n"
+		: "\t__failed : std.u64 = testing.run_discovered_tests()\n"
 			~ "\t_ : _ = std.return(__failed)\n}\n";
-	if (!fp.string.append(out_, "__doir_test_entry_t : type = () -> std.numbers.u64\n"
+	if (!fp.string.append(out_, "__doir_test_entry_t : type = () -> std.u64\n"
 		~ "_ : type = std.types.never_comptime(__doir_test_entry_t)\n"
 		~ "__doir_test_entry : __doir_test_entry_t = {\n", entryBody)) return false;
 	if (!fp.string.append(out_, "__doir_flt : compiler.byte_pointer = \"") || !appendEscapedString(out_, opts.filter)) return false;
 	if (!fp.string.append(out_, "\"\n__doir_tag : compiler.byte_pointer = \"") || !appendEscapedString(out_, opts.tag)) return false;
 	return fp.string.append(out_, "\"\n__doir_entry_e : compiler.entity = compiler.entity_of(__doir_test_entry)\n"
 		~ "_ : void = testing.synthesize_runner_filtered(__doir_entry_e, __doir_flt, __doir_tag)\n"
-		~ "__doir_failed : std.numbers.u64 = __doir_test_entry()\n"
-		~ "__doir_z64 : std.numbers.u64 = 0\n"
-		~ "__doir_z64_rt : std.numbers.u64 = std.comptime_to_runtime(__doir_z64)\n"
+		~ "__doir_failed : std.u64 = __doir_test_entry()\n"
+		~ "__doir_z64 : std.u64 = 0\n"
+		~ "__doir_z64_rt : std.u64 = std.comptime_to_runtime(__doir_z64)\n"
 		~ "__doir_bad : std.u1 = std.integer.is_not_equal(__doir_failed, __doir_z64_rt)\n"
-		~ "__doir_c0 : std.numbers.u8 = 0\n__doir_c1 : std.numbers.u8 = 1\n"
-		~ "__doir_r0 : std.numbers.u8 = std.comptime_to_runtime(__doir_c0)\n"
-		~ "__doir_r1 : std.numbers.u8 = std.comptime_to_runtime(__doir_c1)\n"
+		~ "__doir_c0 : std.u8 = 0\n__doir_c1 : std.u8 = 1\n"
+		~ "__doir_r0 : std.u8 = std.comptime_to_runtime(__doir_c0)\n"
+		~ "__doir_r1 : std.u8 = std.comptime_to_runtime(__doir_c1)\n"
 		~ "__doir_b1 : block = { _ : _ = std.block_result(__doir_r1) ; }\n"
 		~ "__doir_b0 : block = { _ : _ = std.block_result(__doir_r0) ; }\n"
-		~ "__doir_code : std.numbers.u8 = std.if(__doir_bad, __doir_b1, __doir_b0)\n"
+		~ "__doir_code : std.u8 = std.if(__doir_bad, __doir_b1, __doir_b0)\n"
 		~ "_ : void = std.os.process.exit(__doir_code)\n");
 }
 
@@ -1275,7 +1275,7 @@ private bool executeC11Runner(const(ubyte)[] bytes, ref const TestCliOptions opt
 		~ "id_tg : compiler.pointer_sized = compiler.attributes.id_of_type(e_tg)\n"
 		~ "t_pass : () -> void = {\n"
 		~ "\tc1 : std.u1 = std.true\n"
-		~ "\tm : std.c_string = \"ok\"\n"
+		~ "\tm : std.null_terminated_string = \"ok\"\n"
 		~ "\t_ : void = std.diagnostics.assert(c1, m)\n"
 		~ "\t_ : _ = std.return(std.nothing)\n"
 		~ "}\n"
@@ -1287,7 +1287,7 @@ private bool executeC11Runner(const(ubyte)[] bytes, ref const TestCliOptions opt
 		~ "_ : compiler.byte_pointer = compiler.attributes.set(e_pass, id_tg, tags_fast)\n"
 		~ "t_fail_one : () -> void = {\n"
 		~ "\tc0 : std.u1 = std.false\n"
-		~ "\tm : std.c_string = \"first failure\"\n"
+		~ "\tm : std.null_terminated_string = \"first failure\"\n"
 		~ "\t_ : void = std.diagnostics.assert(c0, m)\n"
 		~ "\t_ : _ = std.return(std.nothing)\n"
 		~ "}\n"
@@ -1295,7 +1295,7 @@ private bool executeC11Runner(const(ubyte)[] bytes, ref const TestCliOptions opt
 		~ "_ : compiler.entity = compiler.attributes.mark(e_fail_one, id_ut)\n"
 		~ "t_fail_two : () -> void = {\n"
 		~ "\tc0 : std.u1 = std.false\n"
-		~ "\tm : std.c_string = \"second failure\"\n"
+		~ "\tm : std.null_terminated_string = \"second failure\"\n"
 		~ "\t_ : void = std.diagnostics.assert(c0, m)\n"
 		~ "\t_ : _ = std.return(std.nothing)\n"
 		~ "}\n"
@@ -1303,7 +1303,7 @@ private bool executeC11Runner(const(ubyte)[] bytes, ref const TestCliOptions opt
 		~ "_ : compiler.entity = compiler.attributes.mark(e_fail_two, id_ut)\n"
 		~ "t_trap : () -> void = {\n"
 		~ "\tc0 : std.u1 = std.false\n"
-		~ "\tm : std.c_string = \"expected trap\"\n"
+		~ "\tm : std.null_terminated_string = \"expected trap\"\n"
 		~ "\t_ : void = std.diagnostics.assert(c0, m)\n"
 		~ "\t_ : _ = std.return(std.nothing)\n"
 		~ "}\n"

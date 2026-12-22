@@ -1,0 +1,84 @@
+// Verifies Slice 5B (`1.3`): `std.functions.mark_naked`, `std.functions.mark_no_red_zone` (on function & namespace),
+// and strict O(1) sibling `tail` calls (including 6-register SysV tail call).
+
+// Naked function: zero compiler prologue/epilogue, uses parameters directly in ABI registers (`rdi`, `rsi`) and returns via `x64.ret_u64`.
+export naked_add : (a: std.u64, b: std.u64) -> std.u64 = {
+	s : std.u64 = std.integer.add(a, b)
+	_ : void = x64.ret_u64(s)
+	_ : void = std.unreachable()
+}
+_ : _ = std.functions.mark_naked(naked_add)
+
+// Direct `no_red_zone` function.
+nrz_mul : (a: std.u64, b: std.u64) -> std.u64 = {
+	p : std.u64 = std.integer.multiply(a, b)
+	_ : _ = std.return(p)
+}
+_ : _ = std.functions.mark_no_red_zone(nrz_mul)
+
+// Namespace-inherited `no_red_zone` + 6-register sibling `tail` call.
+kernel_ns : namespace = {
+	export sum6 : (a: std.u64, b: std.u64, c: std.u64, d: std.u64, e: std.u64, f: std.u64) -> std.u64 = {
+		s1 : std.u64 = std.integer.add(a, b)
+		s2 : std.u64 = std.integer.add(s1, c)
+		s3 : std.u64 = std.integer.add(s2, d)
+		s4 : std.u64 = std.integer.add(s3, e)
+		s5 : std.u64 = std.integer.add(s4, f)
+		_ : _ = std.return(s5)
+	}
+	export tail_sum6 : (a: std.u64, b: std.u64, c: std.u64, d: std.u64, e: std.u64, f: std.u64) -> std.u64 = {
+		_ : std.u64 = tail sum6(a, b, c, d, e, f)
+	}
+}
+_ : _ = std.functions.mark_no_red_zone(kernel_ns)
+
+c1 : std.u64 = 10
+c2 : std.u64 = 20
+c3 : std.u64 = 3
+c4 : std.u64 = 4
+c5 : std.u64 = 5
+c6 : std.u64 = 6
+v1 : std.u64 = std.comptime_to_runtime(c1)
+v2 : std.u64 = std.comptime_to_runtime(c2)
+v3 : std.u64 = std.comptime_to_runtime(c3)
+v4 : std.u64 = std.comptime_to_runtime(c4)
+v5 : std.u64 = std.comptime_to_runtime(c5)
+v6 : std.u64 = std.comptime_to_runtime(c6)
+
+r_naked : std.u64 = naked_add(v1, v2)
+r_nrz : std.u64 = nrz_mul(v3, v4)
+r_tail : std.u64 = kernel_ns.tail_sum6(v1, v2, v3, v4, v5, v6)
+
+exp_naked : std.u64 = 30
+exp_nrz : std.u64 = 12
+exp_tail : std.u64 = 48
+e1 : std.u64 = std.comptime_to_runtime(exp_naked)
+e2 : std.u64 = std.comptime_to_runtime(exp_nrz)
+e3 : std.u64 = std.comptime_to_runtime(exp_tail)
+
+ok1 : std.u1 = std.integer.is_equal(r_naked, e1)
+ok2 : std.u1 = std.integer.is_equal(r_nrz, e2)
+ok3 : std.u1 = std.integer.is_equal(r_tail, e3)
+ok12 : std.u1 = std.logical_and(ok1, ok2)
+all_ok : std.u1 = std.logical_and(ok12, ok3)
+
+pass_blk : block = {
+	msg : std.byte_pointer = "strict_tail_and_naked ok\n"
+	msg_ro : std.byte_pointer = std.static.allocate_read_only(msg)
+	msg_rt : std.byte_pointer = std.comptime_to_runtime(msg_ro)
+	len_c : std.pointer_sized = 25
+	len_rt : std.pointer_sized = std.comptime_to_runtime(len_c)
+	out : std.pointer_difference = std.os.files.standard_output()
+	_ : std.pointer_difference = std.os.files.write(out, msg_rt, len_rt)
+	z : std.u8 = 0
+	z_rt : std.u8 = std.comptime_to_runtime(z)
+	_ : void = std.os.process.exit(z_rt)
+}
+
+fail_blk : block = {
+	one : std.u8 = 1
+	one_rt : std.u8 = std.comptime_to_runtime(one)
+	_ : void = std.os.process.exit(one_rt)
+}
+
+_ : void = std.if(all_ok, pass_blk, fail_blk)

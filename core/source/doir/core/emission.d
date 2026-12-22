@@ -14,6 +14,7 @@
 module doir.core.emission;
 
 static import diagnose;
+static import doir.core.attributes;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
@@ -22,6 +23,7 @@ static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
+static import doir.core.limits;
 static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.profile;
@@ -86,6 +88,22 @@ alias TargetRelocationHook = TargetRelocationOutcome function(
 	ulong placeAddr,
 	ubyte* sectionBytes,
 	size_t sectionSize,
+) @nogc nothrow;
+
+/// Outcome returned by a `SymbolManglerHook` callback during `placeSections` (`SYM-Mangle`).
+enum SymbolMangleOutcome : ubyte {
+	unchanged, /// No mangled name produced; fall back to plain `Name`.
+	mangled, /// Callback wrote the mangled symbol name into `outName`.
+	failed, /// Callback reported an error or refused allocation.
+}
+
+/// Optional callback invoked during `placeSections` to evaluate a pure-DOIR `ManglerOverride` hook for `entity` (`SYM-Mangle`).
+alias SymbolManglerHook = SymbolMangleOutcome function(
+	void* context,
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId mangler,
+	ecrs.registry.EntityId entity,
+	ref fp.string.String outName,
 ) @nogc nothrow;
 
 /// Temporary writable byte overlay exposed to `compiler.patch` and `compiler.sections.{byte_at, size}` while `compiler_impl.apply_relocation` runs (`O-Fixup`).
@@ -515,11 +533,7 @@ bool addThinArtifact(ref Emission emission, size_t slice, const(char)[] path, co
 		fp.string.free(thin.path);
 		return false;
 	}
-	if (!fp.dynarray.pushBack(emission.thinArtifacts, thin)) {
-		fp.string.free(thin.path);
-		fp.dynarray.free(thin.bytes);
-		return false;
-	}
+	if (!fp.dynarray.pushBack(emission.thinArtifacts, thin)) return false;
 	return true;
 }
 
@@ -569,7 +583,6 @@ bool addRawArtifact(ref doir.core.evaluation.Evaluation evaluation, ref Emission
 	}
 	immutable newSecIdx = fp.dynarray.size(destination.sections);
 	if (!fp.dynarray.pushBack(destination.sections, copiedSec)) {
-		fp.dynarray.free(copiedSec.bytes);
 		evaluation.refused = true;
 		return false;
 	}
@@ -580,7 +593,6 @@ bool addRawArtifact(ref doir.core.evaluation.Evaluation evaluation, ref Emission
 	}
 	Artifact added = Artifact([site], copiedPath.isNull ? fp.string.String.init : cast(fp.string.String) copiedPath.get, newSecIdx);
 	if (!fp.dynarray.pushBack(destination.artifacts, added)) {
-		fp.string.free(added.path);
 		evaluation.refused = true;
 		return false;
 	}
@@ -643,8 +655,6 @@ bool mergeArtifacts(ref doir.core.evaluation.Evaluation evaluation, ref Emission
 		}
 		immutable newIndex = fp.dynarray.size(destination.sections);
 		if (!fp.dynarray.pushBack(destination.sections, copiedSec)) {
-			fp.string.free(copiedSec.name);
-			fp.dynarray.free(copiedSec.bytes);
 			evaluation.refused = true;
 			return false;
 		}
@@ -658,7 +668,6 @@ bool mergeArtifacts(ref doir.core.evaluation.Evaluation evaluation, ref Emission
 		}
 		if (!pathCopy.isNull) copiedArt.path = cast(fp.string.String) pathCopy.get;
 		if (!fp.dynarray.pushBack(destination.artifacts, copiedArt)) {
-			fp.string.free(copiedArt.path);
 			evaluation.refused = true;
 			return false;
 		}
@@ -779,6 +788,8 @@ private bool spansEqual(const(SpanEntry)[] left, const(SpanEntry)[] right) {
 ///   callTargets = Optional direct lowered call-to-symbol mappings for structured source/IR backends.
 ///   targetRelocHook = Optional callback invoking `compiler_impl.apply_relocation` for intra-object kinds `>= 64` (`O-Fixup`).
 ///   targetRelocContext = Opaque context forwarded to `targetRelocHook`.
+///   symbolManglerHook = Optional callback evaluating pure-DOIR `ManglerOverride` hooks during symbol placement (`SYM-Mangle`).
+///   symbolManglerContext = Opaque context forwarded to `symbolManglerHook`.
 ///
 /// Returns: True if placement and internal relocation resolution succeeded, false on error or refusal.
 /// Examples:
@@ -796,26 +807,31 @@ private bool spansEqual(const(SpanEntry)[] left, const(SpanEntry)[] right) {
 /// assert(placeSections(evaluation, emission, root, root, null, null, placed));
 /// assert(placed.ok);
 /// ---
-bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ecrs.registry.EntityId entry, const(PlacedContribution)[] contributions, const(ecrs.registry.EntityId)[] importedCallees, ref PlacedObject output, const(PlacedCallTarget)[] callTargets = null, TargetRelocationHook targetRelocHook = null, void* targetRelocContext = null) {
+bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ecrs.registry.EntityId entry, const(PlacedContribution)[] contributions, const(ecrs.registry.EntityId)[] importedCallees, ref PlacedObject output, const(PlacedCallTarget)[] callTargets = null, TargetRelocationHook targetRelocHook = null, void* targetRelocContext = null, SymbolManglerHook symbolManglerHook = null, void* symbolManglerContext = null) {
 	free(output);
 	output.entry = entry;
+	MangleDispatch mangle = MangleDispatch(symbolManglerHook, symbolManglerContext);
 	fp.dynarray.DynamicArray!Relocation pendingRelocs;
 	scope(exit) fp.dynarray.free(pendingRelocs);
 	if (!seedPlacedSections(evaluation, emission, output, pendingRelocs)) return abortPlacement(output);
-	if (!placeSectionPointers(evaluation, output)) return abortPlacement(output);
-	if (!placeContributions(evaluation, emission, target, contributions, output, pendingRelocs)) return abortPlacement(output);
-	if (emission.staticPlacement == StaticPlacement.include && !placeStaticSlots(evaluation, emission, target, output, pendingRelocs)) return abortPlacement(output);
-	if (!placeImportedSymbols(evaluation, importedCallees, fp.dynarray.slice(pendingRelocs), output)) return abortPlacement(output);
+	if (!placeSectionPointers(evaluation, mangle, output)) return abortPlacement(output);
+	if (!placeContributions(evaluation, emission, target, contributions, mangle, output, pendingRelocs)) return abortPlacement(output);
+	if (emission.staticPlacement == StaticPlacement.include && !placeStaticSlots(evaluation, emission, target, mangle, output, pendingRelocs)) return abortPlacement(output);
+	if (!placeAliasSymbols(evaluation, mangle, output)) return abortPlacement(output);
+	if (!placeImportedSymbols(evaluation, importedCallees, fp.dynarray.slice(pendingRelocs), mangle, output)) return abortPlacement(output);
 	if (callTargets.length != 0 && !fp.dynarray.concatenate(output.callTargets, callTargets)) {
 		evaluation.refused = true;
 		return abortPlacement(output);
 	}
-	assignSectionAddresses(emission, output);
+	immutable zeroSec = findObjectSection(evaluation, emission, target, "zero");
+	immutable tlsZeroSec = findObjectSection(evaluation, emission, target, "thread_local_zero");
+	immutable customSectionAlign = targetObjectInteger(evaluation, target, "section_page_alignment", 1);
+	assignSectionAddresses(emission, output, customSectionAlign, zeroSec, tlsZeroSec);
 	RelocationContext context;
 	context.bigEndian = targetByteOrder(evaluation, target) != 0;
 	context.codeSection = findObjectSection(evaluation, emission, target, "code");
 	context.tlsDataSection = findObjectSection(evaluation, emission, target, "thread_local_data");
-	context.tlsZeroSection = findObjectSection(evaluation, emission, target, "thread_local_zero");
+	context.tlsZeroSection = tlsZeroSec;
 	context.tlsNegativeOffset = targetObjectInteger(evaluation, target, "tls_negative_offset", 1) != 0;
 	context.keepAllRelocations = emission.outputKind == OutputKind.objectFile || targetObjectInteger(evaluation, target, "relocatable", 0) != 0;
 	context.keepDataAbsRelocations = emission.outputKind == OutputKind.pieExecutable
@@ -892,6 +908,37 @@ bool recordSpan(ref Contribution contribution, ecrs.registry.EntityId entity, si
 		return true;
 	}
 	return fp.dynarray.pushBack(contribution.spans, SpanEntry([entity], section, startOffset, endOffset));
+}
+
+/// Records a zero-length byte offset span (`startOffset == endOffset`) for a placed label entity inside `contribution` (`AT-Core`, `B-Defer`).
+///
+/// Params:
+///   contribution = Isolated contribution receiving the label span.
+///   label = Placed local label entity.
+///   section = Target section handle holding the label.
+///   offset = Byte offset of the label within `section`.
+///
+/// Returns: False on allocation refusal.
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// static import fp.dynarray;
+/// Contribution contribution;
+/// scope(exit) free(contribution);
+/// assert(recordLabelSpan(contribution, ecrs.registry.EntityId(9), 0, 12));
+/// assert(fp.dynarray.size(contribution.spans) == 1);
+/// assert(contribution.spans[0].startOffset == 12);
+/// assert(contribution.spans[0].endOffset == 12);
+/// ---
+bool recordLabelSpan(ref Contribution contribution, ecrs.registry.EntityId label, size_t section, ulong offset) {
+	if (label == ecrs.registry.invalidEntity) return true;
+	foreach (ref existing; fp.dynarray.slice(contribution.spans)) {
+		if (existing.entity != label || existing.section != section) continue;
+		existing.startOffset = offset;
+		existing.endOffset = offset;
+		return true;
+	}
+	return fp.dynarray.pushBack(contribution.spans, SpanEntry([label], section, offset, offset));
 }
 
 /// Stamps target-keyed `CodeSpan` components (pinned core attribute ID 17) onto every entity recorded in `placed.spans` (`AT-Core`).
@@ -1260,6 +1307,79 @@ doir.core.host.HookResult foldWith(ref doir.core.evaluation.Evaluation evaluatio
 	}
 }
 
+/// Fast-path `compiler.emit(section, byte)` bypassing builtin-name lookup when invoked by Mizu-compiled machine encoders (`O-Bits`).
+package(doir.core) doir.core.host.HookResult fastEmitByte(ref doir.core.evaluation.Evaluation evaluation, ref Emission emission, ecrs.registry.EntityId call, ulong sectionHandle, ulong value, ref ulong outBits) {
+	if (sectionHandle < fp.dynarray.size(emission.sections)) {
+		const index = cast(size_t) sectionHandle;
+		const section = &emission.sections[index];
+		if ((section.flags & SectionFlags.zeroFilled) == 0 && emission.activeContribution !is null) {
+			foreach (ref part; fp.dynarray.slice(emission.activeContribution.sections)) {
+				if (part.section != index) continue;
+				if (part.partialBits == 0 && fp.dynarray.size(part.bytes) < maxSectionBytes) {
+					if (!fp.dynarray.pushBack(part.bytes, cast(ubyte) value)) {
+						evaluation.refused = true;
+						return doir.core.host.HookResult.failed;
+					}
+					part.partialReported = false;
+					part.related[0] = call;
+					outBits = value & 0xFF;
+					return doir.core.host.HookResult.done;
+				}
+				break;
+			}
+		}
+	}
+	doir.core.components.semantics.Comptime[2] arguments = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], sectionHandle, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	doir.core.components.semantics.Comptime result;
+	auto state = Fold(&evaluation, &emission, call, arguments[], &result);
+	immutable status = write(state, Builtin.emit);
+	outBits = result.bits;
+	return status;
+}
+
+/// Fast-path `compiler.emit_bits(section, value, count)` bypassing builtin-name lookup when invoked by Mizu-compiled machine encoders (`O-Bits`).
+package(doir.core) doir.core.host.HookResult fastEmitBits(ref doir.core.evaluation.Evaluation evaluation, ref Emission emission, ecrs.registry.EntityId call, ulong sectionHandle, ulong value, ulong bitCount, ref ulong outBits) {
+	doir.core.components.semantics.Comptime[3] arguments = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], sectionHandle, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], bitCount, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	doir.core.components.semantics.Comptime result;
+	auto state = Fold(&evaluation, &emission, call, arguments[], &result);
+	immutable status = write(state, Builtin.emitBits);
+	outBits = result.bits;
+	return status;
+}
+
+/// Fast-path `compiler.position(section)` bypassing builtin-name lookup when invoked by Mizu-compiled machine encoders (`O-Fixup`).
+package(doir.core) doir.core.host.HookResult fastPosition(ref doir.core.evaluation.Evaluation evaluation, ref Emission emission, ecrs.registry.EntityId call, ulong sectionHandle, ref ulong outBits) {
+	doir.core.components.semantics.Comptime[1] arguments = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], sectionHandle, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	doir.core.components.semantics.Comptime result;
+	auto state = Fold(&evaluation, &emission, call, arguments[], &result);
+	immutable status = fixup(state, Builtin.position);
+	outBits = result.bits;
+	return status;
+}
+
+/// Fast-path `compiler.patch(section, offset, byte)` bypassing builtin-name lookup when invoked by Mizu-compiled machine encoders (`O-Fixup`).
+package(doir.core) doir.core.host.HookResult fastPatch(ref doir.core.evaluation.Evaluation evaluation, ref Emission emission, ecrs.registry.EntityId call, ulong sectionHandle, ulong offset, ulong value, ref ulong outBits) {
+	doir.core.components.semantics.Comptime[3] arguments = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], sectionHandle, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], offset, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	doir.core.components.semantics.Comptime result;
+	auto state = Fold(&evaluation, &emission, call, arguments[], &result);
+	immutable status = fixup(state, Builtin.patch);
+	outBits = result.bits;
+	return status;
+}
+
 /// Reports every section the build left with a partial byte, at the write that left it (`O-Fixup`), since the end of a contribution is at a byte boundary; one a call already reported is not reported again.
 /// Returns false if any was reported, or a report was refused, which sets the evaluation's `refused`.
 ///
@@ -1521,10 +1641,7 @@ private doir.core.host.HookResult make(ref Fold fold) {
 	if (copied.isNull && name.length != 0) return refuse(fold);
 	if (!copied.isNull) section.name = copied.get;
 	immutable handle = fp.dynarray.size(fold.emission.sections);
-	if (!fp.dynarray.pushBack(fold.emission.sections, section)) {
-		fp.string.free(section.name);
-		return refuse(fold);
-	}
+	if (!fp.dynarray.pushBack(fold.emission.sections, section)) return refuse(fold);
 
 	assert(validateInvariants(*fold.emission), "a made section leaves the emission consistent");
 	return done(fold, handle);
@@ -1619,6 +1736,16 @@ private doir.core.host.HookResult appendBits(ref Fold fold, ref WriteTarget targ
 	if (!whole && fold.emission.bitOrder == BitOrder.undeclared) return rejectJoined(fold, "declare the target's order with `compiler.assembler.bit_order`", null, "O-Bits: this writes ", count, " bits from bit ", *target.partialBits, " of a byte, and no bit order says how they fill it");
 	if (fp.dynarray.size(*target.bytes) + (*target.partialBits + count) / 8 > maxSectionBytes) return rejectJoined(fold, sizeHint, null, "O-Section: this write grows section `", target.meta.name, "` past the ", maxSectionBytes, " bytes one section holds");
 	immutable mostFirst = fold.emission.bitOrder != BitOrder.leastSignificantFirst;
+	if (*target.partialBits == 0 && (count & 7) == 0) {
+		immutable byteCount = count >> 3;
+		foreach (byteIdx; 0 .. byteCount) {
+			immutable shift = (mostFirst ? (byteCount - 1 - byteIdx) : byteIdx) * 8;
+			if (!fp.dynarray.pushBack(*target.bytes, cast(ubyte) (value >> shift))) return refuse(fold);
+		}
+		*target.partialReported = false;
+		*target.lastWrite = fold.call;
+		return doir.core.host.HookResult.done;
+	}
 	foreach (step; 0 .. count) {
 		immutable bit = cast(ubyte) ((value >> (mostFirst ? count - 1 - step : step)) & 1);
 		*target.partial |= cast(ubyte) (bit << (mostFirst ? 7 - *target.partialBits : *target.partialBits));
@@ -1784,10 +1911,7 @@ private doir.core.host.HookResult emitArtifact(ref Fold fold) {
 	copied = fp.string.clone(path);
 	if (copied.isNull) return refuse(fold);
 	artifact.path = copied.get;
-	if (!fp.dynarray.pushBack(fold.emission.artifacts, artifact)) {
-		fp.string.free(artifact.path);
-		return refuse(fold);
-	}
+	if (!fp.dynarray.pushBack(fold.emission.artifacts, artifact)) return refuse(fold);
 	return done(fold, handle.get);
 }
 
@@ -2058,7 +2182,7 @@ private bool seedPlacedSections(ref doir.core.evaluation.Evaluation evaluation, 
 	return true;
 }
 
-private bool placeSectionPointers(ref doir.core.evaluation.Evaluation evaluation, ref PlacedObject output) {
+private bool placeSectionPointers(ref doir.core.evaluation.Evaluation evaluation, MangleDispatch mangle, ref PlacedObject output) {
 	auto store = evaluation.store;
 	immutable compId = ecrs.registry.componentId!(doir.core.components.types.SectionPointer)();
 	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, compId);
@@ -2067,7 +2191,7 @@ private bool placeSectionPointers(ref doir.core.evaluation.Evaluation evaluation
 		if (owner == ecrs.registry.invalidEntity) continue;
 		const pointer = ecrs.context.getComponent!(doir.core.components.types.SectionPointer)(*store, owner);
 		if (pointer.section >= fp.dynarray.size(output.sections)) continue;
-		if (!addPlacedSymbol(evaluation, output, owner, pointer.section, pointer.offset, 0, false, null)) return false;
+		if (!addPlacedSymbol(evaluation, mangle, output, owner, pointer.section, pointer.offset, 0, PlacedSymbolKind.declaration, null)) return false;
 	}
 	return true;
 }
@@ -2133,7 +2257,29 @@ private bool emitStaticSlotRelocations(
 	return true;
 }
 
-private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ref PlacedObject output, ref fp.dynarray.DynamicArray!Relocation pendingRelocs) {
+private struct MangleDispatch {
+	SymbolManglerHook hook = null;
+	void* context = null;
+}
+
+private size_t findSectionByName(ref const doir.core.evaluation.Evaluation evaluation, ref const Emission emission, doir.core.strings.StringId sectionName) {
+	if (evaluation.strings is null || sectionName == doir.core.strings.unnamed) return fp.pointer.notFound;
+	const wanted = doir.core.strings.text(*evaluation.strings, sectionName);
+	if (wanted.length == 0) return fp.pointer.notFound;
+	foreach (i, ref sec; fp.dynarray.slice(emission.sections))
+		if (fp.string.slice(sec.name) == wanted) return i;
+	return fp.pointer.notFound;
+}
+
+private size_t customSectionFor(ref const doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId entity) {
+	immutable meta = doir.core.attributes.effectiveLinkerMetadataOf(*evaluation.store, entity);
+	if (meta.isNull || meta.get.sectionName == doir.core.strings.unnamed) return fp.pointer.notFound;
+	return findSectionByName(evaluation, emission, meta.get.sectionName);
+}
+
+private enum PlacedSymbolKind : ubyte { declaration, imported, localLabel }
+
+private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, MangleDispatch mangle, ref PlacedObject output, ref fp.dynarray.DynamicArray!Relocation pendingRelocs) {
 	auto store = evaluation.store;
 	immutable compId = ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
 	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, compId);
@@ -2159,7 +2305,10 @@ private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, re
 		immutable useComptime = slot.role != doir.core.components.types.StaticRole.readOnly && comptimeBytes.length != 0;
 		immutable hasRelocs = useComptime ? (ctRelocs.length != 0) : (fp.dynarray.size(slot.relocations) != 0);
 		immutable initialized = fp.dynarray.size(slot.bytes) != 0 || hasNonZeroByte(comptimeBytes) || hasRelocs;
-		immutable secIdx = chooseStaticSlotSection(slot.role, initialized, hasRelocs, isDynamicTarget, roSec, roRelocSec, dataSec, zeroSec, tlsDataSec, tlsZeroSec);
+		immutable customSec = customSectionFor(evaluation, emission, owner);
+		immutable secIdx = customSec != fp.pointer.notFound
+			? customSec
+			: chooseStaticSlotSection(slot.role, initialized, hasRelocs, isDynamicTarget, roSec, roRelocSec, dataSec, zeroSec, tlsDataSec, tlsZeroSec);
 		if (secIdx == fp.pointer.notFound || secIdx >= fp.dynarray.size(output.sections)) continue;
 		auto placedSec = &output.sections[secIdx];
 		immutable alignVal = slot.alignBytes == 0 ? 1 : slot.alignBytes;
@@ -2177,7 +2326,7 @@ private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, re
 		if (hasRelocs && !emitStaticSlotRelocations(evaluation, *placedSec, secIdx, offset, slot.site, fp.dynarray.slice(slot.relocations), ctRelocs, useComptime, pendingRelocs))
 			return false;
 		immutable slotSize = slot.sizeBytes == 0 ? 1 : slot.sizeBytes;
-		if (!addPlacedSymbol(evaluation, output, owner, secIdx, offset, slotSize, false, null)) return false;
+		if (!addPlacedSymbol(evaluation, mangle, output, owner, secIdx, offset, slotSize, PlacedSymbolKind.declaration, null)) return false;
 	}
 	return true;
 }
@@ -2201,20 +2350,22 @@ private bool appendStaticPayload(ref PlacedSection section, ref const doir.core.
 	return true;
 }
 
-private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, const(PlacedContribution)[] contributions, ref PlacedObject output, ref fp.dynarray.DynamicArray!Relocation pendingRelocs) {
+private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, const(PlacedContribution)[] contributions, MangleDispatch mangle, ref PlacedObject output, ref fp.dynarray.DynamicArray!Relocation pendingRelocs) {
 	immutable codeSec = findObjectSection(evaluation, emission, target, "code");
 	foreach (ref item; contributions) {
+		immutable customSec = customSectionFor(evaluation, emission, item.symbol);
 		if (item.contribution is null) {
 			if (item.symbol != ecrs.registry.invalidEntity && findPlacedSymbol(output, item.symbol) is null) {
-				immutable sec = codeSec == fp.pointer.notFound ? 0 : codeSec;
-				if (!addPlacedSymbol(evaluation, output, item.symbol, sec, 0, 0, false, null, item.loweredRoot)) return false;
+				immutable sec = customSec != fp.pointer.notFound ? customSec : (codeSec == fp.pointer.notFound ? 0 : codeSec);
+				if (!addPlacedSymbol(evaluation, mangle, output, item.symbol, sec, 0, 0, PlacedSymbolKind.declaration, null, item.loweredRoot)) return false;
 			}
 			continue;
 		}
 		bool recordedSymbol = false;
 		foreach (ref part; fp.dynarray.slice(item.contribution.sections)) {
-			if (part.section >= fp.dynarray.size(output.sections)) continue;
-			auto placedSec = &output.sections[part.section];
+			immutable destSec = (customSec != fp.pointer.notFound && part.section == codeSec) ? customSec : part.section;
+			if (destSec >= fp.dynarray.size(output.sections)) continue;
+			auto placedSec = &output.sections[destSec];
 			immutable alignVal = placedSec.alignment > 16 ? 16 : placedSec.alignment;
 			if (placedSize(*placedSec) != 0 && !alignPlacedSection(*placedSec, alignVal)) {
 				evaluation.refused = true;
@@ -2223,7 +2374,7 @@ private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, 
 			immutable startOffset = placedSize(*placedSec);
 			immutable partSize = (placedSec.flags & SectionFlags.zeroFilled) != 0 ? part.reserved : fp.dynarray.size(part.bytes);
 			if (!recordedSymbol && item.symbol != ecrs.registry.invalidEntity && findPlacedSymbol(output, item.symbol) is null) {
-				if (!addPlacedSymbol(evaluation, output, item.symbol, part.section, startOffset, partSize, false, null, item.loweredRoot)) return false;
+				if (!addPlacedSymbol(evaluation, mangle, output, item.symbol, destSec, startOffset, partSize, PlacedSymbolKind.declaration, null, item.loweredRoot)) return false;
 				recordedSymbol = true;
 			}
 			if ((placedSec.flags & SectionFlags.zeroFilled) != 0) placedSec.reserved += part.reserved;
@@ -2234,6 +2385,7 @@ private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, 
 			foreach (ref reloc; fp.dynarray.slice(item.contribution.relocations)) {
 				if (reloc.section != part.section) continue;
 				Relocation adjusted = reloc;
+				adjusted.section = destSec;
 				adjusted.offset += startOffset;
 				if (!fp.dynarray.pushBack(pendingRelocs, adjusted)) {
 					evaluation.refused = true;
@@ -2242,29 +2394,29 @@ private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, 
 			}
 			foreach (ref localLabel; fp.dynarray.slice(item.contribution.localLabels)) {
 				if (localLabel.section != part.section || findPlacedSymbol(output, localLabel.entity) !is null) continue;
-				if (!addPlacedSymbol(evaluation, output, localLabel.entity, part.section, startOffset + localLabel.startOffset, 0, false, null, ecrs.registry.invalidEntity))
+				if (!addPlacedSymbol(evaluation, mangle, output, localLabel.entity, destSec, startOffset + localLabel.startOffset, 0, PlacedSymbolKind.localLabel, null, ecrs.registry.invalidEntity))
 					return false;
 			}
-			if (!appendContributionSpans(evaluation, *item.contribution, item.symbol, part.section, startOffset, partSize, output.spans))
+			if (!appendContributionSpans(evaluation, *item.contribution, item.symbol, part.section, destSec, startOffset, partSize, output.spans))
 				return false;
 		}
 	}
 	return true;
 }
 
-private bool appendContributionSpans(ref doir.core.evaluation.Evaluation evaluation, ref const Contribution contribution, ecrs.registry.EntityId symbol, size_t section, ulong startOffset, ulong partSize, ref fp.dynarray.DynamicArray!SpanEntry output) {
+private bool appendContributionSpans(ref doir.core.evaluation.Evaluation evaluation, ref const Contribution contribution, ecrs.registry.EntityId symbol, size_t sourceSection, size_t destSection, ulong startOffset, ulong partSize, ref fp.dynarray.DynamicArray!SpanEntry output) {
 	bool sawSymbol = false;
 	foreach (ref span; fp.dynarray.slice(contribution.spans)) {
-		if (span.section != section) continue;
+		if (span.section != sourceSection) continue;
 		if (span.entity == symbol) sawSymbol = true;
-		SpanEntry adjusted = SpanEntry([span.entity], section, span.startOffset + startOffset, span.endOffset + startOffset);
+		SpanEntry adjusted = SpanEntry([span.entity], destSection, span.startOffset + startOffset, span.endOffset + startOffset);
 		if (!fp.dynarray.pushBack(output, adjusted)) {
 			evaluation.refused = true;
 			return false;
 		}
 	}
 	if (!sawSymbol && symbol != ecrs.registry.invalidEntity && partSize > 0) {
-		if (!fp.dynarray.pushBack(output, SpanEntry([symbol], section, startOffset, startOffset + partSize))) {
+		if (!fp.dynarray.pushBack(output, SpanEntry([symbol], destSection, startOffset, startOffset + partSize))) {
 			evaluation.refused = true;
 			return false;
 		}
@@ -2272,93 +2424,192 @@ private bool appendContributionSpans(ref doir.core.evaluation.Evaluation evaluat
 	return true;
 }
 
-private bool placeImportedSymbols(ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] importedCallees, const(Relocation)[] pendingRelocs, ref PlacedObject output) {
+private bool placeImportedSymbols(ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] importedCallees, const(Relocation)[] pendingRelocs, MangleDispatch mangle, ref PlacedObject output) {
 	foreach (entity; importedCallees) {
-		if (!recordImportedEntity(evaluation, entity, output)) return false;
+		if (!recordImportedEntity(evaluation, entity, mangle, output)) return false;
 	}
 	foreach (ref reloc; pendingRelocs) {
-		if (!recordImportedEntity(evaluation, reloc.target, output)) return false;
+		if (!recordImportedEntity(evaluation, reloc.target, mangle, output)) return false;
 	}
 	return true;
 }
 
-private bool recordImportedEntity(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ref PlacedObject output) {
+private bool recordImportedEntity(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, MangleDispatch mangle, ref PlacedObject output) {
 	if (entity == ecrs.registry.invalidEntity || findPlacedSymbol(output, entity) !is null) return true;
 	const imported = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*evaluation.store, entity);
 	if (imported is null) {
 		if (!doir.core.types.isExternDataDeclaration(*evaluation.store, entity)
 			&& !doir.core.types.isExternFunctionPrototype(*evaluation.store, entity))
 			return true;
-		return addPlacedSymbol(evaluation, output, entity, 0, 0, 0, true, null);
+		return addPlacedSymbol(evaluation, mangle, output, entity, 0, 0, 0, PlacedSymbolKind.imported, null);
 	}
 	const(char)[] libPath = null;
 	const library = ecrs.context.findComponent!(doir.core.components.types.Library)(*evaluation.store, imported.library);
 	if (library !is null && fp.dynarray.size(library.paths) != 0 && evaluation.strings !is null)
 		libPath = doir.core.strings.text(*evaluation.strings, library.paths[0]);
-	return addPlacedSymbol(evaluation, output, entity, 0, 0, 0, true, libPath);
+	return addPlacedSymbol(evaluation, mangle, output, entity, 0, 0, 0, PlacedSymbolKind.imported, libPath);
 }
 
 private ecrs.registry.EntityId findRootExportForStaticSlot(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId slotEntity) {
 	if (evaluation.program == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
 	auto store = evaluation.store;
-	if (!ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*store, slotEntity))
-		return ecrs.registry.invalidEntity;
+	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*store, slotEntity);
+	if (slot is null) return ecrs.registry.invalidEntity;
 	const rootBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, evaluation.program);
-	if (rootBlock is null) return ecrs.registry.invalidEntity;
-	foreach (entry; fp.dynarray.slice(rootBlock.related)) {
-		if ((doir.core.types.flagsAt(evaluation, entry, doir.core.positions.end) & doir.core.components.ast.Flags.Export) == 0)
-			continue;
-		immutable resolved = doir.core.types.through(*store, entry);
-		if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, resolved)) {
-			if (folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer
-				&& folded.entity == slotEntity && folded.bits == 0)
-				return entry;
+	if (rootBlock !is null) {
+		foreach (entry; fp.dynarray.slice(rootBlock.related)) {
+			if ((doir.core.types.flagsAt(evaluation, entry, doir.core.positions.end) & doir.core.components.ast.Flags.Export) == 0)
+				continue;
+			immutable resolved = doir.core.types.through(*store, entry);
+			if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, resolved)) {
+				if (folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer
+					&& folded.entity == slotEntity && folded.bits == 0)
+					return entry;
+			}
 		}
 	}
+	if (slot.site != ecrs.registry.invalidEntity && slot.site != slotEntity
+		&& doir.core.modifiers.rootOf(*store, slot.site) == evaluation.program
+		&& (doir.core.types.flagsAt(evaluation, slot.site, doir.core.positions.end) & doir.core.components.ast.Flags.Export) != 0)
+		return slot.site;
 	return ecrs.registry.invalidEntity;
 }
 
 /// Reports whether `slotEntity` is a root-exported non-hidden static slot that shared libraries must access via GOT (`O-Visibility`, ELF copy relocations).
 package(doir.core) bool isInterposableStaticSlot(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId slotEntity) {
 	if (findRootExportForStaticSlot(evaluation, slotEntity) == ecrs.registry.invalidEntity) return false;
-	const meta = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(*evaluation.store, slotEntity);
-	return meta is null || meta.visibility != doir.core.components.types.LinkerVisibility.hidden;
+	immutable meta = doir.core.attributes.effectiveLinkerMetadataOf(*evaluation.store, slotEntity);
+	return meta.isNull || meta.get.visibility != doir.core.components.types.LinkerVisibility.hidden;
+}
+
+private bool noEnclosingNamespaceInternal(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	auto store = evaluation.store;
+	auto cursor = entity;
+	foreach (_; 0 .. doir.core.limits.maxNesting) {
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, cursor);
+		if (parent is null || parent.parent == ecrs.registry.invalidEntity || parent.parent == evaluation.program)
+			return true;
+		cursor = parent.parent;
+		immutable pFlags = doir.core.types.flagsAt(evaluation, cursor, doir.core.positions.end);
+		if ((pFlags & doir.core.components.ast.Flags.Internal) != 0) return false;
+	}
+	return false;
 }
 
 private bool isRootExportedSymbol(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
 	if (entity == ecrs.registry.invalidEntity || evaluation.program == ecrs.registry.invalidEntity) return false;
 	auto store = evaluation.store;
-	if (doir.core.modifiers.rootOf(*store, entity) == evaluation.program
-		&& (doir.core.types.flagsAt(evaluation, entity, doir.core.positions.end) & doir.core.components.ast.Flags.Export) != 0)
-		return true;
+	if (doir.core.modifiers.rootOf(*store, entity) == evaluation.program) {
+		immutable entFlags = doir.core.types.flagsAt(evaluation, entity, doir.core.positions.end);
+		if ((entFlags & doir.core.components.ast.Flags.Internal) != 0) return false;
+		if ((entFlags & doir.core.components.ast.Flags.Export) != 0 && noEnclosingNamespaceInternal(evaluation, entity)) return true;
+	}
 	const rootBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, evaluation.program);
 	if (rootBlock is null) return false;
 	foreach (entry; fp.dynarray.slice(rootBlock.related)) {
-		if ((doir.core.types.flagsAt(evaluation, entry, doir.core.positions.end) & doir.core.components.ast.Flags.Export) == 0)
+		immutable entryFlags = doir.core.types.flagsAt(evaluation, entry, doir.core.positions.end);
+		if ((entryFlags & doir.core.components.ast.Flags.Export) == 0 || (entryFlags & doir.core.components.ast.Flags.Internal) != 0)
 			continue;
 		if (doir.core.types.through(*store, entry) == entity) return true;
 	}
 	return findRootExportForStaticSlot(evaluation, entity) != ecrs.registry.invalidEntity;
 }
 
-private bool addPlacedSymbol(ref doir.core.evaluation.Evaluation evaluation, ref PlacedObject output, ecrs.registry.EntityId entity, size_t section, ulong offset, ulong symSize, bool isImported, const(char)[] libPath, ecrs.registry.EntityId loweredRoot = ecrs.registry.invalidEntity) {
-	const nameText = symbolNameText(evaluation, entity, output.entry);
+private bool resolvePlacedSymbolName(ref doir.core.evaluation.Evaluation evaluation, MangleDispatch mangle, ecrs.registry.EntityId entity, ecrs.registry.EntityId entry, PlacedSymbolKind kind, ref fp.string.String outName) {
+	const explicitText = explicitSymbolNameText(evaluation, entity);
+	if (explicitText.length != 0) return cloneSymbolName(evaluation, explicitText, outName);
+	if (kind != PlacedSymbolKind.localLabel && entity != evaluation.program && mangle.hook !is null) {
+		immutable mangleTarget = mangleTargetOf(evaluation, entity);
+		if (mangleTarget != ecrs.registry.invalidEntity && ecrs.context.hasComponent!(doir.core.components.ast.Name)(*evaluation.store, mangleTarget)) {
+			immutable manglerOv = doir.core.attributes.effectiveManglerOf(*evaluation.store, entity);
+			if (!manglerOv.isNull && manglerOv.get.mode == doir.core.components.types.ManglerMode.hook && manglerOv.get.mangler != ecrs.registry.invalidEntity) {
+				immutable outcome = mangle.hook(mangle.context, evaluation, manglerOv.get.mangler, mangleTarget, outName);
+				if (outcome == SymbolMangleOutcome.failed) return false;
+				if (outcome == SymbolMangleOutcome.mangled) return true;
+			}
+		}
+	}
+	const plainText = symbolNameText(evaluation, entity, entry);
+	return plainText.length == 0 ? true : cloneSymbolName(evaluation, plainText, outName);
+}
+
+private bool cloneSymbolName(ref doir.core.evaluation.Evaluation evaluation, const(char)[] text, ref fp.string.String outName) {
+	const copied = fp.string.clone(text);
+	if (copied.isNull) {
+		evaluation.refused = true;
+		return false;
+	}
+	outName = fp.string.String(cast(char*) copied.get.ptr);
+	return true;
+}
+
+private const(char)[] explicitSymbolNameText(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (evaluation.strings is null) return null;
+	if (const renamed = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*evaluation.store, entity))
+		return doir.core.strings.text(*evaluation.strings, renamed.value);
+	immutable expDecl = findRootExportForStaticSlot(evaluation, entity);
+	if (expDecl != ecrs.registry.invalidEntity) {
+		if (const expRenamed = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*evaluation.store, expDecl))
+			return doir.core.strings.text(*evaluation.strings, expRenamed.value);
+	}
+	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, entity)) {
+		if (const siteRenamed = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*evaluation.store, slot.site))
+			return doir.core.strings.text(*evaluation.strings, siteRenamed.value);
+	}
+	return null;
+}
+
+private ecrs.registry.EntityId mangleTargetOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (ecrs.context.hasComponent!(doir.core.components.ast.Name)(*evaluation.store, entity))
+		return entity;
+	immutable expDecl = findRootExportForStaticSlot(evaluation, entity);
+	if (expDecl != ecrs.registry.invalidEntity) return expDecl;
+	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, entity))
+		return slot.site;
+	return ecrs.registry.invalidEntity;
+}
+
+private bool placeAliasSymbols(ref doir.core.evaluation.Evaluation evaluation, MangleDispatch mangle, ref PlacedObject output) {
+	if (evaluation.strings is null) return true;
+	auto store = evaluation.store;
+	immutable metaId = ecrs.registry.componentId!(doir.core.components.types.LinkerMetadata)();
+	auto storage = metaId == fp.pointer.notFound ? null : ecrs.context.getStorage(*store, metaId);
+	if (storage is null) return true;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		const meta = ecrs.context.getComponent!(doir.core.components.types.LinkerMetadata)(*store, owner);
+		if (meta.aliasTarget == doir.core.strings.unnamed) continue;
+		if (findPlacedSymbol(output, owner) !is null) continue;
+		const targetName = doir.core.strings.text(*evaluation.strings, meta.aliasTarget);
+		if (targetName.length == 0) continue;
+		size_t targetIdx = fp.pointer.notFound;
+		foreach (index, ref existing; fp.dynarray.slice(output.symbols)) {
+			if (!existing.isImported && fp.string.slice(existing.name) == targetName) {
+				targetIdx = index;
+				break;
+			}
+		}
+		if (targetIdx == fp.pointer.notFound) continue;
+		immutable tSec = output.symbols[targetIdx].section;
+		immutable tOff = output.symbols[targetIdx].offset;
+		immutable tSize = output.symbols[targetIdx].size;
+		if (!addPlacedSymbol(evaluation, mangle, output, owner, tSec, tOff, tSize, PlacedSymbolKind.declaration, null))
+			return false;
+	}
+	return true;
+}
+
+private bool addPlacedSymbol(ref doir.core.evaluation.Evaluation evaluation, MangleDispatch mangle, ref PlacedObject output, ecrs.registry.EntityId entity, size_t section, ulong offset, ulong symSize, PlacedSymbolKind kind, const(char)[] libPath, ecrs.registry.EntityId loweredRoot = ecrs.registry.invalidEntity) {
 	PlacedSymbol sym;
 	sym.entity = entity;
 	sym.loweredRoot = loweredRoot;
 	sym.section = section;
 	sym.offset = offset;
 	sym.size = symSize;
-	sym.isImported = isImported;
-	sym.isExported = !isImported && isRootExportedSymbol(evaluation, entity);
-	if (nameText.length != 0) {
-		const copied = fp.string.clone(nameText);
-		if (copied.isNull) {
-			evaluation.refused = true;
-			return false;
-		}
-		sym.name = fp.string.String(cast(char*) copied.get.ptr);
-	}
+	sym.isImported = kind == PlacedSymbolKind.imported;
+	sym.isExported = kind == PlacedSymbolKind.declaration && isRootExportedSymbol(evaluation, entity);
+	if (!resolvePlacedSymbolName(evaluation, mangle, entity, output.entry, kind, sym.name))
+		return false;
 	if (libPath.length != 0) {
 		const copiedLib = fp.string.clone(libPath);
 		if (copiedLib.isNull) {
@@ -2395,13 +2646,17 @@ private const(char)[] symbolNameText(ref doir.core.evaluation.Evaluation evaluat
 	return entity == entry ? "_start" : null;
 }
 
-private void assignSectionAddresses(ref const Emission emission, ref PlacedObject output) {
+private void assignSectionAddresses(ref const Emission emission, ref PlacedObject output, ulong customSectionAlign = 1, size_t zeroSec = fp.pointer.notFound, size_t tlsZeroSec = fp.pointer.notFound) {
 	ulong cursor = 0;
 	foreach (i, ref sec; fp.dynarray.slice(output.sections)) {
 		if (i < fp.dynarray.size(emission.sections) && emission.sections[i].hasFixedAddress)
 			sec.address = emission.sections[i].fixedAddress;
-		else
-			sec.address = fp.algorithms.alignUp(cursor, sec.alignment == 0 ? 1 : sec.alignment);
+		else {
+			ulong effAlign = sec.alignment == 0 ? 1 : sec.alignment;
+			if (customSectionAlign > effAlign && placedSize(sec) > 0 && i != zeroSec && i != tlsZeroSec)
+				effAlign = customSectionAlign;
+			sec.address = fp.algorithms.alignUp(cursor, effAlign);
+		}
 		immutable end = sec.address + placedSize(sec);
 		if (end > cursor) cursor = end;
 	}
@@ -2439,6 +2694,7 @@ private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, 
 		immutable bool isTargetDefined = cast(ulong) reloc.kind >= firstTargetRelocationKind;
 		immutable keepDataReloc = !isTargetDefined && context.keepDataAbsRelocations
 			&& reloc.section != context.codeSection
+			&& (output.sections[reloc.section].flags & SectionFlags.executable) == 0
 			&& (reloc.kind == RelocationKind.absolute64 || reloc.kind == RelocationKind.absolute32);
 		if (context.keepAllRelocations || targetSym.isImported || keepDataReloc
 			|| (!isTargetDefined && (reloc.kind == RelocationKind.threadLocalIndirectOffset32 || reloc.kind == RelocationKind.gotPcRelative32))) {

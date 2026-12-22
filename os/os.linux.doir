@@ -350,7 +350,7 @@ c_flag : c_flag_t = {
 	zero_runtime : machine.pointer_sized = std.comptime_to_runtime(zero)
 	portable_runtime : machine.pointer_sized = std.comptime_to_runtime(portable)
 	c_value_runtime : c_int = std.comptime_to_runtime(c_value)
-	bits : machine.pointer_sized = std.bitwise_and(flags, portable_runtime)
+	bits : machine.pointer_sized = std.integer.bitwise_and(flags, portable_runtime)
 	hit : machine.u1 = std.integer.is_not_equal(bits, zero_runtime)
 	hit_wide : c_int = std.numbers.widen(hit)
 	out : c_int = std.integer.multiply(hit_wide, c_value_runtime)
@@ -779,7 +779,7 @@ export std : namespace = {
 			argument_count : () -> machine.pointer_sized = {
 				zero : machine.pointer_sized = 0
 				zero_runtime : machine.pointer_sized = std.comptime_to_runtime(zero)
-				past_every_runtime : machine.pointer_sized = std.bitwise_not(zero_runtime)
+				past_every_runtime : machine.pointer_sized = std.integer.bitwise_not(zero_runtime)
 				nowhere : compiler.byte_pointer = std.pointers.null()
 				nowhere_runtime : compiler.byte_pointer = std.comptime_to_runtime(nowhere)
 				seen_cell : pointer_sized_pointer = std.stack.allocate(machine.pointer_sized)
@@ -1017,7 +1017,7 @@ export std : namespace = {
 				zero_runtime : c_int = std.comptime_to_runtime(zero)
 				nowhere : compiler.byte_pointer = std.pointers.null()
 				nowhere_runtime : compiler.byte_pointer = std.comptime_to_runtime(nowhere)
-				at_least_word : machine.pointer_sized = std.integer.max(alignment, word_runtime)
+				at_least_word : machine.pointer_sized = std.integer.maximum(alignment, word_runtime)
 				cell : byte_pointer_pointer = std.stack.allocate(compiler.byte_pointer)
 				code : c_int = libc.allocate_aligned(cell, at_least_word, size)
 				failed : machine.u1 = std.integer.is_not_equal(code, zero_runtime)
@@ -1048,7 +1048,7 @@ export std : namespace = {
 						keep_old : block = { _ : _ = std.block_result(q) ; }
 						transfer : block = {
 							old : machine.pointer_sized = libc.usable_size(p)
-							kept : machine.pointer_sized = std.integer.min(old, size)
+							kept : machine.pointer_sized = std.integer.minimum(old, size)
 							_ : compiler.byte_pointer = libc.copy_memory(q, p, kept)
 							_ : void = libc.free(p)
 							_ : _ = std.block_result(q)
@@ -1068,4 +1068,19 @@ export std : namespace = {
 			}
 		}
 	}
+}
+
+// Itanium ABI unwind runtime symbols from `libgcc_s.so.1` (`T-Optional`, `B-Defer`); imported lazily only when a reachable function lowers cleanup landing pads.
+libgcc_path : compiler.byte_pointer = "libgcc_s.so.1"
+libgcc_library : compiler.library = compiler.load_library(libgcc_path)
+gcc_personality_symbol : compiler.byte_pointer = "__gcc_personality_v0"
+unwind_resume_sym_name : compiler.byte_pointer = "_Unwind_Resume"
+
+export compiler_impl : namespace = {
+	unwind_personality : () -> void
+	unwind_resume_symbol : (exception: compiler.byte_pointer) -> void
+	_ : _ = compiler.set_symbol_name(unwind_personality, gcc_personality_symbol)
+	_ : _ = compiler.load_from_library(libgcc_library, unwind_personality)
+	_ : _ = compiler.set_symbol_name(unwind_resume_symbol, unwind_resume_sym_name)
+	_ : _ = compiler.load_from_library(libgcc_library, unwind_resume_symbol)
 }

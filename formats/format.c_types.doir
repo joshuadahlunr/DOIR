@@ -43,7 +43,7 @@ c_types : namespace = {
 		}
 		step : block = {
 			sh : compiler.pointer_sized = std.pointers.load(sh_c)
-			shifted : compiler.pointer_sized = std.shift_right(value, sh)
+			shifted : compiler.pointer_sized = std.integer.shift_right(value, sh)
 			b : compiler.byte = std.numbers.truncate(shifted)
 			_ : compiler.byte = compiler.emit(sec, b)
 			nsh : compiler.pointer_sized = std.integer.add(sh, eight)
@@ -76,9 +76,9 @@ c_types : namespace = {
 			b : compiler.byte = compiler.sections.byte_at(sec, pos)
 			bw : compiler.pointer_sized = std.numbers.widen(b)
 			sh : compiler.pointer_sized = std.integer.multiply(k, eight)
-			part : compiler.pointer_sized = std.shift_left(bw, sh)
+			part : compiler.pointer_sized = std.integer.shift_left(bw, sh)
 			acc : compiler.pointer_sized = std.pointers.load(acc_c)
-			nacc : compiler.pointer_sized = std.bitwise_or(acc, part)
+			nacc : compiler.pointer_sized = std.integer.bitwise_or(acc, part)
 			_ : compiler.pointer_sized = std.pointers.store(acc_c, nacc)
 			nk : compiler.pointer_sized = std.integer.add(k, one)
 			_ : compiler.pointer_sized = std.pointers.store(idx_c, nk)
@@ -166,8 +166,8 @@ c_types : namespace = {
 		pfx : compiler.byte_pointer = "0x"
 		_ : compiler.byte = compiler.emit_bytes(sec, pfx)
 		w : compiler.pointer_sized = std.numbers.widen(b)
-		hi : compiler.pointer_sized = std.shift_right(w, four)
-		lo : compiler.pointer_sized = std.bitwise_and(w, mask)
+		hi : compiler.pointer_sized = std.integer.shift_right(w, four)
+		lo : compiler.pointer_sized = std.integer.bitwise_and(w, mask)
 		hi_lt : machine.u1 = std.integer.is_less(hi, ten)
 		_f1 : compiler.pointer_sized = std.integer.add(ascii_0, hi)
 		_f2 : compiler.pointer_sized = std.integer.add(ascii_a, hi)
@@ -277,11 +277,11 @@ c_types : namespace = {
 									six : compiler.pointer_sized = 6
 									m7 : compiler.pointer_sized = 7
 									a0 : compiler.pointer_sized = 48
-									_f5 : compiler.pointer_sized = std.shift_right(w, six)
-									d2 : compiler.pointer_sized = std.bitwise_and(_f5, m7)
-									_f6 : compiler.pointer_sized = std.shift_right(w, three)
-									d1 : compiler.pointer_sized = std.bitwise_and(_f6, m7)
-									d0 : compiler.pointer_sized = std.bitwise_and(w, m7)
+									_f5 : compiler.pointer_sized = std.integer.shift_right(w, six)
+									d2 : compiler.pointer_sized = std.integer.bitwise_and(_f5, m7)
+									_f6 : compiler.pointer_sized = std.integer.shift_right(w, three)
+									d1 : compiler.pointer_sized = std.integer.bitwise_and(_f6, m7)
+									d0 : compiler.pointer_sized = std.integer.bitwise_and(w, m7)
 									_ : void = emit_ch(dst, bslash)
 									_f7 : compiler.pointer_sized = std.integer.add(a0, d2)
 									_ : void = emit_ch(dst, _f7)
@@ -511,7 +511,7 @@ c_types : namespace = {
 			fc : compiler.attributes.core.flags = compiler.attributes.get(target, compiler.attributes.core.id_flags)
 			bf : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
 			bits : compiler.u64 = compiler.field_of(fc, bf)
-			m : compiler.u64 = std.bitwise_and(bits, mask)
+			m : compiler.u64 = std.integer.bitwise_and(bits, mask)
 			z : compiler.u64 = 0
 			nz : machine.u1 = std.integer.is_not_equal(m, z)
 			_ : _ = compiler.block_result(nz)
@@ -869,11 +869,11 @@ c_types : namespace = {
 						arr_sbits : compiler.pointer_sized = get_size_bits(ty)
 						arr_abits : compiler.pointer_sized = get_align_bits(ty)
 						_fa0 : compiler.pointer_sized = std.integer.add(arr_sbits, seven)
-						arr_sb_raw : compiler.pointer_sized = std.shift_right(_fa0, three)
+						arr_sb_raw : compiler.pointer_sized = std.integer.shift_right(_fa0, three)
 						_fa1 : machine.u1 = std.integer.is_greater(arr_sb_raw, zero)
 						arr_sb : compiler.pointer_sized = pick_word(_fa1, arr_sb_raw, one)
 						_fa2 : compiler.pointer_sized = std.integer.add(arr_abits, seven)
-						arr_ab_raw : compiler.pointer_sized = std.shift_right(_fa2, three)
+						arr_ab_raw : compiler.pointer_sized = std.integer.shift_right(_fa2, three)
 						_fa3 : machine.u1 = std.integer.is_greater(arr_ab_raw, zero)
 						arr_al : compiler.pointer_sized = pick_word(_fa3, arr_ab_raw, one)
 						elem_sz : compiler.pointer_sized = get_size_bits(elem_t)
@@ -1020,7 +1020,9 @@ c_types : namespace = {
 									prm : compiler.entity = compiler.builder.parameter_at(fn_ty, k)
 									pty : compiler.entity = get_type_of(prm)
 									is_ded : machine.u1 = compiler.handle_equal(pty, ded_e)
-									is_ac : machine.u1 = has_flag(pty, compiler.attributes.flag_bits.always_comptime)
+									is_ac_p : machine.u1 = has_flag(prm, compiler.attributes.flag_bits.always_comptime)
+									is_ac_t : machine.u1 = has_flag(pty, compiler.attributes.flag_bits.always_comptime)
+									is_ac : machine.u1 = std.logical_or(is_ac_p, is_ac_t)
 									is_pk : machine.u1 = compiler.handle_equal(pty, pack_e)
 									_f20 : machine.u1 = std.logical_or(is_ded, is_ac)
 									_f21 : machine.u1 = std.logical_not(is_pk)
@@ -1115,9 +1117,9 @@ c_types : namespace = {
 								sbits : compiler.pointer_sized = get_size_bits(ty)
 								abits : compiler.pointer_sized = get_align_bits(ty)
 								_f25 : compiler.pointer_sized = std.integer.add(sbits, seven)
-								sbytes : compiler.pointer_sized = std.shift_right(_f25, three)
+								sbytes : compiler.pointer_sized = std.integer.shift_right(_f25, three)
 								_f26 : compiler.pointer_sized = std.integer.add(abits, seven)
-								abytes : compiler.pointer_sized = std.shift_right(_f26, three)
+								abytes : compiler.pointer_sized = std.integer.shift_right(_f26, three)
 								_f27 : machine.u1 = std.integer.is_greater(sbytes, zero)
 								sb : compiler.pointer_sized = pick_word(_f27, sbytes, one)
 								_f28 : machine.u1 = std.integer.is_greater(abytes, zero)
@@ -1294,13 +1296,13 @@ c_types : namespace = {
 		abits : compiler.pointer_sized = get_align_bits(ty)
 		stbits : compiler.pointer_sized = get_stride_bits(ty)
 		_f32 : compiler.pointer_sized = std.integer.add(stbits, seven)
-		sbytes : compiler.pointer_sized = std.shift_right(_f32, three)
+		sbytes : compiler.pointer_sized = std.integer.shift_right(_f32, three)
 		_f33 : compiler.pointer_sized = std.integer.add(sbits, seven)
-		raw_sb : compiler.pointer_sized = std.shift_right(_f33, three)
+		raw_sb : compiler.pointer_sized = std.integer.shift_right(_f33, three)
 		_f34 : machine.u1 = std.integer.is_greater(sbytes, raw_sb)
 		tot_bytes : compiler.pointer_sized = pick_word(_f34, sbytes, raw_sb)
 		_f35 : compiler.pointer_sized = std.integer.add(abits, seven)
-		abytes : compiler.pointer_sized = std.shift_right(_f35, three)
+		abytes : compiler.pointer_sized = std.integer.shift_right(_f35, three)
 		_f36 : machine.u1 = std.integer.is_greater(abytes, zero)
 		al : compiler.pointer_sized = pick_word(_f36, abytes, one)
 		is_un : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.union_flag)
@@ -1341,8 +1343,8 @@ c_types : namespace = {
 				of_f : compiler.entity = compiler.entity_of(compiler.attributes.core.field_layout.offset_bits)
 				off_b : compiler.pointer_sized = compiler.field_of(fl, of_f)
 				fst : compiler.pointer_sized = get_stride_bits(fty)
-				rem_o : compiler.pointer_sized = std.bitwise_and(off_b, seven)
-				rem_s : compiler.pointer_sized = std.bitwise_and(fsz, seven)
+				rem_o : compiler.pointer_sized = std.integer.bitwise_and(off_b, seven)
+				rem_s : compiler.pointer_sized = std.integer.bitwise_and(fsz, seven)
 				_f41 : machine.u1 = std.integer.is_not_equal(rem_s, zero)
 				_f42 : machine.u1 = std.integer.is_equal(fsz, zero)
 				_f43 : machine.u1 = std.integer.is_not_equal(rem_o, zero)
@@ -1440,10 +1442,10 @@ c_types : namespace = {
 				fl : compiler.attributes.core.field_layout = compiler.attributes.get(fld, compiler.attributes.core.id_field_layout)
 				of_f : compiler.entity = compiler.entity_of(compiler.attributes.core.field_layout.offset_bits)
 				_f50 : compiler.pointer_sized = compiler.field_of(fl, of_f)
-				foff : compiler.pointer_sized = std.shift_right(_f50, three)
+				foff : compiler.pointer_sized = std.integer.shift_right(_f50, three)
 				_f51 : compiler.pointer_sized = get_stride_bits(fty)
 				_f52 : compiler.pointer_sized = std.integer.add(_f51, seven)
-				fsz_b : compiler.pointer_sized = std.shift_right(_f52, three)
+				fsz_b : compiler.pointer_sized = std.integer.shift_right(_f52, three)
 				// Insert explicit byte padding in structs when `foff > cur_off`.
 				cur_o : compiler.pointer_sized = std.pointers.load(cur_off_c)
 				_f53 : machine.u1 = std.logical_not(is_un)
@@ -1551,6 +1553,81 @@ c_types : namespace = {
 			_ : _ = compiler.block_result(nothing)
 		}
 		_ : void = std.if(use_raw, raw_b, fields_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Reports whether placed section `sec` holds executable code (`object.code` or a custom executable section).
+	is_exec_section : (sec: compiler.section) -> machine.u1 = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		is_std : machine.u1 = compiler.handle_equal(sec, object.code)
+		fl : compiler.pointer_sized = compiler.sections.flags(sec)
+		eb : compiler.pointer_sized = std.integer.bitwise_and(fl, one)
+		is_ex : machine.u1 = std.integer.is_not_equal(eb, zero)
+		out : machine.u1 = std.logical_or(is_std, is_ex)
+		_ : _ = compiler.return(out)
+	}
+
+	// Returns the placed section index `0..count-1` of `sec` (a `compiler.pointer_sized` integer for naming `doir_sec_c<idx>`).
+	section_index_of : (sec: compiler.section) -> compiler.pointer_sized = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		cnt : compiler.pointer_sized = compiler.sections.count()
+		res_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(res_c, zero)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+		more : block = {
+			i : compiler.pointer_sized = std.pointers.load(i_c)
+			go : machine.u1 = std.integer.is_less(i, cnt)
+			_ : _ = compiler.block_result(go)
+		}
+		step : block = {
+			i : compiler.pointer_sized = std.pointers.load(i_c)
+			cand : compiler.section = compiler.sections.at(i)
+			eq : machine.u1 = compiler.handle_equal(cand, sec)
+			hit : block = {
+				_ : compiler.pointer_sized = std.pointers.store(res_c, i)
+				_ : _ = compiler.block_result(nothing)
+			}
+			sk : block = { _ : _ = compiler.block_result(nothing) ; }
+			_ : void = std.if(eq, hit, sk)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		ans : compiler.pointer_sized = std.pointers.load(res_c)
+		_ : _ = compiler.return(ans)
+	}
+
+	// Emits the C backing-array identifier for placed static section `sec` (standard or custom `doir_sec_c<idx>`).
+	emit_section_array_name : (out: compiler.section, sec: compiler.section) -> void = {
+		nothing : void = void()
+		is_ro : machine.u1 = compiler.handle_equal(sec, object.read_only)
+		is_rw : machine.u1 = compiler.handle_equal(sec, object.data)
+		is_zr : machine.u1 = compiler.handle_equal(sec, object.zero)
+		is_td : machine.u1 = compiler.handle_equal(sec, object.thread_local_data)
+		is_tz : machine.u1 = compiler.handle_equal(sec, object.thread_local_zero)
+		b_ro : block = { s : compiler.byte_pointer = "doir_sec_ro" ; _ : compiler.byte = compiler.emit_bytes(out, s) ; _ : _ = compiler.block_result(nothing) ; }
+		b_rw : block = { s : compiler.byte_pointer = "doir_sec_data" ; _ : compiler.byte = compiler.emit_bytes(out, s) ; _ : _ = compiler.block_result(nothing) ; }
+		b_zr : block = { s : compiler.byte_pointer = "doir_sec_zero" ; _ : compiler.byte = compiler.emit_bytes(out, s) ; _ : _ = compiler.block_result(nothing) ; }
+		b_td : block = { s : compiler.byte_pointer = "doir_tls_data" ; _ : compiler.byte = compiler.emit_bytes(out, s) ; _ : _ = compiler.block_result(nothing) ; }
+		b_tz : block = { s : compiler.byte_pointer = "doir_tls_zero" ; _ : compiler.byte = compiler.emit_bytes(out, s) ; _ : _ = compiler.block_result(nothing) ; }
+		b_cu : block = {
+			s : compiler.byte_pointer = "doir_sec_c"
+			_ : compiler.byte = compiler.emit_bytes(out, s)
+			sidx : compiler.pointer_sized = section_index_of(sec)
+			_ : void = emit_u64_dec(out, sidx)
+			_ : _ = compiler.block_result(nothing)
+		}
+		b4 : block = { _ : void = std.if(is_tz, b_tz, b_cu) ; _ : _ = compiler.block_result(nothing) ; }
+		b3 : block = { _ : void = std.if(is_td, b_td, b4) ; _ : _ = compiler.block_result(nothing) ; }
+		b2 : block = { _ : void = std.if(is_zr, b_zr, b3) ; _ : _ = compiler.block_result(nothing) ; }
+		b1 : block = { _ : void = std.if(is_rw, b_rw, b2) ; _ : _ = compiler.block_result(nothing) ; }
+		_ : void = std.if(is_ro, b_ro, b1)
 		_ : _ = compiler.return(nothing)
 	}
 }

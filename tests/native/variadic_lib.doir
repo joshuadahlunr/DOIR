@@ -1,14 +1,14 @@
 // Mixed-C runtime_variadic library fixture (`.o`, `.so`, and ISO C11 `.c`/`.h` interop, `F-Pack`, `T-Optional`).
 
-u1 : alias = std.numbers.u1
-u8 : alias = std.numbers.u8
-i8 : alias = std.numbers.i8
-u16 : alias = std.numbers.u16
-i32 : alias = std.numbers.i32
-u64 : alias = std.numbers.u64
-i64 : alias = std.numbers.i64
-f32 : alias = std.numbers.f32
-f64 : alias = std.numbers.f64
+u1 : alias = std.u1
+u8 : alias = std.u8
+i8 : alias = std.i8
+u16 : alias = std.u16
+i32 : alias = std.i32
+u64 : alias = std.u64
+i64 : alias = std.i64
+f32 : alias = std.f32
+f64 : alias = std.f64
 ptr_sz : alias = std.pointer_sized
 byte_ptr : alias = std.byte_pointer
 i32_ptr : type = std.types.pointer(i32)
@@ -72,7 +72,7 @@ export doir_var_sum : var_sum_t = {
 		_ : _ = std.block_result(go)
 	}
 	body : block = {
-		v : i64 = std.variadic.arg(ap, i64)
+		v : i64 = std.variadic.arg(ap)
 		acc : i64 = std.pointers.load(acc_c)
 		na : i64 = std.integer.add(acc, v)
 		_ : i64 = std.pointers.store(acc_c, na)
@@ -96,12 +96,12 @@ _ : type = std.functions.runtime_variadic(var_mix_t)
 export doir_var_mix : var_mix_t = {
 	ap : va_ptr = std.stack.allocate(std.variadic.list)
 	_ : void = std.variadic.start(ap)
-	s8_v : i8 = std.variadic.arg(ap, i8)
-	u16_v : u16 = std.variadic.arg(ap, u16)
-	f32_v : f32 = std.variadic.arg(ap, f32)
-	f64_v : f64 = std.variadic.arg(ap, f64)
-	mp : MixPair = std.variadic.arg(ap, MixPair)
-	bt : BigTriple = std.variadic.arg(ap, BigTriple)
+	s8_v : i8 = std.variadic.arg(ap)
+	u16_v : u16 = std.variadic.arg(ap)
+	f32_v : f32 = std.variadic.arg(ap)
+	f64_v : f64 = std.variadic.arg(ap)
+	mp : MixPair = std.variadic.arg(ap)
+	bt : BigTriple = std.variadic.arg(ap)
 
 	// Read 10 additional doubles to cross the 8-XMM threshold into overflow_arg_area.
 	c0 : i32 = 0
@@ -122,7 +122,7 @@ export doir_var_mix : var_mix_t = {
 		_ : _ = std.block_result(go)
 	}
 	body : block = {
-		dv : f64 = std.variadic.arg(ap, f64)
+		dv : f64 = std.variadic.arg(ap)
 		fa : f64 = std.pointers.load(facc_c)
 		nfa : f64 = std.float.add(fa, dv)
 		_ : f64 = std.pointers.store(facc_c, nfa)

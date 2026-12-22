@@ -46,8 +46,6 @@ export std : namespace = {
 	if : (condition: machine.u1, then: block, else: block) -> _
 	while : (condition: block, body: block) -> _
 	for : (init: block, condition: block, step: block, body: block) -> _
-	loop_size : (Tptr: deduced type, result: Tptr) -> machine.pointer_sized
-	free_loop_result : (Tptr: deduced type, result: Tptr) -> void
 
 	pointers : namespace = {
 		element_pointer : (Tptr: deduced type, pointer: Tptr, index: machine.pointer_sized) -> Tptr
@@ -66,10 +64,14 @@ export std : namespace = {
 		divide : (T: deduced type, a: T, b: T) -> T
 		remainder : (T: deduced type, a: T, b: T) -> T
 		negate : (T: deduced type, v: T) -> T
-		max : (T: deduced type, a: T, b: T) -> T
-		min : (T: deduced type, a: T, b: T) -> T
+		maximum : (T: deduced type, a: T, b: T) -> T
+		minimum : (T: deduced type, a: T, b: T) -> T
 		is_negative : (T: deduced type, v: T) -> machine.u1
 		is_positive : (T: deduced type, v: T) -> machine.u1
+		shift_left : (T: deduced type, a: T, b: T) -> T
+		shift_right : (T: deduced type, a: T, b: T) -> T
+		bitwise_xor : (T: deduced type, a: T, b: T) -> T
+		bitwise_or : (T: deduced type, a: T, b: T) -> T
 	}
 
 	float : namespace = {
@@ -85,10 +87,14 @@ export std : namespace = {
 		divide : (T: deduced type, a: T, b: T) -> T
 		remainder : (T: deduced type, a: T, b: T) -> T
 		negate : (T: deduced type, v: T) -> T
-		max : (T: deduced type, a: T, b: T) -> T
-		min : (T: deduced type, a: T, b: T) -> T
+		maximum : (T: deduced type, a: T, b: T) -> T
+		minimum : (T: deduced type, a: T, b: T) -> T
 		is_negative : (T: deduced type, v: T) -> machine.u1
 		is_positive : (T: deduced type, v: T) -> machine.u1
+		shift_left : (T: deduced type, a: T, b: T) -> T
+		shift_right : (T: deduced type, a: T, b: T) -> T
+		bitwise_xor : (T: deduced type, a: T, b: T) -> T
+		bitwise_or : (T: deduced type, a: T, b: T) -> T
 	}
 
 	numbers : namespace = {
@@ -96,10 +102,6 @@ export std : namespace = {
 	}
 	square_root : (T: deduced type, v: T) -> T
 
-	shift_left : (T: deduced type, a: T, b: T) -> T
-	shift_right : (T: deduced type, a: T, b: T) -> T
-	bitwise_xor : (T: deduced type, a: T, b: T) -> T
-	bitwise_or : (T: deduced type, a: T, b: T) -> T
 	logical_not : (v: machine.u1) -> machine.u1
 	logical_and : (a: machine.u1, b: machine.u1) -> machine.u1
 	logical_or : (a: machine.u1, b: machine.u1) -> machine.u1

@@ -63,6 +63,14 @@ private ecrs.registry.EntityId through(ref const ecrs.context.Context store, ecr
 // Resolved type of `e` through aliases, or invalid if unset; deduced parameters have type `type`.
 private ecrs.registry.EntityId typeOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
 	auto store = evaluation.store;
+	if (evaluation.bindingTypeHook !is null) {
+		immutable boundType = evaluation.bindingTypeHook(evaluation.bindingTypeContext, entity);
+		if (boundType != ecrs.registry.invalidEntity) {
+			ecrs.registry.EntityId resolvedBound = through(*store, boundType);
+			if (evaluation.typeHook !is null) resolvedBound = through(*store, evaluation.typeHook(evaluation.typeContext, resolvedBound));
+			return resolvedBound;
+		}
+	}
 	doir.core.types.demand(evaluation, entity);
 	if (deduced(evaluation, entity)) return doir.core.resolution.builtinNamed(evaluation, "type");
 	// A namespace passed as a value, as to `compiler.levels.make`, is of type `namespace`, whether or not its own type has been resolved.
@@ -74,7 +82,9 @@ private ecrs.registry.EntityId typeOf(ref doir.core.evaluation.Evaluation evalua
 	if (type is null) return doir.core.types.shapeOf(*store, through(*store, entity)) != doir.core.types.Shape.none ? doir.core.resolution.builtinNamed(evaluation, "type") : ecrs.registry.invalidEntity;
 	// The type is evaluated before aliases are followed: a fold may make it one (A-Bind).
 	doir.core.types.demand(evaluation, type.type);
-	return through(*store, type.type);
+	ecrs.registry.EntityId resolved = through(*store, type.type);
+	if (evaluation.typeHook !is null) resolved = through(*store, evaluation.typeHook(evaluation.typeContext, resolved));
+	return resolved;
 }
 
 // Whether `type` is a parameter of a function, deduced or a `type`: inside that function's body it stands for whatever a specialization binds (TF-Local).
@@ -245,7 +255,9 @@ private bool deduced(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 private ecrs.registry.EntityId substitute(ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] parameters, ref const Bindings bindings, ecrs.registry.EntityId written) {
 	foreach (parameter; parameters)
 		if (parameter == written) return boundTo(bindings, parameter);
-	return through(*evaluation.store, written);
+	ecrs.registry.EntityId resolved = through(*evaluation.store, written);
+	if (evaluation.typeHook !is null) resolved = through(*evaluation.store, evaluation.typeHook(evaluation.typeContext, resolved));
+	return resolved;
 }
 
 // Reports that `argument`'s type `actual` is not `expected`, which `parameter` takes (S-Struct, noting S-Numeric).
@@ -287,8 +299,11 @@ private Typed bindArguments(ref doir.core.evaluation.Evaluation evaluation, ecrs
 		auto written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
 		if (written is null) return Typed.pending;
 		// A `type` parameter's argument is a value later parameter types may name.
-		if (through(*store, written.type) == doir.core.resolution.builtinNamed(evaluation, "type") && argument != parameter)
-			if (!bind(bindings, parameter, through(*store, argument))) return Typed.pending;
+		if (through(*store, written.type) == doir.core.resolution.builtinNamed(evaluation, "type") && argument != parameter) {
+			ecrs.registry.EntityId boundTypeArg = through(*store, argument);
+			if (evaluation.typeHook !is null) boundTypeArg = through(*store, evaluation.typeHook(evaluation.typeContext, boundTypeArg));
+			if (!bind(bindings, parameter, boundTypeArg)) return Typed.pending;
+		}
 		immutable actual = argument == parameter ? ecrs.registry.invalidEntity : typeOf(evaluation, argument);
 		if (argument == parameter) continue;
 		// A value typed by a parameter of the enclosing function is typed per specialization (C-Specialize).
@@ -416,7 +431,7 @@ private Typed typeLoadLibraryCall(ref doir.core.evaluation.Evaluation evaluation
 	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, call);
 	auto passed = inputs is null ? null : fp.dynarray.slice(inputs.related);
 	if (passed.length == 0) {
-		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "FP-Library: `load_library` requires at least one candidate library path", "pass one or more comptime `std.c_string` or `compiler.byte_pointer` paths");
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "FP-Library: `load_library` requires at least one candidate library path", "pass one or more comptime `std.null_terminated_string` or `compiler.byte_pointer` paths");
 		return Typed.failed;
 	}
 	foreach (argument; passed) {
@@ -425,7 +440,30 @@ private Typed typeLoadLibraryCall(ref doir.core.evaluation.Evaluation evaluation
 		if (generic(evaluation, actual)) return Typed.perSpecialization;
 		if (!isBytePointerType(evaluation, actual)) {
 			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([argument], "this argument is not a byte pointer")];
-			cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "FP-Library: every path passed to `load_library` must be a `c_string` or `byte_pointer`", "pass comptime string literals typed as `std.c_string` or `compiler.byte_pointer`", related[]);
+			cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "FP-Library: every path passed to `load_library` must be a `null_terminated_string` or `byte_pointer`", "pass comptime string literals typed as `std.null_terminated_string` or `compiler.byte_pointer`", related[]);
+			return Typed.failed;
+		}
+	}
+	Bindings bindings;
+	return bindResult(evaluation, call, callee, functionType, parameters, bindings);
+}
+
+private bool isAssemblerRegisterPack(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee) {
+	char[128] buffer;
+	const path = doir.core.profile.builtinPath(evaluation, callee, buffer);
+	return fp.string.startsWith(path, "assembler.") && fp.string.endsWith(path, "_registers");
+}
+
+private Typed typeAssemblerRegisterPackCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, ecrs.registry.EntityId functionType, const(ecrs.registry.EntityId)[] parameters) {
+	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, call);
+	auto passed = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	foreach (argument; passed) {
+		immutable actual = typeOf(evaluation, argument);
+		if (actual == ecrs.registry.invalidEntity) return Typed.pending;
+		if (generic(evaluation, actual)) return Typed.perSpecialization;
+		if (doir.core.types.shapeOf(*evaluation.store, actual) != doir.core.types.Shape.base) {
+			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([argument], "this argument is not a register value")];
+			cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "REG-Phys: every argument passed to an assembler register list must be a `compiler.assembler.register`", "pass physical register constants of type `compiler.assembler.register`", related[]);
 			return Typed.failed;
 		}
 	}
@@ -511,7 +549,7 @@ private Typed typeIndirectCall(ref doir.core.evaluation.Evaluation evaluation, e
 			immutable paramType = doir.core.types.demandThrough(evaluation, written.type);
 			if (paramType == packBuiltin && runtimeVariadic && index + 1 == parameters.length)
 				continue;
-			immutable alwaysCt = (doir.core.types.flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
+			immutable alwaysCt = doir.core.types.isComptimeParameter(evaluation, parameter, paramType);
 			if (paramType == typeBuiltin || paramType == deducedBuiltin || paramType == packBuiltin || paramType == blockBuiltin || alwaysCt
 				|| doir.core.types.shapeOf(*store, paramType) == doir.core.types.Shape.function_) {
 				cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "FP-Call: an indirect call cannot take comptime, block, pack, or function parameters", "bind comptime parameters with `std.functions.bind_arguments` before taking the function's address");
@@ -546,6 +584,55 @@ private ecrs.registry.EntityId builtFrom(ref doir.core.evaluation.Evaluation eva
 	return ecrs.registry.invalidEntity;
 }
 
+// Reports whether `candidate` is a function whose declared return type resolves to `type` (a user type former).
+private bool isTypeFormerCallee(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId candidate) {
+	if (candidate == ecrs.registry.invalidEntity) return false;
+	auto store = evaluation.store;
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, candidate);
+	if (declared is null) return false;
+	immutable fnType = through(*store, declared.type);
+	if (doir.core.types.shapeOf(*store, fnType) != doir.core.types.Shape.function_) return false;
+	const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, fnType);
+	return returned !is null && through(*store, returned.type) == doir.core.resolution.builtinNamed(evaluation, "type");
+}
+
+// Peels one builtin constructor or user type-former pattern `pattern` against concrete `solved` type (`D-Assert`), bounded by `IL-Deduce`.
+// bounded: `doir.core.limits.maxDeduce`
+private bool peelTypePattern(ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] parameters, ref Bindings bindings, ecrs.registry.EntityId solved, ecrs.registry.EntityId pattern, size_t depth) {
+	if (solved == ecrs.registry.invalidEntity || pattern == ecrs.registry.invalidEntity || depth >= doir.core.limits.maxDeduce)
+		return false;
+	auto store = evaluation.store;
+	foreach (parameter; parameters)
+		if (parameter == pattern && boundTo(bindings, parameter) == ecrs.registry.invalidEntity)
+			return bind(bindings, parameter, through(*store, solved));
+	const(ecrs.registry.EntityId)[] built;
+	immutable constructor = calleeOf(evaluation, pattern, built);
+	if (constructor == ecrs.registry.invalidEntity || built.length == 0) return false;
+	bool progressed = false;
+	static immutable string[4] constructors = ["pointer", "array", "function_pointer", "vector"];
+	foreach (name; constructors)
+		if (isStd(evaluation, constructor, "types", name)) {
+			immutable from = builtFrom(evaluation, solved, name);
+			if (from != ecrs.registry.invalidEntity && peelTypePattern(evaluation, parameters, bindings, through(*store, from), built[0], depth + 1))
+				progressed = true;
+			return progressed;
+		}
+	if (const formerResults = ecrs.context.findComponent!(doir.core.types.FormerResults)(*store, constructor)) {
+		immutable solvedCanonical = through(*store, solved);
+		foreach (ref entry; fp.dynarray.slice(formerResults.entries)) {
+			const held = fp.dynarray.slice(entry.related);
+			if (held.length != built.length + 1) continue;
+			if (through(*store, held[0]) != solvedCanonical && !doir.core.types.equivalent(evaluation, held[0], solvedCanonical))
+				continue;
+			foreach (index, argPattern; built)
+				if (peelTypePattern(evaluation, parameters, bindings, through(*store, held[1 + index]), argPattern, depth + 1))
+					progressed = true;
+			break;
+		}
+	}
+	return progressed;
+}
+
 // Solves deduced parameters from leading `assert(is_same_type(P, g(T)), m)` assertions (D-Assert) up to `IL-Deduce` depth.
 private void solveByAssertions(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, const(ecrs.registry.EntityId)[] parameters, ref Bindings bindings) {
 	auto store = evaluation.store;
@@ -568,24 +655,18 @@ private void solveByAssertions(ref doir.core.evaluation.Evaluation evaluation, e
 			if (asserted == ecrs.registry.invalidEntity) continue;
 			if (!isStd(evaluation, asserted, "diagnostics", "assert")) {
 				// The opening is the leading run of assertions and the bindings they name.
-				if (isStd(evaluation, asserted, "types", "is_same_type") || isStd(evaluation, asserted, "types", "pointer") || isStd(evaluation, asserted, "types", "array") || isStd(evaluation, asserted, "types", "function_pointer") || isStd(evaluation, asserted, "types", "vector")) continue;
+				if (isStd(evaluation, asserted, "types", "is_same_type") || isStd(evaluation, asserted, "types", "pointer")
+					|| isStd(evaluation, asserted, "types", "array") || isStd(evaluation, asserted, "types", "function_pointer")
+					|| isStd(evaluation, asserted, "types", "vector") || isTypeFormerCallee(evaluation, asserted))
+					continue;
 				break;
 			}
 			if (arguments.length == 0) continue;
 			const(ecrs.registry.EntityId)[] compared;
 			if (!isStd(evaluation, calleeOf(evaluation, arguments[0], compared), "types", "is_same_type") || compared.length != 2) continue;
 			immutable solved = substitute(evaluation, parameters, bindings, compared[0]);
-			const(ecrs.registry.EntityId)[] built;
-			immutable constructor = calleeOf(evaluation, compared[1], built);
-			if (solved == ecrs.registry.invalidEntity || built.length == 0) continue;
-			static immutable string[4] constructors = ["pointer", "array", "function_pointer", "vector"];
-			foreach (name; constructors)
-				if (isStd(evaluation, constructor, "types", name))
-					foreach (parameter; parameters)
-						if (parameter == built[0] && boundTo(bindings, parameter) == ecrs.registry.invalidEntity) {
-							immutable from = builtFrom(evaluation, solved, name);
-							if (from != ecrs.registry.invalidEntity && bind(bindings, parameter, through(*store, from))) progressed = true;
-						}
+			if (solved != ecrs.registry.invalidEntity && peelTypePattern(evaluation, parameters, bindings, solved, compared[1], 0))
+				progressed = true;
 		}
 		if (!progressed) break;
 	}
@@ -743,6 +824,13 @@ private Typed typeFunctionCall(ref doir.core.evaluation.Evaluation evaluation, e
 		immutable pack = doir.core.resolution.builtinNamed(evaluation, "pack");
 		if (passed.length != 1 || typeOf(evaluation, passed[0]) != pack)
 			return typeLoadLibraryCall(evaluation, call, callee, functionType, parameters);
+	}
+	if (count > 0 && isAssemblerRegisterPack(evaluation, callee)) {
+		auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, call);
+		auto passed = inputs is null ? null : fp.dynarray.slice(inputs.related);
+		immutable pack = doir.core.resolution.builtinNamed(evaluation, "pack");
+		if (passed.length != 1 || typeOf(evaluation, passed[0]) != pack)
+			return typeAssemblerRegisterPackCall(evaluation, call, callee, functionType, parameters);
 	}
 	immutable bindForm = bindArgumentsFormOf(evaluation, callee);
 	if (bindForm != BindArgumentsForm.none)
@@ -1048,12 +1136,12 @@ version(unittest) {
 	static import doir.core.semantics;
 
 	// The builtin block's part the tests need.
-	private enum builtinText = "type : type = {}\ndeduced_type : type = {}\nnamespace : type = {}\ncompiler : namespace = {\n\tbase_type : type\n\tsigned_base_type : type\n\tfloat_base_type : type\n\tpointer : type\n}\n";
+	private enum builtinText = "type : type = {}\ndeduced_type : type = {}\nnamespace : type = {}\n_ : type = {}\ncompiler : namespace = {\n\tbase_type : type\n\tsigned_base_type : type\n\tfloat_base_type : type\n\tpointer : type\n}\n";
 
 	// Integer and float types of several widths, a byte pointer, and std's few names D-Assert reads.
 	private enum preludeText = "%1 : u64 = 1\n%8 : u64 = 8\n%16 : u64 = 16\n%32 : u64 = 32\n%64 : u64 = 64\nu1 : type = compiler.base_type(%1, %1)\nu8 : type = compiler.base_type(%8, %8)\nu16 : type = compiler.base_type(%16, %16)\nu32 : type = compiler.base_type(%32, %32)\nu64 : type = compiler.base_type(%64, %64)\n"
 		~ "i8 : type = compiler.signed_base_type(%8, %8)\nf64 : type = compiler.float_base_type(%64, %64)\nbytes : type = compiler.pointer(u8)\n"
-		~ "std : namespace = {\n\ttypes : namespace = {\n\t\tpointer : (in: type) -> type\n\t\tis_same_type : (a: type, b: type) -> u1\n\t}\n\tdiagnostics : namespace = {\n\t\tassert : (condition: u1, message: bytes) -> u1\n\t}\n}\n";
+		~ "std : namespace = {\n\treturn : (T: deduced type, v: T) -> T\n\ttypes : namespace = {\n\t\tpointer : (in: type) -> type\n\t\tis_same_type : (a: type, b: type) -> u1\n\t}\n\tdiagnostics : namespace = {\n\t\tassert : (condition: u1, message: bytes) -> u1\n\t}\n}\n";
 
 	private struct Fixture {
 		ecrs.context.Context store;
@@ -1204,5 +1292,36 @@ version(unittest) {
 	assert(evaluated(fixture, "omitted") is null, "an omitted trailing argument takes its default (F-Default)");
 	assert(evaluated(fixture, "loaded") is null, "the opening assertion solves T from the pointer (D-Assert)");
 	assert(ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, named(fixture, "loaded")).type == named(fixture, "u8"), "the opening assertion solves T from the pointer (D-Assert)");
+}
 
+@system unittest { // D-Assert: opening assertions invert arbitrary user type formers via FormerResults, including nested patterns
+	Fixture fixture;
+	setUp(fixture,
+		"make_pair : (A: type, B: type) -> type = {\n"
+		~ "\tpair : type = {\n\t\tfirst : A\n\t\tsecond : B\n\t}\n"
+		~ "\t_ : _ = std.return(pair)\n}\n"
+		~ "pair_t : type = make_pair(u8, u64)\n"
+		~ "pair_ptr_t : type = compiler.pointer(pair_t)\n"
+		~ "first_of : (A: deduced type, B: deduced type, P: deduced type, v: P) -> A = {\n"
+		~ "\tpat : type = make_pair(A, B)\n"
+		~ "\tsame : u1 = std.types.is_same_type(P, pat)\n"
+		~ "\tmsg : bytes = \"expected make_pair(A, B)\"\n"
+		~ "\t_ : u1 = std.diagnostics.assert(same, msg)\n}\n"
+		~ "second_of_ptr : (A: deduced type, B: deduced type, P: deduced type, v: P) -> B = {\n"
+		~ "\tinner : type = make_pair(A, B)\n"
+		~ "\touter : type = std.types.pointer(inner)\n"
+		~ "\tsame : u1 = std.types.is_same_type(P, outer)\n"
+		~ "\tmsg : bytes = \"expected pointer(make_pair(A, B))\"\n"
+		~ "\t_ : u1 = std.diagnostics.assert(same, msg)\n}\n"
+		~ "p : pair_t\n"
+		~ "pp : pair_ptr_t\n"
+		~ "got_first : _ = first_of(p)\n"
+		~ "got_second : _ = second_of_ptr(pp)\n");
+	scope(exit) tearDown(fixture);
+	assert(evaluated(fixture, "pair_t") is null, "pair_t evaluates");
+	assert(evaluated(fixture, "pair_ptr_t") is null, "pair_ptr_t evaluates");
+	assert(evaluated(fixture, "got_first") is null, "D-Assert deduces A and B from user type former make_pair");
+	assert(ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, named(fixture, "got_first")).type == named(fixture, "u8"), "got_first has deduced type u8");
+	assert(evaluated(fixture, "got_second") is null, "D-Assert deduces nested pointer(make_pair(A, B))");
+	assert(ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, named(fixture, "got_second")).type == named(fixture, "u64"), "got_second has deduced type u64");
 }

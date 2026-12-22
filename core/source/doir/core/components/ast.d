@@ -250,6 +250,16 @@ struct Flags {
 		RuntimeVariadic = 1UL << 21, /// Runtime C-ABI variadic function type whose final parameter is `pack` (`F-Pack`).
 		ExtendedFloat = 1UL << 22, /// 80-bit IEEE extended floating-point base type (`f80`, x87 `long double`).
 		Complex = 1UL << 23, /// Complex floating-point pair aggregate (`_Complex float`/`double`/`long double`, SysV `COMPLEX_X87`).
+		CxxUserCtor = 1UL << 24, /// Aggregate with a user-provided C++ constructor.
+		CxxNonTrivial = 1UL << 25, /// Aggregate non-trivial for C++ calls (Itanium hidden `sret` + invisible-ref parameter passing).
+		NoUnwind = 1UL << 26, /// Function guaranteed not to unwind/throw (`std.symbols.mark_no_unwind`).
+		CxxMemberFunction = 1UL << 27, /// C++ non-static member function.
+		Internal = 1UL << 28, /// Declaration marked `internal`, stopping `I-ExportNS` propagation.
+		Naked = 1UL << 29, /// Function emits no compiler-generated prologue, epilogue, or callee-saved saves (`std.functions.mark_naked`).
+		NoRedZone = 1UL << 30, /// Function must never touch stack storage below the active stack pointer (`std.functions.mark_no_red_zone`).
+		AbiLowered = 1UL << 31, /// Lowered function root has completed target ABI lowering (`lower_abi`).
+		MoveOnly = 1UL << 32, /// Non-copyable linear/move-only type (`std.types.move_only`, `V-Move`).
+		TaggedUnion = 1UL << 33, /// Tagged-union `{ tag, payload }` aggregate whose active variant follows `tag` (`std.types.tagged_union`).
 	}
 
 	ulong flags = None; /// The set, one bit per flag.

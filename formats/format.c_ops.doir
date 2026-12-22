@@ -193,7 +193,7 @@ c_ops : namespace = {
 		has_s : machine.u1 = compiler.attributes.has(target, c_types.id_c_slot)
 		fast_b : block = {
 			packed : compiler.pointer_sized = compiler.attributes.get(target, c_types.id_c_slot)
-			idx : compiler.pointer_sized = std.bitwise_and(packed, mask32)
+			idx : compiler.pointer_sized = std.integer.bitwise_and(packed, mask32)
 			_ : _ = compiler.block_result(idx)
 		}
 		slow_b : block = {
@@ -333,7 +333,7 @@ c_ops : namespace = {
 				}
 				narrow_b : block = {
 					is_u1 : machine.u1 = c_types.is_u1_type(val_ty)
-					_f19 : compiler.pointer_sized = std.bitwise_and(bits, one)
+					_f19 : compiler.pointer_sized = std.integer.bitwise_and(bits, one)
 					masked : compiler.pointer_sized = c_types.pick_word(is_u1, _f19, bits)
 					p0 : compiler.byte_pointer = "(("
 					p1 : compiler.byte_pointer = ")"
@@ -513,7 +513,7 @@ c_ops : namespace = {
 						}
 						def_ref : block = {
 							sec : compiler.section = compiler.symbols.section(ref_e)
-							is_code : machine.u1 = compiler.handle_equal(sec, object.code)
+							is_code : machine.u1 = c_types.is_exec_section(sec)
 							code_b : block = {
 								p0 : compiler.byte_pointer = "(("
 								p1 : compiler.byte_pointer = ")&"
@@ -543,50 +543,9 @@ c_ops : namespace = {
 								sec_ref_b : block = {
 									soff : compiler.pointer_sized = compiler.symbols.offset(ref_e)
 									total_off : compiler.pointer_sized = std.integer.add(soff, bits)
-									is_ro : machine.u1 = compiler.handle_equal(sec, object.read_only)
-									is_rw : machine.u1 = compiler.handle_equal(sec, object.data)
-									is_zr : machine.u1 = compiler.handle_equal(sec, object.zero)
-									is_td : machine.u1 = compiler.handle_equal(sec, object.thread_local_data)
 									p0 : compiler.byte_pointer = "((void *)(&"
 									_ : compiler.byte = compiler.emit_bytes(out, p0)
-									ro_b : block = {
-										n : compiler.byte_pointer = "doir_sec_ro"
-										_ : compiler.byte = compiler.emit_bytes(out, n)
-										_ : _ = compiler.block_result(nothing)
-									}
-									o0 : block = {
-										rw_b : block = {
-											n : compiler.byte_pointer = "doir_sec_data"
-											_ : compiler.byte = compiler.emit_bytes(out, n)
-											_ : _ = compiler.block_result(nothing)
-										}
-										o1 : block = {
-											zr_b : block = {
-												n : compiler.byte_pointer = "doir_sec_zero"
-												_ : compiler.byte = compiler.emit_bytes(out, n)
-												_ : _ = compiler.block_result(nothing)
-											}
-											o2 : block = {
-												td_b : block = {
-													n : compiler.byte_pointer = "doir_tls_data"
-													_ : compiler.byte = compiler.emit_bytes(out, n)
-													_ : _ = compiler.block_result(nothing)
-												}
-												tz_b : block = {
-													n : compiler.byte_pointer = "doir_tls_zero"
-													_ : compiler.byte = compiler.emit_bytes(out, n)
-													_ : _ = compiler.block_result(nothing)
-												}
-												_ : void = std.if(is_td, td_b, tz_b)
-												_ : _ = compiler.block_result(nothing)
-											}
-											_ : void = std.if(is_zr, zr_b, o2)
-											_ : _ = compiler.block_result(nothing)
-										}
-										_ : void = std.if(is_rw, rw_b, o1)
-										_ : _ = compiler.block_result(nothing)
-									}
-									_ : void = std.if(is_ro, ro_b, o0)
+									_ : void = c_types.emit_section_array_name(out, sec)
 									p1 : compiler.byte_pointer = "["
 									p2 : compiler.byte_pointer = "]))"
 									_ : compiler.byte = compiler.emit_bytes(out, p1)
@@ -643,8 +602,8 @@ c_ops : namespace = {
 			has_slot : machine.u1 = compiler.attributes.has(arg, c_types.id_c_slot)
 			fast_b : block = {
 				packed : compiler.pointer_sized = compiler.attributes.get(arg, c_types.id_c_slot)
-				kind : compiler.pointer_sized = std.shift_right(packed, %32)
-				idx : compiler.pointer_sized = std.bitwise_and(packed, mask32)
+				kind : compiler.pointer_sized = std.integer.shift_right(packed, %32)
+				idx : compiler.pointer_sized = std.integer.bitwise_and(packed, mask32)
 				is_p : machine.u1 = std.integer.is_equal(kind, one)
 				p_b : block = {
 					pfx : compiler.byte_pointer = "p_"
@@ -852,7 +811,10 @@ c_ops : namespace = {
 		%29 : compiler.pointer_sized = 29
 		%30 : compiler.pointer_sized = 30
 		%31 : compiler.pointer_sized = 31
+		%32 : compiler.pointer_sized = 32
 		%33 : compiler.pointer_sized = 33
+		%34 : compiler.pointer_sized = 34
+		%35 : compiler.pointer_sized = 35
 		ch_a : compiler.pointer_sized = 97
 		ch_b : compiler.pointer_sized = 98
 		ch_c : compiler.pointer_sized = 99
@@ -870,6 +832,7 @@ c_ops : namespace = {
 		ch_r : compiler.pointer_sized = 114
 		ch_s : compiler.pointer_sized = 115
 		ch_t : compiler.pointer_sized = 116
+		ch_u : compiler.pointer_sized = 117
 		ch_v : compiler.pointer_sized = 118
 		ch_x : compiler.pointer_sized = 120
 
@@ -883,7 +846,7 @@ c_ops : namespace = {
 				is_sh : machine.u1 = std.integer.is_equal(ln, %33)
 				c_sh : compiler.pointer_sized = c_types.pick_word(is_sh, %0, %1)
 				code : compiler.pointer_sized = c_types.pick_word(is_ret, %3, c_sh)
-				res : compiler.pointer_sized = std.bitwise_or(g7, code)
+				res : compiler.pointer_sized = std.integer.bitwise_or(g7, code)
 				_ : _ = compiler.block_result(res)
 			}
 			std_b : block = {
@@ -897,14 +860,49 @@ c_ops : namespace = {
 					int_b : block = {
 						s : compiler.pointer_sized = std.integer.add(ps, %12)
 						sl : compiler.pointer_sized = std.integer.subtract(ln, %12)
-						cd : compiler.pointer_sized = classify_arith_suffix(sec, s, sl)
-						res : compiler.pointer_sized = std.bitwise_or(g2, cd)
-						_ : _ = compiler.block_result(res)
+						c0 : compiler.pointer_sized = byte_w(sec, s)
+						p1 : compiler.pointer_sized = std.integer.add(s, %1)
+						c1 : compiler.pointer_sized = byte_w(sec, p1)
+						is_b0 : machine.u1 = std.integer.is_equal(c0, ch_b)
+						is_i1 : machine.u1 = std.integer.is_equal(c1, ch_i)
+						is_bw : machine.u1 = std.logical_and(is_b0, is_i1)
+						bw_b : block = {
+							p8 : compiler.pointer_sized = std.integer.add(s, %8)
+							c8 : compiler.pointer_sized = byte_w(sec, p8)
+							is_ba : machine.u1 = std.integer.is_equal(c8, ch_a)
+							is_bo : machine.u1 = std.integer.is_equal(c8, ch_o)
+							is_bx : machine.u1 = std.integer.is_equal(c8, ch_x)
+							c_x : compiler.pointer_sized = c_types.pick_word(is_bx, %26, %27)
+							c_o : compiler.pointer_sized = c_types.pick_word(is_bo, %25, c_x)
+							cd : compiler.pointer_sized = c_types.pick_word(is_ba, %24, c_o)
+							res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
+							_ : _ = compiler.block_result(res)
+						}
+						not_bw_b : block = {
+							is_s0 : machine.u1 = std.integer.is_equal(c0, ch_s)
+							is_h1 : machine.u1 = std.integer.is_equal(c1, ch_h)
+							is_sh : machine.u1 = std.logical_and(is_s0, is_h1)
+							sh_b : block = {
+								is10 : machine.u1 = std.integer.is_equal(sl, %10)
+								cd : compiler.pointer_sized = c_types.pick_word(is10, %22, %23)
+								res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
+								_ : _ = compiler.block_result(res)
+							}
+							arith_b : block = {
+								cd : compiler.pointer_sized = classify_arith_suffix(sec, s, sl)
+								res : compiler.pointer_sized = std.integer.bitwise_or(g2, cd)
+								_ : _ = compiler.block_result(res)
+							}
+							r_sh : compiler.pointer_sized = std.if(is_sh, sh_b, arith_b)
+							_ : _ = compiler.block_result(r_sh)
+						}
+						r_int : compiler.pointer_sized = std.if(is_bw, bw_b, not_bw_b)
+						_ : _ = compiler.block_result(r_int)
 					}
 					inf_b : block = {
 						is_inf : machine.u1 = std.integer.is_equal(ln, %15)
 						cd : compiler.pointer_sized = c_types.pick_word(is_inf, %20, %21)
-						res : compiler.pointer_sized = std.bitwise_or(g7, cd)
+						res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
 						_ : _ = compiler.block_result(res)
 					}
 					ri : compiler.pointer_sized = std.if(is_int, int_b, inf_b)
@@ -915,120 +913,139 @@ c_ops : namespace = {
 						s : compiler.pointer_sized = std.integer.add(ps, %10)
 						sl : compiler.pointer_sized = std.integer.subtract(ln, %10)
 						cd : compiler.pointer_sized = classify_arith_suffix(sec, s, sl)
-						res : compiler.pointer_sized = std.bitwise_or(g3, cd)
+						res : compiler.pointer_sized = std.integer.bitwise_or(g3, cd)
 						_ : _ = compiler.block_result(res)
 					}
 					nf : block = {
 						bp : block = {
 							b5 : compiler.pointer_sized = byte_w(sec, p5)
 							is_lbl : machine.u1 = std.integer.is_equal(b5, ch_l)
+							is_prf : machine.u1 = std.integer.is_equal(b5, ch_r)
 							lbl_b : block = {
-								res : compiler.pointer_sized = std.bitwise_or(g7, %2)
+								res : compiler.pointer_sized = std.integer.bitwise_or(g7, %2)
 								_ : _ = compiler.block_result(res)
 							}
-							ptr_b : block = {
-								s : compiler.pointer_sized = std.integer.add(ps, %13)
-								sl : compiler.pointer_sized = std.integer.subtract(ln, %13)
-								c0 : compiler.pointer_sized = byte_w(sec, s)
-								pl : block = {
-									is4 : machine.u1 = std.integer.is_equal(sl, %4)
-									is10 : machine.u1 = std.integer.is_equal(sl, %10)
-									c_hi : compiler.pointer_sized = c_types.pick_word(is10, %9, %2)
-									cd : compiler.pointer_sized = c_types.pick_word(is4, %0, c_hi)
-									_ : _ = compiler.block_result(cd)
+							non_lbl_p : block = {
+								prf_b : block = {
+									res : compiler.pointer_sized = std.integer.bitwise_or(g7, %35)
+									_ : _ = compiler.block_result(res)
 								}
-								npl : block = {
-									ps_b : block = {
-										is5 : machine.u1 = std.integer.is_equal(sl, %5)
-										is11 : machine.u1 = std.integer.is_equal(sl, %11)
-										c_hi : compiler.pointer_sized = c_types.pick_word(is11, %10, %3)
-										cd : compiler.pointer_sized = c_types.pick_word(is5, %1, c_hi)
+								ptr_b : block = {
+									s : compiler.pointer_sized = std.integer.add(ps, %13)
+									sl : compiler.pointer_sized = std.integer.subtract(ln, %13)
+									c0 : compiler.pointer_sized = byte_w(sec, s)
+									pl : block = {
+										is4 : machine.u1 = std.integer.is_equal(sl, %4)
+										is10 : machine.u1 = std.integer.is_equal(sl, %10)
+										c_hi : compiler.pointer_sized = c_types.pick_word(is10, %9, %2)
+										cd : compiler.pointer_sized = c_types.pick_word(is4, %0, c_hi)
 										_ : _ = compiler.block_result(cd)
 									}
-									nps : block = {
-										is_o : machine.u1 = std.integer.is_equal(c0, ch_o)
-										is_e : machine.u1 = std.integer.is_equal(c0, ch_e)
-										is_d : machine.u1 = std.integer.is_equal(c0, ch_d)
-										is_n : machine.u1 = std.integer.is_equal(c0, ch_n)
-										c3 : compiler.pointer_sized = c_types.pick_word(is_n, %7, %8)
-										c2 : compiler.pointer_sized = c_types.pick_word(is_d, %6, c3)
-										c1 : compiler.pointer_sized = c_types.pick_word(is_e, %5, c2)
-										cd : compiler.pointer_sized = c_types.pick_word(is_o, %4, c1)
-										_ : _ = compiler.block_result(cd)
+									npl : block = {
+										ps_b : block = {
+											is5 : machine.u1 = std.integer.is_equal(sl, %5)
+											is11 : machine.u1 = std.integer.is_equal(sl, %11)
+											c_hi : compiler.pointer_sized = c_types.pick_word(is11, %10, %3)
+											cd : compiler.pointer_sized = c_types.pick_word(is5, %1, c_hi)
+											_ : _ = compiler.block_result(cd)
+										}
+										nps : block = {
+											is_o : machine.u1 = std.integer.is_equal(c0, ch_o)
+											is_e : machine.u1 = std.integer.is_equal(c0, ch_e)
+											is_d : machine.u1 = std.integer.is_equal(c0, ch_d)
+											is_n : machine.u1 = std.integer.is_equal(c0, ch_n)
+											c3 : compiler.pointer_sized = c_types.pick_word(is_n, %7, %8)
+											c2 : compiler.pointer_sized = c_types.pick_word(is_d, %6, c3)
+											c1 : compiler.pointer_sized = c_types.pick_word(is_e, %5, c2)
+											cd : compiler.pointer_sized = c_types.pick_word(is_o, %4, c1)
+											_ : _ = compiler.block_result(cd)
+										}
+										is_s : machine.u1 = std.integer.is_equal(c0, ch_s)
+										rs : compiler.pointer_sized = std.if(is_s, ps_b, nps)
+										_ : _ = compiler.block_result(rs)
 									}
-									is_s : machine.u1 = std.integer.is_equal(c0, ch_s)
-									rs : compiler.pointer_sized = std.if(is_s, ps_b, nps)
-									_ : _ = compiler.block_result(rs)
+									is_l : machine.u1 = std.integer.is_equal(c0, ch_l)
+									cd : compiler.pointer_sized = std.if(is_l, pl, npl)
+									res : compiler.pointer_sized = std.integer.bitwise_or(g4, cd)
+									_ : _ = compiler.block_result(res)
 								}
-								is_l : machine.u1 = std.integer.is_equal(c0, ch_l)
-								cd : compiler.pointer_sized = std.if(is_l, pl, npl)
-								res : compiler.pointer_sized = std.bitwise_or(g4, cd)
-								_ : _ = compiler.block_result(res)
+								r_np : compiler.pointer_sized = std.if(is_prf, prf_b, ptr_b)
+								_ : _ = compiler.block_result(r_np)
 							}
-							rp : compiler.pointer_sized = std.if(is_lbl, lbl_b, ptr_b)
+							rp : compiler.pointer_sized = std.if(is_lbl, lbl_b, non_lbl_p)
 							_ : _ = compiler.block_result(rp)
 						}
 						np : block = {
 							ba : block = {
-								s : compiler.pointer_sized = std.integer.add(ps, %12)
-								sl : compiler.pointer_sized = std.integer.subtract(ln, %12)
-								c0 : compiler.pointer_sized = byte_w(sec, s)
-								is_l : machine.u1 = std.integer.is_equal(c0, ch_l)
-								is_s : machine.u1 = std.integer.is_equal(c0, ch_s)
-								is_e : machine.u1 = std.integer.is_equal(c0, ch_e)
-								is_c : machine.u1 = std.integer.is_equal(c0, ch_c)
-								al : block = { _ : _ = compiler.block_result(%1) ; }
-								nal : block = {
-									as_b : block = { _ : _ = compiler.block_result(%2) ; }
-									nas : block = {
-										ae : block = { _ : _ = compiler.block_result(%3) ; }
-										nae : block = {
-											ac : block = {
-												is23 : machine.u1 = std.integer.is_equal(sl, %23)
-												is21 : machine.u1 = std.integer.is_equal(sl, %21)
-												c_lo : compiler.pointer_sized = c_types.pick_word(is21, %5, %6)
-												cd : compiler.pointer_sized = c_types.pick_word(is23, %4, c_lo)
-												_ : _ = compiler.block_result(cd)
-											}
-											af : block = {
-												is5 : machine.u1 = std.integer.is_equal(sl, %5)
-												bfn : block = { _ : _ = compiler.block_result(%0) ; }
-												bft : block = {
-													p6 : compiler.pointer_sized = std.integer.add(s, %6)
-													c6 : compiler.pointer_sized = byte_w(sec, p6)
-													is_fa : machine.u1 = std.integer.is_equal(c6, ch_a)
-													bfa : block = {
-														p7 : compiler.pointer_sized = std.integer.add(s, %7)
-														c7 : compiler.pointer_sized = byte_w(sec, p7)
-														is_ad : machine.u1 = std.integer.is_equal(c7, ch_d)
-														cd : compiler.pointer_sized = c_types.pick_word(is_ad, %7, %9)
-														_ : _ = compiler.block_result(cd)
-													}
-													nfa : block = {
-														is_fs : machine.u1 = std.integer.is_equal(c6, ch_s)
-														is_fo : machine.u1 = std.integer.is_equal(c6, ch_o)
-														c_o : compiler.pointer_sized = c_types.pick_word(is_fo, %10, %11)
-														cd : compiler.pointer_sized = c_types.pick_word(is_fs, %8, c_o)
-														_ : _ = compiler.block_result(cd)
-													}
-													rf : compiler.pointer_sized = std.if(is_fa, bfa, nfa)
-													_ : _ = compiler.block_result(rf)
-												}
-												rf0 : compiler.pointer_sized = std.if(is5, bfn, bft)
-												_ : _ = compiler.block_result(rf0)
-											}
-											rc : compiler.pointer_sized = std.if(is_c, ac, af)
-											_ : _ = compiler.block_result(rc)
-										}
-										re : compiler.pointer_sized = std.if(is_e, ae, nae)
-										_ : _ = compiler.block_result(re)
-									}
-									rs : compiler.pointer_sized = std.if(is_s, as_b, nas)
-									_ : _ = compiler.block_result(rs)
+								b5 : compiler.pointer_sized = byte_w(sec, p5)
+								is_asm : machine.u1 = std.integer.is_equal(b5, ch_s)
+								asm_b : block = {
+									res : compiler.pointer_sized = std.integer.bitwise_or(g7, %33)
+									_ : _ = compiler.block_result(res)
 								}
-								cd : compiler.pointer_sized = std.if(is_l, al, nal)
-								res : compiler.pointer_sized = std.bitwise_or(g5, cd)
-								_ : _ = compiler.block_result(res)
+								atm_b : block = {
+									s : compiler.pointer_sized = std.integer.add(ps, %12)
+									sl : compiler.pointer_sized = std.integer.subtract(ln, %12)
+									c0 : compiler.pointer_sized = byte_w(sec, s)
+									is_l : machine.u1 = std.integer.is_equal(c0, ch_l)
+									is_s : machine.u1 = std.integer.is_equal(c0, ch_s)
+									is_e : machine.u1 = std.integer.is_equal(c0, ch_e)
+									is_c : machine.u1 = std.integer.is_equal(c0, ch_c)
+									al : block = { _ : _ = compiler.block_result(%1) ; }
+									nal : block = {
+										as_b : block = { _ : _ = compiler.block_result(%2) ; }
+										nas : block = {
+											ae : block = { _ : _ = compiler.block_result(%3) ; }
+											nae : block = {
+												ac : block = {
+													is23 : machine.u1 = std.integer.is_equal(sl, %23)
+													is21 : machine.u1 = std.integer.is_equal(sl, %21)
+													c_lo : compiler.pointer_sized = c_types.pick_word(is21, %5, %6)
+													cd : compiler.pointer_sized = c_types.pick_word(is23, %4, c_lo)
+													_ : _ = compiler.block_result(cd)
+												}
+												af : block = {
+													is5 : machine.u1 = std.integer.is_equal(sl, %5)
+													bfn : block = { _ : _ = compiler.block_result(%0) ; }
+													bft : block = {
+														p6 : compiler.pointer_sized = std.integer.add(s, %6)
+														c6 : compiler.pointer_sized = byte_w(sec, p6)
+														is_fa : machine.u1 = std.integer.is_equal(c6, ch_a)
+														bfa : block = {
+															p7 : compiler.pointer_sized = std.integer.add(s, %7)
+															c7 : compiler.pointer_sized = byte_w(sec, p7)
+															is_ad : machine.u1 = std.integer.is_equal(c7, ch_d)
+															cd : compiler.pointer_sized = c_types.pick_word(is_ad, %7, %9)
+															_ : _ = compiler.block_result(cd)
+														}
+														nfa : block = {
+															is_fs : machine.u1 = std.integer.is_equal(c6, ch_s)
+															is_fo : machine.u1 = std.integer.is_equal(c6, ch_o)
+															c_o : compiler.pointer_sized = c_types.pick_word(is_fo, %10, %11)
+															cd : compiler.pointer_sized = c_types.pick_word(is_fs, %8, c_o)
+															_ : _ = compiler.block_result(cd)
+														}
+														rf : compiler.pointer_sized = std.if(is_fa, bfa, nfa)
+														_ : _ = compiler.block_result(rf)
+													}
+													rf0 : compiler.pointer_sized = std.if(is5, bfn, bft)
+													_ : _ = compiler.block_result(rf0)
+												}
+												rc : compiler.pointer_sized = std.if(is_c, ac, af)
+												_ : _ = compiler.block_result(rc)
+											}
+											re : compiler.pointer_sized = std.if(is_e, ae, nae)
+											_ : _ = compiler.block_result(re)
+										}
+										rs : compiler.pointer_sized = std.if(is_s, as_b, nas)
+										_ : _ = compiler.block_result(rs)
+									}
+									cd : compiler.pointer_sized = std.if(is_l, al, nal)
+									res : compiler.pointer_sized = std.integer.bitwise_or(g5, cd)
+									_ : _ = compiler.block_result(res)
+								}
+								ra_inner : compiler.pointer_sized = std.if(is_asm, asm_b, atm_b)
+								_ : _ = compiler.block_result(ra_inner)
 							}
 							na : block = {
 								bo : block = { _ : _ = compiler.block_result(g6) ; }
@@ -1036,7 +1053,7 @@ c_ops : namespace = {
 									br : block = {
 										is10 : machine.u1 = std.integer.is_equal(ln, %10)
 										cd : compiler.pointer_sized = c_types.pick_word(is10, %3, %9)
-										res : compiler.pointer_sized = std.bitwise_or(g7, cd)
+										res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
 										_ : _ = compiler.block_result(res)
 									}
 									nr : block = {
@@ -1047,19 +1064,19 @@ c_ops : namespace = {
 											is_jtab : machine.u1 = std.integer.is_equal(c10, ch_a)
 											c_non11 : compiler.pointer_sized = c_types.pick_word(is_jtab, %31, %5)
 											cd : compiler.pointer_sized = c_types.pick_word(is11, %4, c_non11)
-											res : compiler.pointer_sized = std.bitwise_or(g7, cd)
+											res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
 											_ : _ = compiler.block_result(res)
 										}
 										nj : block = {
 											bh : block = {
-												res : compiler.pointer_sized = std.bitwise_or(g7, %6)
+												res : compiler.pointer_sized = std.integer.bitwise_or(g7, %6)
 												_ : _ = compiler.block_result(res)
 											}
 											nh : block = {
 												bc : block = {
 													is8 : machine.u1 = std.integer.is_equal(ln, %8)
 													cd : compiler.pointer_sized = c_types.pick_word(is8, %8, %7)
-													res : compiler.pointer_sized = std.bitwise_or(g7, cd)
+													res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
 													_ : _ = compiler.block_result(res)
 												}
 												nc : block = {
@@ -1068,7 +1085,7 @@ c_ops : namespace = {
 														c12 : compiler.pointer_sized = byte_w(sec, p12)
 														is_fc : machine.u1 = std.integer.is_equal(c12, ch_f)
 														cd : compiler.pointer_sized = c_types.pick_word(is_fc, %11, %10)
-														res : compiler.pointer_sized = std.bitwise_or(g7, cd)
+														res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
 														_ : _ = compiler.block_result(res)
 													}
 													nn : block = {
@@ -1076,7 +1093,7 @@ c_ops : namespace = {
 															b5 : compiler.pointer_sized = byte_w(sec, p5)
 															is_sq : machine.u1 = std.integer.is_equal(b5, ch_q)
 															bsq : block = {
-																res : compiler.pointer_sized = std.bitwise_or(g7, %19)
+																res : compiler.pointer_sized = std.integer.bitwise_or(g7, %19)
 																_ : _ = compiler.block_result(res)
 															}
 															nsq : block = {
@@ -1084,7 +1101,7 @@ c_ops : namespace = {
 																bsh : block = {
 																	is14 : machine.u1 = std.integer.is_equal(ln, %14)
 																	cd : compiler.pointer_sized = c_types.pick_word(is14, %22, %23)
-																	res : compiler.pointer_sized = std.bitwise_or(g7, cd)
+																	res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
 																	_ : _ = compiler.block_result(res)
 																}
 																bstk : block = {
@@ -1101,7 +1118,7 @@ c_ops : namespace = {
 																	c_s : compiler.pointer_sized = c_types.pick_word(is_ss, %17, c_t)
 																	c_l : compiler.pointer_sized = c_types.pick_word(is_sl, %16, c_s)
 																	cd : compiler.pointer_sized = c_types.pick_word(is_sa, %12, c_l)
-																	res : compiler.pointer_sized = std.bitwise_or(g7, cd)
+																	res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
 																	_ : _ = compiler.block_result(res)
 																}
 																rsh : compiler.pointer_sized = std.if(is_sh, bsh, bstk)
@@ -1112,7 +1129,7 @@ c_ops : namespace = {
 														}
 														ns : block = {
 															bt : block = {
-																res : compiler.pointer_sized = std.bitwise_or(g7, %18)
+																res : compiler.pointer_sized = std.integer.bitwise_or(g7, %18)
 																_ : _ = compiler.block_result(res)
 															}
 															nt : block = {
@@ -1125,7 +1142,7 @@ c_ops : namespace = {
 																	c_x : compiler.pointer_sized = c_types.pick_word(is_bx, %26, %27)
 																	c_o : compiler.pointer_sized = c_types.pick_word(is_bo, %25, c_x)
 																	cd : compiler.pointer_sized = c_types.pick_word(is_ba, %24, c_o)
-																	res : compiler.pointer_sized = std.bitwise_or(g7, cd)
+																	res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
 																	_ : _ = compiler.block_result(res)
 																}
 																bl : block = {
@@ -1133,7 +1150,7 @@ c_ops : namespace = {
 																	is_la : machine.u1 = std.integer.is_equal(c12, ch_a)
 																	c_a : compiler.pointer_sized = c_types.pick_word(is_la, %29, %30)
 																	cd : compiler.pointer_sized = c_types.pick_word(is_ln, %28, c_a)
-																	res : compiler.pointer_sized = std.bitwise_or(g7, cd)
+																	res : compiler.pointer_sized = std.integer.bitwise_or(g7, cd)
 																	_ : _ = compiler.block_result(res)
 																}
 																is_b : machine.u1 = std.integer.is_equal(b4, ch_b)
@@ -1149,13 +1166,31 @@ c_ops : namespace = {
 																vc_c : compiler.pointer_sized = c_types.pick_word(is_vc, %2, %3)
 																vc_a : compiler.pointer_sized = c_types.pick_word(is_va, %1, vc_c)
 																cd : compiler.pointer_sized = c_types.pick_word(is_vs, %0, vc_a)
-																res : compiler.pointer_sized = std.bitwise_or(g8, cd)
+																res : compiler.pointer_sized = std.integer.bitwise_or(g8, cd)
 																_ : _ = compiler.block_result(res)
 															}
 															nv : block = {
-																is_v : machine.u1 = std.integer.is_equal(b4, ch_v)
-																rv : compiler.pointer_sized = std.if(is_v, bv, nt)
-																_ : _ = compiler.block_result(rv)
+																bu : block = {
+																	res : compiler.pointer_sized = std.integer.bitwise_or(g7, %32)
+																	_ : _ = compiler.block_result(res)
+																}
+																be_hint : block = {
+																	res : compiler.pointer_sized = std.integer.bitwise_or(g7, %34)
+																	_ : _ = compiler.block_result(res)
+																}
+																non_ue : block = {
+																	is_v : machine.u1 = std.integer.is_equal(b4, ch_v)
+																	rv : compiler.pointer_sized = std.if(is_v, bv, nt)
+																	_ : _ = compiler.block_result(rv)
+																}
+																is_u : machine.u1 = std.integer.is_equal(b4, ch_u)
+																is_eh : machine.u1 = std.integer.is_equal(b4, ch_e)
+																non_u : block = {
+																	r_e : compiler.pointer_sized = std.if(is_eh, be_hint, non_ue)
+																	_ : _ = compiler.block_result(r_e)
+																}
+																r_u : compiler.pointer_sized = std.if(is_u, bu, non_u)
+																_ : _ = compiler.block_result(r_u)
 															}
 															is_t : machine.u1 = std.integer.is_equal(b4, ch_t)
 															rt : compiler.pointer_sized = std.if(is_t, bt, nv)
@@ -2007,7 +2042,7 @@ c_ops : namespace = {
 			arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
 			lsz_bits : compiler.pointer_sized = c_types.get_size_bits(res_ty)
 			_ls0 : compiler.pointer_sized = std.integer.add(lsz_bits, seven)
-			lsz_bytes : compiler.pointer_sized = std.shift_right(_ls0, three)
+			lsz_bytes : compiler.pointer_sized = std.integer.shift_right(_ls0, three)
 			p0 : compiler.byte_pointer = "\tmemset(&v_"
 			p0b : compiler.byte_pointer = ", 0, sizeof(v_"
 			p0c : compiler.byte_pointer = ")); memcpy(&v_"
@@ -2045,7 +2080,7 @@ c_ops : namespace = {
 				vty : compiler.entity = c_types.get_type_of(arg1)
 				ssz_bits : compiler.pointer_sized = c_types.get_size_bits(vty)
 				_ss0 : compiler.pointer_sized = std.integer.add(ssz_bits, seven)
-				ssz_bytes : compiler.pointer_sized = std.shift_right(_ss0, three)
+				ssz_bytes : compiler.pointer_sized = std.integer.shift_right(_ss0, three)
 				p0 : compiler.byte_pointer = "\t{ "
 				p1 : compiler.byte_pointer = " _sv = "
 				p2 : compiler.byte_pointer = "; memcpy("
@@ -2079,17 +2114,70 @@ c_ops : namespace = {
 			o1 : block = {
 				b_lv : block = {
 					arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
-					p0 : compiler.byte_pointer = "\tv_"
-					p1 : compiler.byte_pointer = " = *(volatile "
-					p2 : compiler.byte_pointer = " *)("
-					p3 : compiler.byte_pointer = ");\n"
-					_ : compiler.byte = compiler.emit_bytes(out, p0)
-					_ : void = c_types.emit_u64_dec(out, stmt_idx)
-					_ : compiler.byte = compiler.emit_bytes(out, p1)
-					_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, res_ty, zero)
-					_ : compiler.byte = compiler.emit_bytes(out, p2)
-					_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
-					_ : compiler.byte = compiler.emit_bytes(out, p3)
+					ci_lv : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+					af_lv : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+					argc_lv : compiler.pointer_sized = compiler.field_of(ci_lv, af_lv)
+					has_al_lv : machine.u1 = std.integer.is_greater_equal(argc_lv, two)
+					lv_ab : compiler.pointer_sized = c_types.get_align_bits(res_ty)
+					_lv0 : compiler.pointer_sized = std.integer.add(lv_ab, seven)
+					lv_nat : compiler.pointer_sized = std.integer.shift_right(_lv0, three)
+					chk_ua_lv : block = {
+						al_arg : compiler.entity = compiler.builder.argument_at(stmt, one)
+						has_cv : machine.u1 = compiler.attributes.has(al_arg, compiler.attributes.core.id_comptime_value)
+						cv_b : block = {
+							cv : compiler.attributes.core.comptime_value = compiler.attributes.get(al_arg, compiler.attributes.core.id_comptime_value)
+							bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
+							req64 : compiler.u64 = compiler.field_of(cv, bf)
+							req : compiler.pointer_sized = std.numbers.truncate(req64)
+							nz : machine.u1 = std.integer.is_greater(req, zero)
+							lt : machine.u1 = std.integer.is_less(req, lv_nat)
+							ua : machine.u1 = std.logical_and(nz, lt)
+							_ : _ = compiler.block_result(ua)
+						}
+						no_cv : block = { f0 : machine.u1 = 0 ; _ : _ = compiler.block_result(f0) ; }
+						ua_r : machine.u1 = std.if(has_cv, cv_b, no_cv)
+						_ : _ = compiler.block_result(ua_r)
+					}
+					no_ua_lv : block = { f0 : machine.u1 = 0 ; _ : _ = compiler.block_result(f0) ; }
+					is_ua_lv : machine.u1 = std.if(has_al_lv, chk_ua_lv, no_ua_lv)
+					ua_lv_b : block = {
+						lsz_bits : compiler.pointer_sized = c_types.get_size_bits(res_ty)
+						_ls0 : compiler.pointer_sized = std.integer.add(lsz_bits, seven)
+						lsz_bytes : compiler.pointer_sized = std.integer.shift_right(_ls0, three)
+						u0 : compiler.byte_pointer = "\t{ memset(&v_"
+						u1 : compiler.byte_pointer = ", 0, sizeof(v_"
+						u2 : compiler.byte_pointer = ")); const volatile uint8_t *_vp = (const volatile uint8_t *)("
+						u3 : compiler.byte_pointer = "); uint8_t *_vd = (uint8_t *)&v_"
+						u4 : compiler.byte_pointer = "; for (size_t _vi = 0; _vi < "
+						u5 : compiler.byte_pointer = "ULL; ++_vi) _vd[_vi] = _vp[_vi]; }\n"
+						_ : compiler.byte = compiler.emit_bytes(out, u0)
+						_ : void = c_types.emit_u64_dec(out, stmt_idx)
+						_ : compiler.byte = compiler.emit_bytes(out, u1)
+						_ : void = c_types.emit_u64_dec(out, stmt_idx)
+						_ : compiler.byte = compiler.emit_bytes(out, u2)
+						_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+						_ : compiler.byte = compiler.emit_bytes(out, u3)
+						_ : void = c_types.emit_u64_dec(out, stmt_idx)
+						_ : compiler.byte = compiler.emit_bytes(out, u4)
+						_ : void = c_types.emit_u64_dec(out, lsz_bytes)
+						_ : compiler.byte = compiler.emit_bytes(out, u5)
+						_ : _ = compiler.block_result(nothing)
+					}
+					al_lv_b : block = {
+						p0 : compiler.byte_pointer = "\tv_"
+						p1 : compiler.byte_pointer = " = *(volatile "
+						p2 : compiler.byte_pointer = " *)("
+						p3 : compiler.byte_pointer = ");\n"
+						_ : compiler.byte = compiler.emit_bytes(out, p0)
+						_ : void = c_types.emit_u64_dec(out, stmt_idx)
+						_ : compiler.byte = compiler.emit_bytes(out, p1)
+						_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, res_ty, zero)
+						_ : compiler.byte = compiler.emit_bytes(out, p2)
+						_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+						_ : compiler.byte = compiler.emit_bytes(out, p3)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_ua_lv, ua_lv_b, al_lv_b)
 					_ : _ = compiler.block_result(nothing)
 				}
 				o2 : block = {
@@ -2097,20 +2185,64 @@ c_ops : namespace = {
 						arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
 						arg1 : compiler.entity = compiler.builder.argument_at(stmt, one)
 						vty : compiler.entity = c_types.get_type_of(arg1)
+						ci_sv : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+						af_sv : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+						argc_sv : compiler.pointer_sized = compiler.field_of(ci_sv, af_sv)
+						has_al_sv : machine.u1 = std.integer.is_greater_equal(argc_sv, three)
+						sv_ab : compiler.pointer_sized = c_types.get_align_bits(vty)
+						_sv0 : compiler.pointer_sized = std.integer.add(sv_ab, seven)
+						sv_nat : compiler.pointer_sized = std.integer.shift_right(_sv0, three)
+						chk_ua_sv : block = {
+							al_arg : compiler.entity = compiler.builder.argument_at(stmt, two)
+							has_cv : machine.u1 = compiler.attributes.has(al_arg, compiler.attributes.core.id_comptime_value)
+							cv_b : block = {
+								cv : compiler.attributes.core.comptime_value = compiler.attributes.get(al_arg, compiler.attributes.core.id_comptime_value)
+								bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
+								req64 : compiler.u64 = compiler.field_of(cv, bf)
+								req : compiler.pointer_sized = std.numbers.truncate(req64)
+								nz : machine.u1 = std.integer.is_greater(req, zero)
+								lt : machine.u1 = std.integer.is_less(req, sv_nat)
+								ua : machine.u1 = std.logical_and(nz, lt)
+								_ : _ = compiler.block_result(ua)
+							}
+							no_cv : block = { f0 : machine.u1 = 0 ; _ : _ = compiler.block_result(f0) ; }
+							ua_r : machine.u1 = std.if(has_cv, cv_b, no_cv)
+							_ : _ = compiler.block_result(ua_r)
+						}
+						no_ua_sv : block = { f0 : machine.u1 = 0 ; _ : _ = compiler.block_result(f0) ; }
+						is_ua_sv : machine.u1 = std.if(has_al_sv, chk_ua_sv, no_ua_sv)
 						p0 : compiler.byte_pointer = "\t{ "
 						p1 : compiler.byte_pointer = " _sv = "
-						p2 : compiler.byte_pointer = "; *(volatile "
-						p3 : compiler.byte_pointer = " *)("
-						p4 : compiler.byte_pointer = ") = _sv;"
 						_ : compiler.byte = compiler.emit_bytes(out, p0)
 						_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, vty, zero)
 						_ : compiler.byte = compiler.emit_bytes(out, p1)
 						_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg1)
-						_ : compiler.byte = compiler.emit_bytes(out, p2)
-						_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, vty, zero)
-						_ : compiler.byte = compiler.emit_bytes(out, p3)
-						_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
-						_ : compiler.byte = compiler.emit_bytes(out, p4)
+						ua_sv_b : block = {
+							ssz_bits : compiler.pointer_sized = c_types.get_size_bits(vty)
+							_ss0 : compiler.pointer_sized = std.integer.add(ssz_bits, seven)
+							ssz_bytes : compiler.pointer_sized = std.integer.shift_right(_ss0, three)
+							u2 : compiler.byte_pointer = "; volatile uint8_t *_vp = (volatile uint8_t *)("
+							u3 : compiler.byte_pointer = "); const uint8_t *_vs = (const uint8_t *)&_sv; for (size_t _vi = 0; _vi < "
+							u4 : compiler.byte_pointer = "ULL; ++_vi) _vp[_vi] = _vs[_vi];"
+							_ : compiler.byte = compiler.emit_bytes(out, u2)
+							_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+							_ : compiler.byte = compiler.emit_bytes(out, u3)
+							_ : void = c_types.emit_u64_dec(out, ssz_bytes)
+							_ : compiler.byte = compiler.emit_bytes(out, u4)
+							_ : _ = compiler.block_result(nothing)
+						}
+						al_sv_b : block = {
+							p2 : compiler.byte_pointer = "; *(volatile "
+							p3 : compiler.byte_pointer = " *)("
+							p4 : compiler.byte_pointer = ") = _sv;"
+							_ : compiler.byte = compiler.emit_bytes(out, p2)
+							_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, vty, zero)
+							_ : compiler.byte = compiler.emit_bytes(out, p3)
+							_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+							_ : compiler.byte = compiler.emit_bytes(out, p4)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(is_ua_sv, ua_sv_b, al_sv_b)
 						_f43 : machine.u1 = c_types.is_void_type(res_ty)
 						nv : machine.u1 = std.logical_not(_f43)
 						asg_b : block = {
@@ -2152,7 +2284,7 @@ c_ops : namespace = {
 								elem : compiler.entity = c_types.get_ptr_pointee(pty)
 								st_bits : compiler.pointer_sized = c_types.get_stride_bits(elem)
 								_f44 : compiler.pointer_sized = std.integer.add(st_bits, seven)
-								st_bytes : compiler.pointer_sized = std.shift_right(_f44, three)
+								st_bytes : compiler.pointer_sized = std.integer.shift_right(_f44, three)
 								p0 : compiler.byte_pointer = "\tv_"
 								p1 : compiler.byte_pointer = " = (void *)((uint8_t *)("
 								p2 : compiler.byte_pointer = ") + (size_t)("
@@ -2225,17 +2357,17 @@ c_ops : namespace = {
 											}
 											val_ty : compiler.entity = std.if(is_lf, block_ty_lf, block_ty_sf)
 											sz_bits : compiler.pointer_sized = c_types.get_size_bits(val_ty)
-											rem_o : compiler.pointer_sized = std.bitwise_and(off_bits, seven)
-											rem_s : compiler.pointer_sized = std.bitwise_and(sz_bits, seven)
+											rem_o : compiler.pointer_sized = std.integer.bitwise_and(off_bits, seven)
+											rem_s : compiler.pointer_sized = std.integer.bitwise_and(sz_bits, seven)
 											_f45 : machine.u1 = std.integer.is_equal(rem_s, zero)
 											_f46 : machine.u1 = std.integer.is_greater_equal(sz_bits, eight)
 											_f47 : machine.u1 = std.integer.is_equal(rem_o, zero)
 											_f48 : machine.u1 = std.logical_and(_f45, _f46)
 											byte_ok : machine.u1 = std.logical_and(_f47, _f48)
-											byte_off : compiler.pointer_sized = std.shift_right(off_bits, three)
+											byte_off : compiler.pointer_sized = std.integer.shift_right(off_bits, three)
 											lf_b : block = {
 												lf_byte : block = {
-													sz_bytes : compiler.pointer_sized = std.shift_right(sz_bits, three)
+													sz_bytes : compiler.pointer_sized = std.integer.shift_right(sz_bits, three)
 													p0 : compiler.byte_pointer = "\tmemset(&v_"
 													p0b : compiler.byte_pointer = ", 0, sizeof(v_"
 													p0c : compiler.byte_pointer = ")); memcpy(&v_"
@@ -2300,7 +2432,7 @@ c_ops : namespace = {
 												_ : compiler.byte = compiler.emit_bytes(out, p1)
 												_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg2)
 												sf_byte : block = {
-													sz_bytes : compiler.pointer_sized = std.shift_right(sz_bits, three)
+													sz_bytes : compiler.pointer_sized = std.integer.shift_right(sz_bits, three)
 													q0 : compiler.byte_pointer = "; memcpy((uint8_t *)("
 													q1 : compiler.byte_pointer = ") + "
 													q2 : compiler.byte_pointer = "ULL, &_sv, "

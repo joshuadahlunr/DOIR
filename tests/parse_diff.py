@@ -24,7 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))  # doir_grammar is a tool, shared with doir_doc and doirp
 
 import doir_grammar  # noqa: E402
-DOIR = ROOT / "bin" / ("doir.exe" if sys.platform == "win32" else "doir")
+DOIR = ROOT / "bin" / "doir"
 
 
 def grammar_line(parser, path):

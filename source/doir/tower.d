@@ -42,6 +42,7 @@ static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
+static import ecrs.storage;
 static import fp.dynarray;
 static import fp.hashtable;
 static import fp.pointer;
@@ -419,7 +420,7 @@ bool finishTower(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation
 		return doir.core.evaluation.report(evaluation, tower.levels[1].root, diagnose.Kind.error, "L-Tower: this build has more levels than the compiler can rank", "join some of the build's levels, or split the build");
 	}
 	auto scan = Scan(&tower, &evaluation, tower.levels[0].root, null, evaluation.store, evaluation.strings);
-	scope(exit) fp.hashtable.free(scan.holding);
+	scope(exit) freeScan(scan);
 	return scan.pastes() && scan.implicitEdges() && scan.cycles() && (tower.failed || (scan.ranks() && scan.waysDown() && scan.upward() && scan.chooseHost() && scan.checkBindings() && scan.signatures()));
 }
 
@@ -812,6 +813,17 @@ private struct Scan {
 	ecrs.context.Context* store; // The evaluation's.
 	doir.core.strings.Strings* strings; // The evaluation's.
 	fp.hashtable.HashTable!Holding holding; // Which levels declare each name at their root, made on first use; owned.
+	fp.hashtable.HashTable!Holding paramHolding; // Which levels declare a function parameter with each name, made on first use; owned.
+	bool paramHoldingReady; // True once `paramHolding` has been indexed.
+	fp.hashtable.HashTable!(ecrs.registry.EntityId) indexedBlocks; // Large blocks whose child names have been indexed into `blockNames`; owned.
+	fp.hashtable.HashTable!BlockNameSlot blockNames; // `(block, name) -> (firstEntity, count)` for large blocks (`>= 32` children); owned.
+}
+
+private void freeScan(ref Scan scan) {
+	fp.hashtable.free(scan.holding);
+	fp.hashtable.free(scan.paramHolding);
+	fp.hashtable.free(scan.indexedBlocks);
+	fp.hashtable.free(scan.blockNames);
 }
 
 // The levels that declare `name` at their root, a bit per level index.
@@ -828,6 +840,39 @@ private struct ByHoldingName {
 	ref const(Key) keyOf(return ref const Slot slot) const { return slot.name; }
 	size_t hash(ref const Key key) const { return key.value * 0x9e37_79b9_7f4a_7c15UL; }
 	bool equal(ref const Key first, ref const Key second) const { return first == second; }
+}
+
+private struct BlockNameKey {
+	ecrs.registry.EntityId block;
+	doir.core.strings.StringId name;
+}
+
+private struct BlockNameSlot {
+	BlockNameKey key;
+	ecrs.registry.EntityId firstEntity;
+	uint count;
+}
+
+private struct ByEntityId {
+	alias Slot = ecrs.registry.EntityId;
+	alias Key = ecrs.registry.EntityId;
+
+	@nogc nothrow:
+	ref const(Key) keyOf(return ref const Slot slot) const { return slot; }
+	size_t hash(ref const Key key) const { return cast(size_t) key * 0x9e37_79b9_7f4a_7c15UL; }
+	bool equal(ref const Key first, ref const Key second) const { return first == second; }
+}
+
+private struct ByBlockNameKey {
+	alias Slot = BlockNameSlot;
+	alias Key = BlockNameKey;
+
+	@nogc nothrow:
+	ref const(Key) keyOf(return ref const Slot slot) const { return slot.key; }
+	size_t hash(ref const Key key) const {
+		return (cast(size_t) key.block * 0x9e37_79b9_7f4a_7c15UL) ^ (cast(size_t) key.name.value * 0xbf58_476d_1ce4_e5b9UL);
+	}
+	bool equal(ref const Key first, ref const Key second) const { return first.block == second.block && first.name == second.name; }
 }
 
 private bool fail(ref Scan scan, ecrs.registry.EntityId subject, const(char)[] message, const(char)[] hint, const(doir.core.diagnostics.Related)[] related = null) {
@@ -1483,19 +1528,61 @@ private ulong holdersByWalking(ref Scan scan, doir.core.strings.StringId segment
 	return found;
 }
 
+// Indexes child names of a large block (`>= 32` children) into `scan.blockNames` on first lookup; false on refusal.
+private bool indexLargeBlock(ref Scan scan, ecrs.registry.EntityId block, const(ecrs.registry.EntityId)[] children) {
+	if (scan.indexedBlocks.isNull) {
+		scan.indexedBlocks = fp.hashtable.create!(ecrs.registry.EntityId)();
+		if (scan.indexedBlocks.isNull) return false;
+	}
+	if (scan.blockNames.isNull) {
+		scan.blockNames = fp.hashtable.create!BlockNameSlot();
+		if (scan.blockNames.isNull) return false;
+	}
+	foreach (child; children) {
+		immutable name = scan.nameOf(child);
+		if (name == doir.core.strings.unnamed) continue;
+		immutable key = BlockNameKey(block, name);
+		if (auto slot = fp.hashtable.find(ByBlockNameKey(), scan.blockNames, key)) {
+			++slot.count;
+		} else if (fp.hashtable.insert(ByBlockNameKey(), scan.blockNames, BlockNameSlot(key, child, 1)) is null) {
+			return false;
+		}
+	}
+	return fp.hashtable.insert(ByEntityId(), scan.indexedBlocks, block) !is null;
+}
+
+private bool blockDeclaresOther(ref Scan scan, ecrs.registry.EntityId block, doir.core.strings.StringId segment, ecrs.registry.EntityId excluding) {
+	const children = scan.childrenOf(block);
+	if (children.length < 32) {
+		foreach (child; children)
+			if (scan.nameOf(child) == segment && child != excluding) return true;
+		return false;
+	}
+	if (scan.indexedBlocks.isNull || fp.hashtable.find(ByEntityId(), scan.indexedBlocks, block) is null) {
+		if (!scan.indexLargeBlock(block, children)) {
+			foreach (child; children)
+				if (scan.nameOf(child) == segment && child != excluding) return true;
+			return false;
+		}
+	}
+	const found = fp.hashtable.find(ByBlockNameKey(), scan.blockNames, BlockNameKey(block, segment));
+	return found !is null && (found.count > 1 || found.firstEntity != excluding);
+}
+
 // Whether `segment` is declared in a block enclosing `entity` inside its level, so naming it leaves the level for nothing.
 private bool declaredWithin(ref Scan scan, ecrs.registry.EntityId entity, size_t level, doir.core.strings.StringId segment) {
 	ecrs.registry.EntityId at = entity;
+	immutable levelRoot = scan.tower.levels[level].root;
 	foreach (climb; 0 .. 4096) {
 		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*scan.store, at);
 		if (parent is null) return false;
 		at = parent.parent;
-		if (levelOfRoot(*scan.tower, at) != fp.pointer.notFound && at != scan.tower.levels[level].root) return false;
+		if (levelOfRoot(*scan.tower, at) != fp.pointer.notFound && at != levelRoot) return false;
+		if (at == levelRoot && (scan.holders(segment) & (1UL << level)) == 0) return false;
 		ecrs.registry.EntityId[16] merged;
 		foreach (block; scan.mergedWith(at, merged))
-			foreach (child; scan.childrenOf(block))
-				if (scan.nameOf(child) == segment && child != entity) return true;
-		if (at == scan.tower.levels[level].root) return false;
+			if (scan.blockDeclaresOther(block, segment, entity)) return true;
+		if (at == levelRoot) return false;
 	}
 	return false;
 }
@@ -1563,13 +1650,21 @@ private bool usesInType(ref Scan scan, ecrs.registry.EntityId entity, ref fp.dyn
 	return true;
 }
 
-// The levels other than `index` holding what each of its uses names, outside the level itself: one mask per use, the use's entity beside it.
+// One mask per distinct external holder bitmask, keeping the first use for diagnostics.
 private bool holdersOfUses(ref Scan scan, size_t index, const(Use)[] uses, ref fp.dynarray.DynamicArray!Use reached, ref fp.dynarray.DynamicArray!ulong masks) {
 	foreach (ref use; uses) {
 		immutable segment = scan.firstSegment(use.name);
 		if (segment == doir.core.strings.unnamed) continue;
 		immutable holding = scan.holders(segment) & ~(1UL << index);
 		if (holding == 0 || scan.declaredWithin(use.entity, index, segment) || scan.isParameterOf(index, segment)) continue;
+		bool alreadyRecorded = false;
+		foreach (existing; fp.dynarray.slice(masks)) {
+			if (existing == holding) {
+				alreadyRecorded = true;
+				break;
+			}
+		}
+		if (alreadyRecorded) continue;
 		if (!fp.dynarray.pushBack(reached, use) || !fp.dynarray.pushBack(masks, holding)) return false;
 	}
 	return true;
@@ -1712,8 +1807,40 @@ private bool upward(ref Scan scan) {
 	return true;
 }
 
-// Whether a parameter of a function type in level `index` is named `name` (R-Param), which the lexical search does not see.
-private bool isParameterOf(ref Scan scan, size_t index, doir.core.strings.StringId name) {
+// Indexes every function-type parameter name per level once using `FunctionInputs` storage instead of scanning every entity in the store.
+private bool indexParamHolders(ref Scan scan) {
+	auto made = fp.hashtable.create!Holding();
+	if (made.isNull) return false;
+	immutable inputsId = ecrs.registry.componentId!(doir.core.components.ast.FunctionInputs)();
+	const storage = inputsId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *scan.store, inputsId);
+	if (storage !is null) {
+		foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+			if (owner == ecrs.registry.invalidEntity) continue;
+			const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*scan.store, owner);
+			if (inputs is null) continue;
+			foreach (parameter; fp.dynarray.slice(inputs.related)) {
+				immutable paramName = scan.nameOf(parameter);
+				if (paramName == doir.core.strings.unnamed) continue;
+				const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*scan.store, parameter);
+				if (parent is null || parent.parent != owner) continue;
+				immutable lvl = scan.levelContaining(parameter);
+				if (lvl == fp.pointer.notFound || lvl >= 64) continue;
+				auto slot = fp.hashtable.find(ByHoldingName(), made, paramName);
+				if (slot is null) slot = fp.hashtable.insert(ByHoldingName(), made, Holding(paramName, 0));
+				if (slot is null) {
+					fp.hashtable.free(made);
+					return false;
+				}
+				slot.levels |= 1UL << lvl;
+			}
+		}
+	}
+	scan.paramHolding = made;
+	scan.paramHoldingReady = true;
+	return true;
+}
+
+private bool isParameterByWalking(ref Scan scan, size_t index, doir.core.strings.StringId name) {
 	foreach (entity; ecrs.context.entities(*scan.store)) {
 		if (scan.nameOf(entity) != name) continue;
 		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*scan.store, entity);
@@ -1724,6 +1851,13 @@ private bool isParameterOf(ref Scan scan, size_t index, doir.core.strings.String
 			if (parameter == entity && scan.levelContaining(entity) == index) return true;
 	}
 	return false;
+}
+
+// Whether a parameter of a function type in level `index` is named `name` (R-Param), which the lexical search does not see.
+private bool isParameterOf(ref Scan scan, size_t index, doir.core.strings.StringId name) {
+	if (!scan.paramHoldingReady && !scan.indexParamHolders()) return scan.isParameterByWalking(index, name);
+	const found = fp.hashtable.find(ByHoldingName(), scan.paramHolding, name);
+	return found !is null && (found.levels & (1UL << index)) != 0;
 }
 
 // Whether the whole dotted `name` resolves inside level `index` from `entity`.

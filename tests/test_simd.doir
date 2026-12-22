@@ -2,17 +2,17 @@
 // Every check folds at comptime and executes identically at runtime, mixing results into a deterministic 64-bit FNV-1a digest (`H-Det`).
 
 simd_suite : namespace = {
-	export f16 : alias = std.numbers.f16
-	export bf16 : alias = std.numbers.bf16
-	export f32 : alias = std.numbers.f32
-	export f64 : alias = std.numbers.f64
-	export u8 : alias = std.numbers.u8
-	export i16 : alias = std.numbers.i16
-	export u16 : alias = std.numbers.u16
-	export i32 : alias = std.numbers.i32
-	export u32 : alias = std.numbers.u32
-	export i64 : alias = std.numbers.i64
-	export u64 : alias = std.numbers.u64
+	export f16 : alias = std.f16
+	export bf16 : alias = std.bf16
+	export f32 : alias = std.f32
+	export f64 : alias = std.f64
+	export u8 : alias = std.u8
+	export i16 : alias = std.i16
+	export u16 : alias = std.u16
+	export i32 : alias = std.i32
+	export u32 : alias = std.u32
+	export i64 : alias = std.i64
+	export u64 : alias = std.u64
 
 	%2 : std.pointer_sized = 2
 	%3 : std.pointer_sized = 3
@@ -139,8 +139,8 @@ simd_suite : namespace = {
 		r_div : f16 = std.float.divide(b, two)
 		r_sq : f16 = std.square_root(b)
 		r_neg : f16 = std.float.negate(nz)
-		r_max : f16 = std.float.max(m, b)
-		r_min : f16 = std.float.min(m, b)
+		r_max : f16 = std.float.maximum(m, b)
+		r_min : f16 = std.float.minimum(m, b)
 		r_subn1 : f16 = std.float.add(s1, s1)
 		r_subn2 : f16 = std.float.divide(mn, two)
 		p_lt : std.u1 = std.float.is_less(m, a)
@@ -261,17 +261,33 @@ simd_suite : namespace = {
 		v_sq : v4f32 = std.vector.square_root(v_abs_a)
 		v_lt : v4u32 = std.vector.is_less(va, vb)
 		v_eq : v4u32 = std.vector.is_equal(va, va)
+		v_ne : v4u32 = std.vector.is_not_equal(va, vb)
+		v_le : v4u32 = std.vector.is_less_equal(va, vb)
+		v_gt : v4u32 = std.vector.is_greater(va, vb)
+		v_ge : v4u32 = std.vector.is_greater_equal(va, vb)
 		bm_lt : std.pointer_sized = std.vector.lane_bitmask(v_lt)
 		bm_eq : std.pointer_sized = std.vector.lane_bitmask(v_eq)
+		bm_ne : std.pointer_sized = std.vector.lane_bitmask(v_ne)
+		bm_le : std.pointer_sized = std.vector.lane_bitmask(v_le)
+		bm_gt : std.pointer_sized = std.vector.lane_bitmask(v_gt)
+		bm_ge : std.pointer_sized = std.vector.lane_bitmask(v_ge)
 		bm_sign : std.pointer_sized = std.vector.lane_bitmask(va)
 		v_lt_f : v4f32 = std.reinterpret_bits(v_lt)
 		v_sel : v4f32 = std.vector.select_bits(v_lt_f, v_add, v_sub)
 
-		// NaN-propagating `maximum` and `minimum` (NaN in left lane 0 and right lane 1).
+		// NaN-propagating `maximum` and `minimum` + IEEE-754 NaN comparison masks (NaN in left lane 0 and right lane 1).
 		vn_l : v4f32 = std.vector.insert_lane(va, fnan, i0)
 		vn_r : v4f32 = std.vector.insert_lane(vb, fnan, i1)
 		v_nmax : v4f32 = std.vector.maximum(vn_l, vn_r)
 		v_nmin : v4f32 = std.vector.minimum(vn_l, vn_r)
+		vn_ne : v4u32 = std.vector.is_not_equal(vn_l, vn_r)
+		vn_le : v4u32 = std.vector.is_less_equal(vn_l, vn_r)
+		vn_gt : v4u32 = std.vector.is_greater(vn_l, vn_r)
+		vn_ge : v4u32 = std.vector.is_greater_equal(vn_l, vn_r)
+		bm_nne : std.pointer_sized = std.vector.lane_bitmask(vn_ne)
+		bm_nle : std.pointer_sized = std.vector.lane_bitmask(vn_le)
+		bm_ngt : std.pointer_sized = std.vector.lane_bitmask(vn_gt)
+		bm_nge : std.pointer_sized = std.vector.lane_bitmask(vn_ge)
 
 		// `vec2<f64>`
 		d0_c : f64 = 1.5
@@ -289,7 +305,15 @@ simd_suite : namespace = {
 		dfma : v2f64 = std.vector.fused_multiply_add(da, da, db)
 		dsq : v2f64 = std.vector.square_root(da)
 		dlt : v2u64 = std.vector.is_less(db, da)
+		dne : v2u64 = std.vector.is_not_equal(db, da)
+		dle : v2u64 = std.vector.is_less_equal(db, da)
+		dgt : v2u64 = std.vector.is_greater(db, da)
+		dge : v2u64 = std.vector.is_greater_equal(db, da)
 		dbm : std.pointer_sized = std.vector.lane_bitmask(dlt)
+		dbm_ne : std.pointer_sized = std.vector.lane_bitmask(dne)
+		dbm_le : std.pointer_sized = std.vector.lane_bitmask(dle)
+		dbm_gt : std.pointer_sized = std.vector.lane_bitmask(dgt)
+		dbm_ge : std.pointer_sized = std.vector.lane_bitmask(dge)
 
 		// `vec8<f16>` and `vec8<bf16>`
 		hf0_c : f16 = 1.5
@@ -301,6 +325,14 @@ simd_suite : namespace = {
 		vh_add : v8f16 = std.vector.add(vh1, vh0)
 		vh_fma : v8f16 = std.vector.fused_multiply_add(vh0, vh1, vh0)
 		vh_sq : v8f16 = std.vector.square_root(vh1)
+		vh_ne : v8u16 = std.vector.is_not_equal(vh1, vh0)
+		vh_le : v8u16 = std.vector.is_less_equal(vh1, vh0)
+		vh_gt : v8u16 = std.vector.is_greater(vh1, vh0)
+		vh_ge : v8u16 = std.vector.is_greater_equal(vh1, vh0)
+		vh_bm_ne : std.pointer_sized = std.vector.lane_bitmask(vh_ne)
+		vh_bm_le : std.pointer_sized = std.vector.lane_bitmask(vh_le)
+		vh_bm_gt : std.pointer_sized = std.vector.lane_bitmask(vh_gt)
+		vh_bm_ge : std.pointer_sized = std.vector.lane_bitmask(vh_ge)
 		bf0_c : bf16 = 2.0
 		bf1_c : bf16 = -3.0
 		bf0 : bf16 = std.comptime_to_runtime(bf0_c)
@@ -348,6 +380,22 @@ simd_suite : namespace = {
 		w_b3 : u64 = std.numbers.widen(bm_sign)
 		w_b4 : u64 = std.numbers.widen(dbm)
 		w_b5 : u64 = std.numbers.widen(vbf_bm)
+		w_b6 : u64 = std.numbers.widen(bm_ne)
+		w_b7 : u64 = std.numbers.widen(bm_le)
+		w_b8 : u64 = std.numbers.widen(bm_gt)
+		w_b9 : u64 = std.numbers.widen(bm_ge)
+		w_b10 : u64 = std.numbers.widen(bm_nne)
+		w_b11 : u64 = std.numbers.widen(bm_nle)
+		w_b12 : u64 = std.numbers.widen(bm_ngt)
+		w_b13 : u64 = std.numbers.widen(bm_nge)
+		w_b14 : u64 = std.numbers.widen(dbm_ne)
+		w_b15 : u64 = std.numbers.widen(dbm_le)
+		w_b16 : u64 = std.numbers.widen(dbm_gt)
+		w_b17 : u64 = std.numbers.widen(dbm_ge)
+		w_b18 : u64 = std.numbers.widen(vh_bm_ne)
+		w_b19 : u64 = std.numbers.widen(vh_bm_le)
+		w_b20 : u64 = std.numbers.widen(vh_bm_gt)
+		w_b21 : u64 = std.numbers.widen(vh_bm_ge)
 
 		h0 : u64 = mix64(seed, w0)
 		h1 : u64 = mix64(h0, w1)
@@ -370,7 +418,23 @@ simd_suite : namespace = {
 		h18 : u64 = mix64(h17, w_b3)
 		h19 : u64 = mix64(h18, w_b4)
 		h20 : u64 = mix64(h19, w_b5)
-		_ : _ = std.return(h20)
+		h21 : u64 = mix64(h20, w_b6)
+		h22 : u64 = mix64(h21, w_b7)
+		h23 : u64 = mix64(h22, w_b8)
+		h24 : u64 = mix64(h23, w_b9)
+		h25 : u64 = mix64(h24, w_b10)
+		h26 : u64 = mix64(h25, w_b11)
+		h27 : u64 = mix64(h26, w_b12)
+		h28 : u64 = mix64(h27, w_b13)
+		h29 : u64 = mix64(h28, w_b14)
+		h30 : u64 = mix64(h29, w_b15)
+		h31 : u64 = mix64(h30, w_b16)
+		h32 : u64 = mix64(h31, w_b17)
+		h33 : u64 = mix64(h32, w_b18)
+		h34 : u64 = mix64(h33, w_b19)
+		h35 : u64 = mix64(h34, w_b20)
+		h36 : u64 = mix64(h35, w_b21)
+		_ : _ = std.return(h36)
 	}
 
 	// 3. Integer SIMD (`vec4<i32>`, `vec4<u32>`, `vec8<i16>`, `vec16<u8>`, `vec2<i64>`), overflow masks, and `shuffle_bytes`.
@@ -430,11 +494,27 @@ simd_suite : namespace = {
 		bm_om : std.pointer_sized = std.vector.lane_bitmask(v_om)
 		bm_osh : std.pointer_sized = std.vector.lane_bitmask(v_osh)
 
-		// Unsigned `vec4<u32>` logical right shift & comparison.
+		// Signed `vec4<i32>` & unsigned `vec4<u32>` logical right shift & full comparisons.
+		vi_ne : v4u32 = std.vector.is_not_equal(vi, vj)
+		vi_le : v4u32 = std.vector.is_less_equal(vi, vj)
+		vi_gt : v4u32 = std.vector.is_greater(vi, vj)
+		vi_ge : v4u32 = std.vector.is_greater_equal(vi, vj)
+		bm_ine : std.pointer_sized = std.vector.lane_bitmask(vi_ne)
+		bm_ile : std.pointer_sized = std.vector.lane_bitmask(vi_le)
+		bm_igt : std.pointer_sized = std.vector.lane_bitmask(vi_gt)
+		bm_ige : std.pointer_sized = std.vector.lane_bitmask(vi_ge)
 		vu : v4u32 = std.reinterpret_bits(vi)
 		vu_shr : v4u32 = std.vector.shift_right(vu, i2)
 		vu_lt : v4u32 = std.vector.is_less(vu_shr, vu)
+		vu_ne : v4u32 = std.vector.is_not_equal(vu_shr, vu)
+		vu_le : v4u32 = std.vector.is_less_equal(vu_shr, vu)
+		vu_gt : v4u32 = std.vector.is_greater(vu_shr, vu)
+		vu_ge : v4u32 = std.vector.is_greater_equal(vu_shr, vu)
 		bm_ult : std.pointer_sized = std.vector.lane_bitmask(vu_lt)
+		bm_une : std.pointer_sized = std.vector.lane_bitmask(vu_ne)
+		bm_ule : std.pointer_sized = std.vector.lane_bitmask(vu_le)
+		bm_ugt : std.pointer_sized = std.vector.lane_bitmask(vu_gt)
+		bm_uge : std.pointer_sized = std.vector.lane_bitmask(vu_ge)
 
 		// `vec16<u8>` `shuffle_bytes`: valid (3, 0), out-of-range (16, 42), and bit-7-set (0x80, 0xFF) -> zero.
 		t0_c : u8 = 0x11
@@ -533,6 +613,14 @@ simd_suite : namespace = {
 		w19 : u64 = std.numbers.widen(sh4)
 		w20 : u64 = std.numbers.widen(bm16)
 		w21 : u64 = std.reinterpret_bits(e64)
+		w22 : u64 = std.numbers.widen(bm_ine)
+		w23 : u64 = std.numbers.widen(bm_ile)
+		w24 : u64 = std.numbers.widen(bm_igt)
+		w25 : u64 = std.numbers.widen(bm_ige)
+		w26 : u64 = std.numbers.widen(bm_une)
+		w27 : u64 = std.numbers.widen(bm_ule)
+		w28 : u64 = std.numbers.widen(bm_ugt)
+		w29 : u64 = std.numbers.widen(bm_uge)
 
 		h0 : u64 = mix64(seed, w0)
 		h1 : u64 = mix64(h0, w1)
@@ -556,7 +644,15 @@ simd_suite : namespace = {
 		h19 : u64 = mix64(h18, w19)
 		h20 : u64 = mix64(h19, w20)
 		h21 : u64 = mix64(h20, w21)
-		_ : _ = std.return(h21)
+		h22 : u64 = mix64(h21, w22)
+		h23 : u64 = mix64(h22, w23)
+		h24 : u64 = mix64(h23, w24)
+		h25 : u64 = mix64(h24, w25)
+		h26 : u64 = mix64(h25, w26)
+		h27 : u64 = mix64(h26, w27)
+		h28 : u64 = mix64(h27, w28)
+		h29 : u64 = mix64(h28, w29)
+		_ : _ = std.return(h29)
 	}
 
 	// 4. `vec3<f32>` 12-byte layout & neighbor-byte memory safety + `convert_lanes`, `promote_lanes`, `pack_lanes`.

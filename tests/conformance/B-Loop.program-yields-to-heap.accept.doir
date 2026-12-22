@@ -1,4 +1,4 @@
-// B-Loop: a body yielding a value makes the loop return its values; a `pointer(T)` destination takes the heap form with a length header.
+// B-Loop: explicit `std.collect_for` collects yielded values into a standard heap fat pointer (`std.fat_pointers`).
 squares : (limit: std.pointer_sized) -> std.pointer_sized = {
 	cell : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
 	init : block = {
@@ -25,9 +25,9 @@ squares : (limit: std.pointer_sized) -> std.pointer_sized = {
 		square : std.pointer_sized = std.multiply(i, i)
 		_ : _ = std.block_result(square)
 	}
-	values : std.pointer_sized_pointer = std.for(init, condition, step, body)
-	n : std.pointer_sized = std.loop_size(values)
-	_ : void = std.free_loop_result(values)
+	values : std.pointer_sized_pointer = std.collect_for(init, condition, step, body)
+	n : std.pointer_sized = std.fat_pointers.size(values)
+	_ : void = std.fat_pointers.free(values)
 	_ : _ = std.return(n)
 }
 seed : std.pointer_sized = 4

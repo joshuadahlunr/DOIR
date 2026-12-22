@@ -1,8 +1,8 @@
 // Mixed-C external globals, TLS, weak statics, and extern function address fixture (`I-Extern`, `MEM-Static`, `MEM-TLS`).
 
-i32 : alias = std.numbers.i32
+i32 : alias = std.i32
 i32_ptr : type = std.types.pointer(i32)
-i32_ro_ptr : type = std.pointers.read_only(i32_ptr)
+i32_ro_ptr : type = std.types.read_only(i32_ptr)
 
 seed_i32_t : type = (slot: i32_ptr, value: i32) -> i32
 _ : type = std.types.always_comptime(seed_i32_t)
@@ -28,7 +28,7 @@ _ : i32 = seed_i32(doir_tls, c11)
 export doir_weak : i32_ptr = std.static.allocate(i32)
 c5 : i32 = 5
 _ : i32 = seed_i32(doir_weak, c5)
-_ : i32_ptr = std.functions.set_weak(doir_weak)
+_ : i32_ptr = std.symbols.set_weak(doir_weak)
 
 // Valueless external C globals (`I-Extern`) and thread-local flag (`std.static.thread_local`).
 c_global : i32_ptr

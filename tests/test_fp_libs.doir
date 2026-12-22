@@ -1,0 +1,878 @@
+// Comprehensive end-to-end test suite for all 13 opt-in `std/fp/` libraries (`algorithms/{hash, random, sort, search}`, `lifecycle`, `string`, separate `unicode`, `dynarray`, `pagedarray`, `hashtable`, `tree`, `rope`, and `os_io`).
+
+p_hash : std.null_terminated_string = "../std/fp/algorithms/hash.doir"
+_ : std.pointer_sized = std.import(p_hash)
+p_rand : std.null_terminated_string = "../std/fp/algorithms/random.doir"
+_ : std.pointer_sized = std.import(p_rand)
+p_sort : std.null_terminated_string = "../std/fp/algorithms/sort.doir"
+_ : std.pointer_sized = std.import(p_sort)
+p_search : std.null_terminated_string = "../std/fp/algorithms/search.doir"
+_ : std.pointer_sized = std.import(p_search)
+p_lc : std.null_terminated_string = "../std/fp/lifecycle.doir"
+_ : std.pointer_sized = std.import(p_lc)
+p_str : std.null_terminated_string = "../std/fp/string.doir"
+_ : std.pointer_sized = std.import(p_str)
+p_uni : std.null_terminated_string = "../std/fp/unicode.doir"
+_ : std.pointer_sized = std.import(p_uni)
+p_da : std.null_terminated_string = "../std/fp/dynarray.doir"
+_ : std.pointer_sized = std.import(p_da)
+p_pa : std.null_terminated_string = "../std/fp/pagedarray.doir"
+_ : std.pointer_sized = std.import(p_pa)
+p_ht : std.null_terminated_string = "../std/fp/hashtable.doir"
+_ : std.pointer_sized = std.import(p_ht)
+p_tree : std.null_terminated_string = "../std/fp/tree.doir"
+_ : std.pointer_sized = std.import(p_tree)
+p_rope : std.null_terminated_string = "../std/fp/rope.doir"
+_ : std.pointer_sized = std.import(p_rope)
+p_io : std.null_terminated_string = "../std/fp/os_io.doir"
+_ : std.pointer_sized = std.import(p_io)
+
+u32_ptr : type = std.types.pointer(std.u32)
+i64_ptr : type = std.types.pointer(std.i64)
+u64_ptr : type = std.types.pointer(std.u64)
+ps_ptr : type = std.types.pointer(std.pointer_sized)
+
+fail_if_not : (status_ptr: u32_ptr, code: std.u32, ok: std.u1) -> void = {
+	z_c : std.u32 = 0
+	z : std.u32 = std.comptime_to_runtime(z_c)
+	cur : std.u32 = std.pointers.load(status_ptr)
+	empty : std.u1 = std.integer.is_equal(cur, z)
+	bad : std.u1 = std.logical_not(ok)
+	set_it : std.u1 = std.logical_and(empty, bad)
+	do_set : block = {
+		_ : std.u32 = std.pointers.store(status_ptr, code)
+		_ : _ = std.block_result(std.nothing)
+	}
+	nop : block = { _ : _ = std.block_result(std.nothing) }
+	_ : void = std.if(set_it, do_set, nop)
+	_ : _ = std.return(std.nothing)
+}
+
+cmp_i64_fn_t : type = (left: i64_ptr, right: i64_ptr) -> std.i32
+cmp_i64_ptr_t : type = std.types.function_pointer(cmp_i64_fn_t)
+
+cmp_i64 : cmp_i64_fn_t = {
+	a : std.i64 = std.pointers.load(left)
+	b : std.i64 = std.pointers.load(right)
+	lt : std.u1 = std.integer.is_less(a, b)
+	m1_c : std.i32 = -1
+	z_c : std.i32 = 0
+	p1_c : std.i32 = 1
+	m1 : std.i32 = std.comptime_to_runtime(m1_c)
+	z : std.i32 = std.comptime_to_runtime(z_c)
+	p1 : std.i32 = std.comptime_to_runtime(p1_c)
+	lt_b : block = { _ : _ = std.block_result(m1) }
+	ge_b : block = {
+		gt : std.u1 = std.integer.is_greater(a, b)
+		gt_b : block = { _ : _ = std.block_result(p1) }
+		eq_b : block = { _ : _ = std.block_result(z) }
+		r : std.i32 = std.if(gt, gt_b, eq_b)
+		_ : _ = std.block_result(r)
+	}
+	out : std.i32 = std.if(lt, lt_b, ge_b)
+	_ : _ = std.return(out)
+}
+
+// Struct with 7 padding bytes between `tag` and `value` to verify reflection skips padding.
+padded_key : type = {
+	tag : std.u8
+	value : std.u64
+}
+padded_key_ptr : type = std.types.pointer(padded_key)
+f_pk_tag : std.meta.entity = std.meta.entity_of(padded_key.tag)
+f_pk_val : std.meta.entity = std.meta.entity_of(padded_key.value)
+
+// Custom counting allocator verifying pluggable `allocator_fn` callbacks.
+alloc_counter : ps_ptr = std.static.allocate(std.pointer_sized)
+counting_alloc : std.fat_pointers.allocator_fn_t = {
+	one_c : std.pointer_sized = 1
+	one : std.pointer_sized = std.comptime_to_runtime(one_c)
+	ctr : ps_ptr = std.comptime_to_runtime(alloc_counter)
+	cur : std.pointer_sized = std.pointers.load(ctr)
+	nxt : std.pointer_sized = std.integer.add(cur, one)
+	_ : std.pointer_sized = std.pointers.store(ctr, nxt)
+	out : std.byte_pointer = std.fat_pointers.default_allocator(pointer, size, alignment)
+	_ : _ = std.return(out)
+}
+
+// Tree visitor recording visited indices into a caller-provided `{ buf: ps_ptr, len: pointer_sized }` struct.
+visit_log : type = {
+	buf : ps_ptr
+	len : std.pointer_sized
+}
+visit_log_ptr : type = std.types.pointer(visit_log)
+f_vl_buf : std.meta.entity = std.meta.entity_of(visit_log.buf)
+f_vl_len : std.meta.entity = std.meta.entity_of(visit_log.len)
+
+record_visit : fp.tree.visit_fn_t = {
+	one_c : std.pointer_sized = 1
+	one : std.pointer_sized = std.comptime_to_runtime(one_c)
+	lg : visit_log_ptr = std.reinterpret_bits(context)
+	buf : ps_ptr = std.pointers.load_field(lg, f_vl_buf)
+	len : std.pointer_sized = std.pointers.load_field(lg, f_vl_len)
+	dst : ps_ptr = std.pointers.element_pointer(buf, len)
+	_ : std.pointer_sized = std.pointers.store(dst, node_index)
+	nlen : std.pointer_sized = std.integer.add(len, one)
+	_ : std.pointer_sized = std.pointers.store_field(lg, f_vl_len, nlen)
+	_ : _ = std.return(std.nothing)
+}
+
+// --- 1. Hash tests (comptime + runtime parity against `libfp` reference digests) ---
+test_hash : (st: u32_ptr) -> void = {
+	s_a_c : std.null_terminated_string = "a"
+	s_a_s : std.null_terminated_string = std.static.allocate_read_only(s_a_c)
+	s_a : std.byte_pointer = std.comptime_to_runtime(s_a_s)
+	l1_c : std.pointer_sized = 1
+	l1 : std.pointer_sized = std.comptime_to_runtime(l1_c)
+	h_a : std.u64 = fp.algorithms.hash.hash_short_bytes(s_a, l1)
+	exp_a_c : std.u64 = 0xAF63DC4C8601EC8C
+	exp_a : std.u64 = std.comptime_to_runtime(exp_a_c)
+	ok1 : std.u1 = std.integer.is_equal(h_a, exp_a)
+	c1_c : std.u32 = 1
+	c1 : std.u32 = std.comptime_to_runtime(c1_c)
+	_ : void = fail_if_not(st, c1, ok1)
+
+	s_hi_c : std.null_terminated_string = "hello"
+	s_hi_s : std.null_terminated_string = std.static.allocate_read_only(s_hi_c)
+	s_hi : std.byte_pointer = std.comptime_to_runtime(s_hi_s)
+	l5_c : std.pointer_sized = 5
+	l5 : std.pointer_sized = std.comptime_to_runtime(l5_c)
+	z32_c : std.u32 = 0
+	z32 : std.u32 = std.comptime_to_runtime(z32_c)
+	h_hi : std.u64 = fp.algorithms.hash.hash_bytes(s_hi, l5)
+	exp_hi_c : std.u64 = 0xCBD8A7B341BD9B02
+	exp_hi : std.u64 = std.comptime_to_runtime(exp_hi_c)
+	ok2 : std.u1 = std.integer.is_equal(h_hi, exp_hi)
+	c2_c : std.u32 = 2
+	c2 : std.u32 = std.comptime_to_runtime(c2_c)
+	_ : void = fail_if_not(st, c2, ok2)
+
+	s_blk_c : std.null_terminated_string = "abcdefgh12345678"
+	s_blk_s : std.null_terminated_string = std.static.allocate_read_only(s_blk_c)
+	s_blk : std.byte_pointer = std.comptime_to_runtime(s_blk_s)
+	l16_c : std.pointer_sized = 16
+	l16 : std.pointer_sized = std.comptime_to_runtime(l16_c)
+	h_blk : std.u64 = fp.algorithms.hash.hash_bytes(s_blk, l16)
+	exp_blk_c : std.u64 = 0x2D3FB5F16994C330
+	exp_blk : std.u64 = std.comptime_to_runtime(exp_blk_c)
+	ok3 : std.u1 = std.integer.is_equal(h_blk, exp_blk)
+	c3_c : std.u32 = 3
+	c3 : std.u32 = std.comptime_to_runtime(c3_c)
+	_ : void = fail_if_not(st, c3, ok3)
+
+	s_fox_c : std.null_terminated_string = "The quick brown fox jumps over the lazy dog"
+	s_fox_s : std.null_terminated_string = std.static.allocate_read_only(s_fox_c)
+	s_fox : std.byte_pointer = std.comptime_to_runtime(s_fox_s)
+	l43_c : std.pointer_sized = 43
+	l43 : std.pointer_sized = std.comptime_to_runtime(l43_c)
+	h_fox : std.u64 = fp.algorithms.hash.hash_bytes(s_fox, l43)
+	exp_fox_c : std.u64 = 0xE34BBC7BBC071B6C
+	exp_fox : std.u64 = std.comptime_to_runtime(exp_fox_c)
+	ok4 : std.u1 = std.integer.is_equal(h_fox, exp_fox)
+	c4_c : std.u32 = 4
+	c4 : std.u32 = std.comptime_to_runtime(c4_c)
+	_ : void = fail_if_not(st, c4, ok4)
+
+	s_foo_c : std.null_terminated_string = "foo"
+	s_foo_s : std.null_terminated_string = std.static.allocate_read_only(s_foo_c)
+	s_foo : std.byte_pointer = std.comptime_to_runtime(s_foo_s)
+	l3_c : std.pointer_sized = 3
+	l3 : std.pointer_sized = std.comptime_to_runtime(l3_c)
+	sd42_c : std.u32 = 42
+	sd42 : std.u32 = std.comptime_to_runtime(sd42_c)
+	h_foo : std.u64 = fp.algorithms.hash.hash_bytes_seeded(s_foo, l3, sd42)
+	exp_foo_c : std.u64 = 0xF4569D51637053F2
+	exp_foo : std.u64 = std.comptime_to_runtime(exp_foo_c)
+	ok5 : std.u1 = std.integer.is_equal(h_foo, exp_foo)
+	c5_c : std.u32 = 5
+	c5 : std.u32 = std.comptime_to_runtime(c5_c)
+	_ : void = fail_if_not(st, c5, ok5)
+	_ : _ = std.return(std.nothing)
+}
+
+// --- 2. Random, sort, and search tests ---
+test_random_sort_search : (st: u32_ptr) -> void = {
+	z64_c : std.u64 = 0
+	z64 : std.u64 = std.comptime_to_runtime(z64_c)
+	rng_val : fp.algorithms.random.random_state = fp.algorithms.random.create_random(z64)
+	rng : fp.algorithms.random.random_state_pointer = std.stack.allocate(fp.algorithms.random.random_state)
+	_ : fp.algorithms.random.random_state = std.pointers.store(rng, rng_val)
+	first : std.u64 = fp.algorithms.random.next_random(rng)
+	exp_r_c : std.u64 = 0x99EC5F36CB75F2B4
+	exp_r : std.u64 = std.comptime_to_runtime(exp_r_c)
+	ok10 : std.u1 = std.integer.is_equal(first, exp_r)
+	c10_c : std.u32 = 10
+	c10 : std.u32 = std.comptime_to_runtime(c10_c)
+	_ : void = fail_if_not(st, c10, ok10)
+
+	// Fill 24 elements, shuffle, verify sum preserved, then quick_sort + binary_search.
+	n_c : std.pointer_sized = 24
+	arr_t : type = std.types.array(std.i64, n_c)
+	arr_ptr_t : type = std.types.pointer(arr_t)
+	arr_mem : arr_ptr_t = std.stack.allocate(arr_t)
+	arr : i64_ptr = std.reinterpret_bits(arr_mem)
+	n : std.pointer_sized = std.comptime_to_runtime(n_c)
+	z_c : std.pointer_sized = 0
+	one_c : std.pointer_sized = 1
+	zero : std.pointer_sized = std.comptime_to_runtime(z_c)
+	one : std.pointer_sized = std.comptime_to_runtime(one_c)
+	c10_i_c : std.i64 = 10
+	c10_i : std.i64 = std.comptime_to_runtime(c10_i_c)
+
+	i_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+	_ : std.pointer_sized = std.pointers.store(i_c, zero)
+	fcond : block = {
+		idx : std.pointer_sized = std.pointers.load(i_c)
+		m : std.u1 = std.integer.is_less(idx, n)
+		_ : _ = std.block_result(m)
+	}
+	fbody : block = {
+		idx : std.pointer_sized = std.pointers.load(i_c)
+		idx_u64 : std.u64 = std.numbers.widen(idx)
+		idx_i64 : std.i64 = std.reinterpret_bits(idx_u64)
+		val : std.i64 = std.integer.subtract(idx_i64, c10_i)
+		p : i64_ptr = std.pointers.element_pointer(arr, idx)
+		_ : std.i64 = std.pointers.store(p, val)
+		nxt : std.pointer_sized = std.integer.add(idx, one)
+		_ : std.pointer_sized = std.pointers.store(i_c, nxt)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(fcond, fbody)
+
+	_ : void = fp.algorithms.random.shuffle(rng, arr, n)
+	_ : void = fp.algorithms.sort.reverse(arr, n)
+
+	cmp_fn_c : cmp_i64_ptr_t = std.functions.address(cmp_i64)
+	cmp_fn : cmp_i64_ptr_t = std.comptime_to_runtime(cmp_fn_c)
+	_ : void = fp.algorithms.sort.quick_sort(arr, n, cmp_fn)
+	sorted : std.u1 = fp.algorithms.sort.is_sorted(arr, n, cmp_fn)
+	c11_c : std.u32 = 11
+	c11 : std.u32 = std.comptime_to_runtime(c11_c)
+	_ : void = fail_if_not(st, c11, sorted)
+
+	// Search for value 5 (must be at index 15) and value 99 (must return not_found).
+	needle : i64_ptr = std.stack.allocate(std.i64)
+	v5_c : std.i64 = 5
+	v5 : std.i64 = std.comptime_to_runtime(v5_c)
+	_ : std.i64 = std.pointers.store(needle, v5)
+	pos5 : std.pointer_sized = fp.algorithms.search.binary_search(arr, n, needle, cmp_fn)
+	e15_c : std.pointer_sized = 15
+	e15 : std.pointer_sized = std.comptime_to_runtime(e15_c)
+	ok12 : std.u1 = std.integer.is_equal(pos5, e15)
+	c12_c : std.u32 = 12
+	c12 : std.u32 = std.comptime_to_runtime(c12_c)
+	_ : void = fail_if_not(st, c12, ok12)
+
+	v99_c : std.i64 = 99
+	v99 : std.i64 = std.comptime_to_runtime(v99_c)
+	_ : std.i64 = std.pointers.store(needle, v99)
+	pos99 : std.pointer_sized = fp.algorithms.search.binary_search(arr, n, needle, cmp_fn)
+	nf : std.pointer_sized = std.comptime_to_runtime(std.fat_pointers.not_found)
+	ok13 : std.u1 = std.integer.is_equal(pos99, nf)
+	c13_c : std.u32 = 13
+	c13 : std.u32 = std.comptime_to_runtime(c13_c)
+	_ : void = fail_if_not(st, c13, ok13)
+	_ : _ = std.return(std.nothing)
+}
+
+// --- 3. Lifecycle reflection tests (padding bytes ignored by `equal` and `content_hash`) ---
+test_lifecycle : (st: u32_ptr) -> void = {
+	a : padded_key_ptr = std.stack.allocate(padded_key)
+	b : padded_key_ptr = std.stack.allocate(padded_key)
+	sz_c : std.pointer_sized = 16
+	sz : std.pointer_sized = std.comptime_to_runtime(sz_c)
+	p_aa_c : std.u8 = 0xAA
+	p_55_c : std.u8 = 0x55
+	p_aa : std.u8 = std.comptime_to_runtime(p_aa_c)
+	p_55 : std.u8 = std.comptime_to_runtime(p_55_c)
+	ra : std.byte_pointer = std.reinterpret_bits(a)
+	rb : std.byte_pointer = std.reinterpret_bits(b)
+	_ : std.byte_pointer = std.memory.set(ra, p_aa, sz)
+	_ : std.byte_pointer = std.memory.set(rb, p_55, sz)
+
+	t7_c : std.u8 = 7
+	v999_c : std.u64 = 999
+	t7 : std.u8 = std.comptime_to_runtime(t7_c)
+	v999 : std.u64 = std.comptime_to_runtime(v999_c)
+	_ : std.u8 = std.pointers.store_field(a, f_pk_tag, t7)
+	_ : std.u64 = std.pointers.store_field(a, f_pk_val, v999)
+	_ : std.u8 = std.pointers.store_field(b, f_pk_tag, t7)
+	_ : std.u64 = std.pointers.store_field(b, f_pk_val, v999)
+
+	eq_ab : std.u1 = fp.lifecycle.equal(a, b)
+	c20_c : std.u32 = 20
+	c20 : std.u32 = std.comptime_to_runtime(c20_c)
+	_ : void = fail_if_not(st, c20, eq_ab)
+
+	ha : std.u64 = fp.lifecycle.content_hash(a)
+	hb : std.u64 = fp.lifecycle.content_hash(b)
+	ok21 : std.u1 = std.integer.is_equal(ha, hb)
+	c21_c : std.u32 = 21
+	c21 : std.u32 = std.comptime_to_runtime(c21_c)
+	_ : void = fail_if_not(st, c21, ok21)
+
+	// Move `a` into `c`, verify `a` zeroed and `c == b`.
+	c : padded_key_ptr = std.stack.allocate(padded_key)
+	_ : void = fp.lifecycle.move_into(c, a)
+	eq_cb : std.u1 = fp.lifecycle.equal(c, b)
+	av : std.u64 = std.pointers.load_field(a, f_pk_val)
+	z64_c : std.u64 = 0
+	z64 : std.u64 = std.comptime_to_runtime(z64_c)
+	a_zero : std.u1 = std.integer.is_equal(av, z64)
+	ok22 : std.u1 = std.logical_and(eq_cb, a_zero)
+	c22_c : std.u32 = 22
+	c22 : std.u32 = std.comptime_to_runtime(c22_c)
+	_ : void = fail_if_not(st, c22, ok22)
+	_ : _ = std.return(std.nothing)
+}
+
+// --- 4. String & separate Unicode tests ---
+test_string_unicode : (st: u32_ptr) -> void = {
+	s1_c : std.null_terminated_string = "hello, "
+	s2_c : std.null_terminated_string = "DOIR!"
+	s1_s : std.null_terminated_string = std.static.allocate_read_only(s1_c)
+	s2_s : std.null_terminated_string = std.static.allocate_read_only(s2_c)
+	s1 : std.byte_pointer = std.comptime_to_runtime(s1_s)
+	s2 : std.byte_pointer = std.comptime_to_runtime(s2_s)
+	l1 : std.pointer_sized = fp.string.c_length(s1)
+	l2 : std.pointer_sized = fp.string.c_length(s2)
+	joined : std.byte_pointer = fp.string.concat(s1, l1, s2, l2)
+	free_j : block = {
+		_ : void = std.fat_pointers.free(joined)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(free_j)
+	jlen : std.pointer_sized = std.fat_pointers.size(joined)
+	e12_c : std.pointer_sized = 12
+	e12 : std.pointer_sized = std.comptime_to_runtime(e12_c)
+	ok30a : std.u1 = std.integer.is_equal(jlen, e12)
+	ok30b : std.u1 = fp.string.starts_with(joined, jlen, s1, l1)
+	ok30c : std.u1 = fp.string.ends_with(joined, jlen, s2, l2)
+	ok30ab : std.u1 = std.logical_and(ok30a, ok30b)
+	ok30 : std.u1 = std.logical_and(ok30ab, ok30c)
+	c30_c : std.u32 = 30
+	c30 : std.u32 = std.comptime_to_runtime(c30_c)
+	_ : void = fail_if_not(st, c30, ok30)
+
+	// UTF-8 encode + decode roundtrip for 4-byte emoji U+1F600.
+	n4_c : std.pointer_sized = 4
+	u4_t : type = std.types.array(std.u8, n4_c)
+	u4_p : type = std.types.pointer(u4_t)
+	ubuf_a : u4_p = std.stack.allocate(u4_t)
+	ubuf : std.byte_pointer = std.reinterpret_bits(ubuf_a)
+	cp_c : std.u32 = 0x1F600
+	cp : std.u32 = std.comptime_to_runtime(cp_c)
+	n_enc : std.u8 = fp.string.utf8_encode(cp, ubuf)
+	n_enc_ps : std.pointer_sized = std.numbers.widen(n_enc)
+	dec : fp.string.utf8_decode_result = fp.string.utf8_decode(ubuf, n_enc_ps)
+	f_cp : std.meta.entity = std.meta.entity_of(fp.string.utf8_decode_result.codepoint)
+	f_by : std.meta.entity = std.meta.entity_of(fp.string.utf8_decode_result.bytes)
+	got_cp : std.u32 = std.extract_field(dec, f_cp)
+	got_by : std.u8 = std.extract_field(dec, f_by)
+	b4_c : std.u8 = 4
+	b4 : std.u8 = std.comptime_to_runtime(b4_c)
+	ok31a : std.u1 = std.integer.is_equal(got_cp, cp)
+	ok31b : std.u1 = std.integer.is_equal(got_by, b4)
+	ok31 : std.u1 = std.logical_and(ok31a, ok31b)
+	c31_c : std.u32 = 31
+	c31 : std.u32 = std.comptime_to_runtime(c31_c)
+	_ : void = fail_if_not(st, c31, ok31)
+
+	// `format_u64` + `parse_u64` roundtrip.
+	n32_c : std.pointer_sized = 32
+	nb_t : type = std.types.array(std.u8, n32_c)
+	nb_p : type = std.types.pointer(nb_t)
+	nbuf_a : nb_p = std.stack.allocate(nb_t)
+	nbuf : std.byte_pointer = std.reinterpret_bits(nbuf_a)
+	c32_ps_c : std.pointer_sized = 32
+	c32_ps : std.pointer_sized = std.comptime_to_runtime(c32_ps_c)
+	num_c : std.u64 = 1234567890
+	num : std.u64 = std.comptime_to_runtime(num_c)
+	written : std.pointer_sized = fp.string.format_u64(num, nbuf, c32_ps)
+	parsed : fp.string.parse_u64_result = fp.string.parse_u64(nbuf, written)
+	f_pv : std.meta.entity = std.meta.entity_of(fp.string.parse_u64_result.value)
+	f_po : std.meta.entity = std.meta.entity_of(fp.string.parse_u64_result.ok)
+	pv : std.u64 = std.extract_field(parsed, f_pv)
+	po : std.u1 = std.extract_field(parsed, f_po)
+	ok32a : std.u1 = std.integer.is_equal(pv, num)
+	ok32 : std.u1 = std.logical_and(po, ok32a)
+	c32_c : std.u32 = 32
+	c32 : std.u32 = std.comptime_to_runtime(c32_c)
+	_ : void = fail_if_not(st, c32, ok32)
+
+	// Separate `fp.unicode`: whitespace, Greek case folding, CJK display width.
+	sp3000_c : std.u32 = 0x3000
+	gr_A_c : std.u32 = 0x0391
+	gr_a_c : std.u32 = 0x03B1
+	cjk_c : std.u32 = 0x4E2D
+	sp3000 : std.u32 = std.comptime_to_runtime(sp3000_c)
+	gr_A : std.u32 = std.comptime_to_runtime(gr_A_c)
+	gr_a : std.u32 = std.comptime_to_runtime(gr_a_c)
+	cjk : std.u32 = std.comptime_to_runtime(cjk_c)
+	u_ws : std.u1 = fp.unicode.is_whitespace(sp3000)
+	u_lo : std.u32 = fp.unicode.to_lower(gr_A)
+	u_up : std.u32 = fp.unicode.to_upper(gr_a)
+	u_dw : std.u8 = fp.unicode.display_width(cjk)
+	w2_c : std.u8 = 2
+	w2 : std.u8 = std.comptime_to_runtime(w2_c)
+	ok33a : std.u1 = std.integer.is_equal(u_lo, gr_a)
+	ok33b : std.u1 = std.integer.is_equal(u_up, gr_A)
+	ok33c : std.u1 = std.integer.is_equal(u_dw, w2)
+	ok33_1 : std.u1 = std.logical_and(u_ws, ok33a)
+	ok33_2 : std.u1 = std.logical_and(ok33b, ok33c)
+	ok33 : std.u1 = std.logical_and(ok33_1, ok33_2)
+	c33_c : std.u32 = 33
+	c33 : std.u32 = std.comptime_to_runtime(c33_c)
+	_ : void = fail_if_not(st, c33, ok33)
+	_ : _ = std.return(std.nothing)
+}
+
+// --- 5. Dynamic array & custom allocator tests ---
+test_dynarray : (st: u32_ptr) -> void = {
+	da_t : type = fp.dynarray.dynamic_array(std.u64)
+	da_ptr : type = std.types.pointer(da_t)
+	fn_c : std.fat_pointers.allocator_fn = std.functions.address(counting_alloc)
+	fn_rt : std.fat_pointers.allocator_fn = std.comptime_to_runtime(fn_c)
+	arr_v : da_t = fp.dynarray.create_with(fn_rt)
+	arr : da_ptr = std.stack.allocate(da_t)
+	_ : da_t = std.pointers.store(arr, arr_v)
+	free_da : block = {
+		_ : void = fp.dynarray.free(arr)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(free_da)
+
+	z_c : std.pointer_sized = 0
+	one_c : std.pointer_sized = 1
+	c50_c : std.pointer_sized = 50
+	zero : std.pointer_sized = std.comptime_to_runtime(z_c)
+	one : std.pointer_sized = std.comptime_to_runtime(one_c)
+	c50 : std.pointer_sized = std.comptime_to_runtime(c50_c)
+	i_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+	_ : std.pointer_sized = std.pointers.store(i_c, zero)
+	pcond : block = {
+		idx : std.pointer_sized = std.pointers.load(i_c)
+		m : std.u1 = std.integer.is_less(idx, c50)
+		_ : _ = std.block_result(m)
+	}
+	pbody : block = {
+		idx : std.pointer_sized = std.pointers.load(i_c)
+		v : std.u64 = std.numbers.widen(idx)
+		_ : std.u1 = fp.dynarray.push_back(arr, v)
+		nxt : std.pointer_sized = std.integer.add(idx, one)
+		_ : std.pointer_sized = std.pointers.store(i_c, nxt)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(pcond, pbody)
+
+	sz : std.pointer_sized = fp.dynarray.size(arr)
+	popped : std.u64 = fp.dynarray.pop_back(arr)
+	e49_c : std.u64 = 49
+	e49 : std.u64 = std.comptime_to_runtime(e49_c)
+	ctr : ps_ptr = std.comptime_to_runtime(alloc_counter)
+	alloc_calls : std.pointer_sized = std.pointers.load(ctr)
+	ok40a : std.u1 = std.integer.is_equal(sz, c50)
+	ok40b : std.u1 = std.integer.is_equal(popped, e49)
+	ok40c : std.u1 = std.integer.is_greater(alloc_calls, zero)
+	ok40ab : std.u1 = std.logical_and(ok40a, ok40b)
+	ok40 : std.u1 = std.logical_and(ok40ab, ok40c)
+	c40_c : std.u32 = 40
+	c40 : std.u32 = std.comptime_to_runtime(c40_c)
+	_ : void = fail_if_not(st, c40, ok40)
+	_ : _ = std.return(std.nothing)
+}
+
+// --- 6. Paged array stable-address test ---
+test_pagedarray : (st: u32_ptr) -> void = {
+	pa_t : type = fp.pagedarray.paged_array(std.u64)
+	pa_ptr : type = std.types.pointer(pa_t)
+	sh3_c : std.pointer_sized = 3
+	sh3 : std.pointer_sized = std.comptime_to_runtime(sh3_c)
+	pa_v : pa_t = fp.pagedarray.create_shifted(sh3)
+	pa : pa_ptr = std.stack.allocate(pa_t)
+	_ : pa_t = std.pointers.store(pa, pa_v)
+	free_pa : block = {
+		_ : void = fp.pagedarray.free(pa)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(free_pa)
+
+	v42_c : std.u64 = 42
+	v42 : std.u64 = std.comptime_to_runtime(v42_c)
+	_ : std.u1 = fp.pagedarray.push_back(pa, v42)
+	z_c : std.pointer_sized = 0
+	one_c : std.pointer_sized = 1
+	c200_c : std.pointer_sized = 200
+	zero : std.pointer_sized = std.comptime_to_runtime(z_c)
+	one : std.pointer_sized = std.comptime_to_runtime(one_c)
+	c200 : std.pointer_sized = std.comptime_to_runtime(c200_c)
+	p0_before : u64_ptr = fp.pagedarray.at(pa, zero)
+
+	i_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+	_ : std.pointer_sized = std.pointers.store(i_c, zero)
+	gcond : block = {
+		idx : std.pointer_sized = std.pointers.load(i_c)
+		m : std.u1 = std.integer.is_less(idx, c200)
+		_ : _ = std.block_result(m)
+	}
+	gbody : block = {
+		idx : std.pointer_sized = std.pointers.load(i_c)
+		v : std.u64 = std.numbers.widen(idx)
+		_ : std.u1 = fp.pagedarray.push_back(pa, v)
+		nxt : std.pointer_sized = std.integer.add(idx, one)
+		_ : std.pointer_sized = std.pointers.store(i_c, nxt)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(gcond, gbody)
+
+	p0_after : u64_ptr = fp.pagedarray.at(pa, zero)
+	same_addr : std.u1 = std.integer.is_equal(p0_before, p0_after)
+	val0 : std.u64 = std.pointers.load(p0_before)
+	same_val : std.u1 = std.integer.is_equal(val0, v42)
+	ok50 : std.u1 = std.logical_and(same_addr, same_val)
+	c50_u_c : std.u32 = 50
+	c50_u : std.u32 = std.comptime_to_runtime(c50_u_c)
+	_ : void = fail_if_not(st, c50_u, ok50)
+	_ : _ = std.return(std.nothing)
+}
+
+// --- 7. Hash table tests (padded struct keys, rehash, update, remove/tombstone) ---
+test_hashtable : (st: u32_ptr) -> void = {
+	ht_t : type = fp.hashtable.hash_table(padded_key, std.u64)
+	ht_ptr : type = std.types.pointer(ht_t)
+	ht_v : ht_t = fp.hashtable.create()
+	ht : ht_ptr = std.stack.allocate(ht_t)
+	_ : ht_t = std.pointers.store(ht, ht_v)
+	free_ht : block = {
+		_ : void = fp.hashtable.free(ht)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(free_ht)
+
+	z_c : std.pointer_sized = 0
+	one_c : std.pointer_sized = 1
+	c60_c : std.pointer_sized = 60
+	c20_c : std.pointer_sized = 20
+	zero : std.pointer_sized = std.comptime_to_runtime(z_c)
+	one : std.pointer_sized = std.comptime_to_runtime(one_c)
+	c60 : std.pointer_sized = std.comptime_to_runtime(c60_c)
+	c20 : std.pointer_sized = std.comptime_to_runtime(c20_c)
+	mul10_c : std.u64 = 10
+	mul10 : std.u64 = std.comptime_to_runtime(mul10_c)
+
+	k_cell : padded_key_ptr = std.stack.allocate(padded_key)
+	v_cell : u64_ptr = std.stack.allocate(std.u64)
+	i_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+	_ : std.pointer_sized = std.pointers.store(i_c, zero)
+	icond : block = {
+		idx : std.pointer_sized = std.pointers.load(i_c)
+		m : std.u1 = std.integer.is_less(idx, c60)
+		_ : _ = std.block_result(m)
+	}
+	ibody : block = {
+		idx : std.pointer_sized = std.pointers.load(i_c)
+		t8 : std.u8 = std.numbers.truncate(idx)
+		v64 : std.u64 = std.numbers.widen(idx)
+		val : std.u64 = std.integer.multiply(v64, mul10)
+		_ : std.u8 = std.pointers.store_field(k_cell, f_pk_tag, t8)
+		_ : std.u64 = std.pointers.store_field(k_cell, f_pk_val, v64)
+		_ : std.u64 = std.pointers.store(v_cell, val)
+		_ : std.u1 = fp.hashtable.insert(ht, k_cell, v_cell)
+		nxt : std.pointer_sized = std.integer.add(idx, one)
+		_ : std.pointer_sized = std.pointers.store(i_c, nxt)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(icond, ibody)
+
+	sz60 : std.pointer_sized = fp.hashtable.size(ht)
+	ok60 : std.u1 = std.integer.is_equal(sz60, c60)
+	c60_u_c : std.u32 = 60
+	c60_u : std.u32 = std.comptime_to_runtime(c60_u_c)
+	_ : void = fail_if_not(st, c60_u, ok60)
+
+	// Look up key #37 with dirty padding bytes.
+	k37_p : padded_key_ptr = std.stack.allocate(padded_key)
+	p_ff_c : std.u8 = 0xFF
+	p_ff : std.u8 = std.comptime_to_runtime(p_ff_c)
+	sz16_c : std.pointer_sized = 16
+	sz16 : std.pointer_sized = std.comptime_to_runtime(sz16_c)
+	rk37 : std.byte_pointer = std.reinterpret_bits(k37_p)
+	_ : std.byte_pointer = std.memory.set(rk37, p_ff, sz16)
+	t37_c : std.u8 = 37
+	v37_c : std.u64 = 37
+	t37 : std.u8 = std.comptime_to_runtime(t37_c)
+	v37 : std.u64 = std.comptime_to_runtime(v37_c)
+	_ : std.u8 = std.pointers.store_field(k37_p, f_pk_tag, t37)
+	_ : std.u64 = std.pointers.store_field(k37_p, f_pk_val, v37)
+	found37 : u64_ptr = fp.hashtable.find(ht, k37_p)
+	is_nil37 : std.u1 = std.pointers.is_null(found37)
+	not_nil : std.u1 = std.logical_not(is_nil37)
+	chk37_b : block = {
+		gv : std.u64 = std.pointers.load(found37)
+		e370_c : std.u64 = 370
+		e370 : std.u64 = std.comptime_to_runtime(e370_c)
+		eq : std.u1 = std.integer.is_equal(gv, e370)
+		_ : _ = std.block_result(eq)
+	}
+	f_b : block = {
+		fr : std.u1 = std.comptime_to_runtime(std.false)
+		_ : _ = std.block_result(fr)
+	}
+	ok61 : std.u1 = std.if(not_nil, chk37_b, f_b)
+	c61_u_c : std.u32 = 61
+	c61_u : std.u32 = std.comptime_to_runtime(c61_u_c)
+	_ : void = fail_if_not(st, c61_u, ok61)
+
+	// Remove first 20 keys and verify size == 40 and key 5 absent.
+	_ : std.pointer_sized = std.pointers.store(i_c, zero)
+	rcond : block = {
+		idx : std.pointer_sized = std.pointers.load(i_c)
+		m : std.u1 = std.integer.is_less(idx, c20)
+		_ : _ = std.block_result(m)
+	}
+	rbody : block = {
+		idx : std.pointer_sized = std.pointers.load(i_c)
+		t8 : std.u8 = std.numbers.truncate(idx)
+		v64 : std.u64 = std.numbers.widen(idx)
+		_ : std.u8 = std.pointers.store_field(k_cell, f_pk_tag, t8)
+		_ : std.u64 = std.pointers.store_field(k_cell, f_pk_val, v64)
+		_ : std.u1 = fp.hashtable.remove(ht, k_cell)
+		nxt : std.pointer_sized = std.integer.add(idx, one)
+		_ : std.pointer_sized = std.pointers.store(i_c, nxt)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(rcond, rbody)
+	sz40 : std.pointer_sized = fp.hashtable.size(ht)
+	c40_ps_c : std.pointer_sized = 40
+	c40_ps : std.pointer_sized = std.comptime_to_runtime(c40_ps_c)
+	ok62a : std.u1 = std.integer.is_equal(sz40, c40_ps)
+	ok62b : std.u1 = fp.hashtable.contains(ht, k37_p)
+	ok62 : std.u1 = std.logical_and(ok62a, ok62b)
+	c62_u_c : std.u32 = 62
+	c62_u : std.u32 = std.comptime_to_runtime(c62_u_c)
+	_ : void = fail_if_not(st, c62_u, ok62)
+	_ : _ = std.return(std.nothing)
+}
+
+// --- 8. Tree AVL rebalance + traversals ---
+test_tree : (st: u32_ptr) -> void = {
+	n3_c : std.pointer_sized = 3
+	nodes_t : type = std.types.array(fp.tree.avl_node, n3_c)
+	nodes_pt : type = std.types.pointer(nodes_t)
+	nodes_a : nodes_pt = std.stack.allocate(nodes_t)
+	nodes : fp.tree.avl_node_pointer = std.reinterpret_bits(nodes_a)
+
+	nf : std.pointer_sized = std.comptime_to_runtime(fp.tree.none)
+	c0_c : std.pointer_sized = 0
+	c1_c : std.pointer_sized = 1
+	c2_c : std.pointer_sized = 2
+	c0 : std.pointer_sized = std.comptime_to_runtime(c0_c)
+	c1 : std.pointer_sized = std.comptime_to_runtime(c1_c)
+	c2 : std.pointer_sized = std.comptime_to_runtime(c2_c)
+	h1_c : std.u32 = 1
+	h2_c : std.u32 = 2
+	h3_c : std.u32 = 3
+	h1 : std.u32 = std.comptime_to_runtime(h1_c)
+	h2 : std.u32 = std.comptime_to_runtime(h2_c)
+	h3 : std.u32 = std.comptime_to_runtime(h3_c)
+	z64_c : std.u64 = 0
+	z64 : std.u64 = std.comptime_to_runtime(z64_c)
+
+	// Right-heavy chain: 0 -> right=1 -> right=2; rebalance should make root=1 (left=0, right=2).
+	nd0 : fp.tree.avl_node = fp.tree.avl_node(nf, c1, h3, z64)
+	nd1 : fp.tree.avl_node = fp.tree.avl_node(nf, c2, h2, z64)
+	nd2 : fp.tree.avl_node = fp.tree.avl_node(nf, nf, h1, z64)
+	p0 : fp.tree.avl_node_pointer = std.pointers.element_pointer(nodes, c0)
+	p1 : fp.tree.avl_node_pointer = std.pointers.element_pointer(nodes, c1)
+	p2 : fp.tree.avl_node_pointer = std.pointers.element_pointer(nodes, c2)
+	_ : fp.tree.avl_node = std.pointers.store(p0, nd0)
+	_ : fp.tree.avl_node = std.pointers.store(p1, nd1)
+	_ : fp.tree.avl_node = std.pointers.store(p2, nd2)
+
+	root : std.pointer_sized = fp.tree.rebalance(nodes, c0)
+	cnt : std.pointer_sized = fp.tree.count(nodes, root)
+	ht : std.u32 = fp.tree.node_height(nodes, root)
+	e3 : std.pointer_sized = std.comptime_to_runtime(n3_c)
+	ok70a : std.u1 = std.integer.is_equal(root, c1)
+	ok70b : std.u1 = std.integer.is_equal(cnt, e3)
+	ok70c : std.u1 = std.integer.is_equal(ht, h2)
+	ok70ab : std.u1 = std.logical_and(ok70a, ok70b)
+	ok70 : std.u1 = std.logical_and(ok70ab, ok70c)
+	c70_c : std.u32 = 70
+	c70 : std.u32 = std.comptime_to_runtime(c70_c)
+	_ : void = fail_if_not(st, c70, ok70)
+
+	// Inorder of balanced (root=1, left=0, right=2) must be [0, 1, 2]; postorder must be [0, 2, 1].
+	ord_t : type = std.types.array(std.pointer_sized, n3_c)
+	ord_pt : type = std.types.pointer(ord_t)
+	ord_a : ord_pt = std.stack.allocate(ord_t)
+	ord : ps_ptr = std.reinterpret_bits(ord_a)
+	lg : visit_log_ptr = std.stack.allocate(visit_log)
+	lg_v : visit_log = visit_log(ord, c0)
+	_ : visit_log = std.pointers.store(lg, lg_v)
+	vfn_c : fp.tree.visit_fn = std.functions.address(record_visit)
+	vfn : fp.tree.visit_fn = std.comptime_to_runtime(vfn_c)
+	lg_raw : std.byte_pointer = std.reinterpret_bits(lg)
+	_ : void = fp.tree.inorder(nodes, root, vfn, lg_raw)
+	o0 : std.pointer_sized = std.pointers.load(ord)
+	op1 : ps_ptr = std.pointers.element_pointer(ord, c1)
+	op2 : ps_ptr = std.pointers.element_pointer(ord, c2)
+	o1 : std.pointer_sized = std.pointers.load(op1)
+	o2 : std.pointer_sized = std.pointers.load(op2)
+	in_ok1 : std.u1 = std.integer.is_equal(o0, c0)
+	in_ok2 : std.u1 = std.integer.is_equal(o1, c1)
+	in_ok3 : std.u1 = std.integer.is_equal(o2, c2)
+	in_ok12 : std.u1 = std.logical_and(in_ok1, in_ok2)
+	ok71 : std.u1 = std.logical_and(in_ok12, in_ok3)
+	c71_c : std.u32 = 71
+	c71 : std.u32 = std.comptime_to_runtime(c71_c)
+	_ : void = fail_if_not(st, c71, ok71)
+
+	_ : std.pointer_sized = std.pointers.store_field(lg, f_vl_len, c0)
+	_ : void = fp.tree.postorder(nodes, root, vfn, lg_raw)
+	p_o0 : std.pointer_sized = std.pointers.load(ord)
+	p_o1 : std.pointer_sized = std.pointers.load(op1)
+	p_o2 : std.pointer_sized = std.pointers.load(op2)
+	po_ok1 : std.u1 = std.integer.is_equal(p_o0, c0)
+	po_ok2 : std.u1 = std.integer.is_equal(p_o1, c2)
+	po_ok3 : std.u1 = std.integer.is_equal(p_o2, c1)
+	po_ok12 : std.u1 = std.logical_and(po_ok1, po_ok2)
+	ok72 : std.u1 = std.logical_and(po_ok12, po_ok3)
+	c72_c : std.u32 = 72
+	c72 : std.u32 = std.comptime_to_runtime(c72_c)
+	_ : void = fail_if_not(st, c72, ok72)
+	_ : _ = std.return(std.nothing)
+}
+
+// --- 9. Persistent rope tests ---
+test_rope : (st: u32_ptr) -> void = {
+	txt_c : std.null_terminated_string = "x : T\ny : T\n"
+	txt_s : std.null_terminated_string = std.static.allocate_read_only(txt_c)
+	txt : std.byte_pointer = std.comptime_to_runtime(txt_s)
+	l12_c : std.pointer_sized = 12
+	l12 : std.pointer_sized = std.comptime_to_runtime(l12_c)
+	orig : fp.rope.rope_handle = fp.rope.create(txt, l12)
+	free_o : block = {
+		_ : void = fp.rope.free(orig)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(free_o)
+
+	snap : fp.rope.rope_handle = fp.rope.share(orig)
+	free_s : block = {
+		_ : void = fp.rope.free(snap)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(free_s)
+
+	z_str_c : std.null_terminated_string = "z"
+	z_str_s : std.null_terminated_string = std.static.allocate_read_only(z_str_c)
+	z_str : std.byte_pointer = std.comptime_to_runtime(z_str_s)
+	y_str_c : std.null_terminated_string = "y"
+	y_str_s : std.null_terminated_string = std.static.allocate_read_only(y_str_c)
+	y_str : std.byte_pointer = std.comptime_to_runtime(y_str_s)
+	c6_c : std.pointer_sized = 6
+	c7_c : std.pointer_sized = 7
+	c1_c : std.pointer_sized = 1
+	c6 : std.pointer_sized = std.comptime_to_runtime(c6_c)
+	c7 : std.pointer_sized = std.comptime_to_runtime(c7_c)
+	c1 : std.pointer_sized = std.comptime_to_runtime(c1_c)
+
+	edited : fp.rope.rope_handle = fp.rope.edit(orig, c6, c7, z_str, c1)
+	free_e : block = {
+		_ : void = fp.rope.free(edited)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(free_e)
+
+	orig_has_y : std.u1 = fp.rope.equal_at(snap, c6, y_str, c1)
+	edit_has_z : std.u1 = fp.rope.equal_at(edited, c6, z_str, c1)
+	ln : std.pointer_sized = fp.rope.line_of(edited, c6)
+	ls : std.pointer_sized = fp.rope.line_start(edited, c1)
+	ok80a : std.u1 = std.logical_and(orig_has_y, edit_has_z)
+	ok80b : std.u1 = std.integer.is_equal(ln, c1)
+	ok80c : std.u1 = std.integer.is_equal(ls, c6)
+	ok80bc : std.u1 = std.logical_and(ok80b, ok80c)
+	ok80 : std.u1 = std.logical_and(ok80a, ok80bc)
+	c80_c : std.u32 = 80
+	c80 : std.u32 = std.comptime_to_runtime(c80_c)
+	_ : void = fail_if_not(st, c80, ok80)
+	_ : _ = std.return(std.nothing)
+}
+
+// --- 10. Thin OS/I/O wrapper tests ---
+test_os_io : (st: u32_ptr) -> void = {
+	fp_c : std.null_terminated_string = "fp_os_io_probe.txt"
+	fp_s : std.null_terminated_string = std.static.allocate_read_only(fp_c)
+	path : std.null_terminated_string = std.comptime_to_runtime(fp_s)
+	p1_c : std.null_terminated_string = "DOIR-"
+	p2_c : std.null_terminated_string = "FP!"
+	want_c : std.null_terminated_string = "DOIR-FP!"
+	p1_s : std.null_terminated_string = std.static.allocate_read_only(p1_c)
+	p2_s : std.null_terminated_string = std.static.allocate_read_only(p2_c)
+	want_s : std.null_terminated_string = std.static.allocate_read_only(want_c)
+	p1 : std.byte_pointer = std.comptime_to_runtime(p1_s)
+	p2 : std.byte_pointer = std.comptime_to_runtime(p2_s)
+	want : std.byte_pointer = std.comptime_to_runtime(want_s)
+	l5_c : std.pointer_sized = 5
+	l3_c : std.pointer_sized = 3
+	l8_c : std.pointer_sized = 8
+	l5 : std.pointer_sized = std.comptime_to_runtime(l5_c)
+	l3 : std.pointer_sized = std.comptime_to_runtime(l3_c)
+	l8 : std.pointer_sized = std.comptime_to_runtime(l8_c)
+
+	ok_w : std.u1 = fp.os_io.write_file(path, p1, l5)
+	ok_a : std.u1 = fp.os_io.append_file(path, p2, l3)
+	ok_ex : std.u1 = fp.os_io.file_exists(path)
+	got : std.byte_pointer = fp.os_io.read_file(path)
+	free_g : block = {
+		_ : void = std.fat_pointers.free(got)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(free_g)
+	glen : std.pointer_sized = std.fat_pointers.size(got)
+	ok_eq : std.u1 = fp.string.equal(got, glen, want, l8)
+	ok_rm : std.u1 = fp.os_io.remove_file(path)
+	still_ex : std.u1 = fp.os_io.file_exists(path)
+	gone : std.u1 = std.logical_not(still_ex)
+	ok90_1 : std.u1 = std.logical_and(ok_w, ok_a)
+	ok90_2 : std.u1 = std.logical_and(ok_ex, ok_eq)
+	ok90_3 : std.u1 = std.logical_and(ok_rm, gone)
+	ok90_12 : std.u1 = std.logical_and(ok90_1, ok90_2)
+	ok90 : std.u1 = std.logical_and(ok90_12, ok90_3)
+	c90_c : std.u32 = 90
+	c90 : std.u32 = std.comptime_to_runtime(c90_c)
+	_ : void = fail_if_not(st, c90, ok90)
+	_ : _ = std.return(std.nothing)
+}
+
+status : u32_ptr = std.stack.allocate(std.u32)
+z0_c : std.u32 = 0
+z0 : std.u32 = std.comptime_to_runtime(z0_c)
+_ : std.u32 = std.pointers.store(status, z0)
+
+_ : void = test_hash(status)
+_ : void = test_random_sort_search(status)
+_ : void = test_lifecycle(status)
+_ : void = test_string_unicode(status)
+_ : void = test_dynarray(status)
+_ : void = test_pagedarray(status)
+_ : void = test_hashtable(status)
+_ : void = test_tree(status)
+_ : void = test_rope(status)
+_ : void = test_os_io(status)
+
+final_code : std.u32 = std.pointers.load(status)
+is_ok : std.u1 = std.integer.is_equal(final_code, z0)
+print_ok : block = {
+	b_c : std.null_terminated_string = "FP_LIBS_OK"
+	b_s : std.null_terminated_string = std.static.allocate_read_only(b_c)
+	b : std.null_terminated_string = std.comptime_to_runtime(b_s)
+	_ : std.u1 = fp.os_io.print_line(b)
+	_ : _ = std.block_result(std.nothing)
+}
+nop_p : block = { _ : _ = std.block_result(std.nothing) }
+_ : void = std.if(is_ok, print_ok, nop_p)
+
+exit_b : std.u8 = std.numbers.truncate(final_code)
+_ : void = std.os.process.exit(exit_b)

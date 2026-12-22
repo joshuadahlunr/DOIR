@@ -28,10 +28,10 @@ def run_doir(args, cwd, timeout=120, env=None):
 
 def check_pratt_calc_and_hdet():
 	"""Inline `language "peg"` Pratt grammar + typed `nodes.*` + `@action` `reduce` + `parse_cst` + `AT-Query` + `H-Det`."""
-	source = """i64 : alias = std.numbers.i64
-u8 : alias = std.numbers.u8
-u32 : alias = std.numbers.u32
-u64 : alias = std.numbers.u64
+	source = """i64 : alias = std.i64
+u8 : alias = std.u8
+u32 : alias = std.u32
+u64 : alias = std.u64
 
 parse_dec : (text: compiler.byte_pointer, len: compiler.pointer_sized) -> i64 = {
 	i64_ptr : type = compiler.pointer(i64)
@@ -87,7 +87,7 @@ calc : namespace = {
 		@token
 		@action(eval_num)
 		num <- [0-9]+
-		@trivia
+		@skipped
 		ws <- [ \\t]*
 		@fixit(CALC001) {
 			bad:     "$a:num ++ $b:num"
@@ -140,34 +140,34 @@ run_comptime_checks : () -> i64 = {
 	// Layer 1 metadata & AT-Query discovery.
 	calc_ent : compiler.entity = compiler.entity_of(calc)
 	has_meta : compiler.bit = compiler.attributes.has(calc_ent, calc.grammar_metadata_attr)
-	m1 : std.c_string = "PEG grammar namespace carries ECRS grammar_metadata attribute"
+	m1 : std.null_terminated_string = "PEG grammar namespace carries ECRS grammar_metadata attribute"
 	_ : void = std.diagnostics.assert(has_meta, m1)
 	found_cnt : compiler.pointer_sized = compiler.attributes.query_count(compiler.invalid_entity, calc.grammar_metadata_attr)
 	z_cnt : compiler.pointer_sized = 0
 	has_any : compiler.bit = std.integer.is_greater(found_cnt, z_cnt)
-	m2 : std.c_string = "AT-Query finds PEG grammar namespace"
+	m2 : std.null_terminated_string = "AT-Query finds PEG grammar namespace"
 	_ : void = std.diagnostics.assert(has_any, m2)
 	expected_start : compiler.u32 = calc.rules.prog
 	same_start : compiler.bit = std.integer.is_equal(calc.start_rule, expected_start)
-	m3 : std.c_string = "start_rule matches rules.prog"
+	m3 : std.null_terminated_string = "start_rule matches rules.prog"
 	_ : void = std.diagnostics.assert(same_start, m3)
 
 	// Layer 2 typed CST accessors + Layer 3 parse_cst & reduce.
 	expr_text : compiler.byte_pointer = "-2 + 3 * (4 + 10)"
 	root : compiler.entity = calc.parse_cst(expr_text)
 	is_prog : compiler.bit = calc.nodes.prog.is(root)
-	m4 : std.c_string = "root matches nodes.prog.is"
+	m4 : std.null_terminated_string = "root matches nodes.prog.is"
 	_ : void = std.diagnostics.assert(is_prog, m4)
 	top_expr : compiler.entity = calc.nodes.prog.expr(root)
 	is_expr : compiler.bit = calc.nodes.expr.is(top_expr)
-	m5 : std.c_string = "direct child accessor returns expr node"
+	m5 : std.null_terminated_string = "direct child accessor returns expr node"
 	_ : void = std.diagnostics.assert(is_expr, m5)
 	sp : calc.nodes.span_t = calc.nodes.prog.span(root)
 	end_fld : compiler.entity = compiler.entity_of(calc.nodes.span_t.end_byte)
 	end_b : compiler.pointer_sized = compiler.field_of(sp, end_fld)
 	exp_len : compiler.pointer_sized = 17
 	len_ok : compiler.bit = std.integer.is_equal(end_b, exp_len)
-	m6 : std.c_string = "span end_byte matches input length"
+	m6 : std.null_terminated_string = "span end_byte matches input length"
 	_ : void = std.diagnostics.assert(len_ok, m6)
 
 	ctx0 : i64 = 0
@@ -225,7 +225,7 @@ _ : void = std.os.process.exit(z_end)
 
 def check_inline_actions_and_brace_escape():
 	"""Inline `{ ... }` action bodies (plain DOIR + `@action(doirp)` multi-round expansion) and `\\x7B`/`\\x7D` brace escape."""
-	source = """i64 : alias = std.numbers.i64
+	source = """i64 : alias = std.i64
 
 mini : namespace = {
 	language "peg" {
@@ -243,7 +243,7 @@ mini : namespace = {
 			sum := a `std.integer.add` b
 			std.return(sum)
 		}
-		@trivia
+		@skipped
 		ws <- [ \\t]*
 	}
 }
@@ -314,12 +314,12 @@ open_brace <- '{'
 close_brace <- '}'
 key <- [a-z_]+
 val <- [0-9]+
-@trivia
+@skipped
 ws <- [ \\t\\r\\n]*
 """
 	# User overlay registering the custom `mini_kv` frontend using the imported standalone `.peg` file + `bind_frontend`.
 	overlay_text = """kv_grammar : namespace = {
-	p : std.c_string = "mini_kv.peg"
+	p : std.null_terminated_string = "mini_kv.peg"
 	_ : _ = std.import(p)
 }
 
@@ -329,7 +329,7 @@ lower_kv : (cst_root: compiler.entity, target_block: compiler.entity, insert_bef
 	i_slot : word_ptr = std.stack.allocate(compiler.pointer_sized)
 	z : compiler.pointer_sized = 0
 	one : compiler.pointer_sized = 1
-	i64_ty : compiler.byte_pointer = "std.numbers.i64"
+	i64_ty : compiler.byte_pointer = "std.i64"
 	_ : compiler.pointer_sized = std.pointers.store(i_slot, z)
 	cond : block = {
 		i : compiler.pointer_sized = std.pointers.load(i_slot)
@@ -358,7 +358,7 @@ lower_kv : (cst_root: compiler.entity, target_block: compiler.entity, insert_bef
 kv_lang : compiler.byte_pointer = "mini_kv"
 _ : _ = kv_grammar.bind_frontend(kv_lang, lower_kv)
 """
-	program_text = """i64 : alias = std.numbers.i64
+	program_text = """i64 : alias = std.i64
 language "mini_kv" {
 	{ alpha = 19 }
 	{ beta = 23 }

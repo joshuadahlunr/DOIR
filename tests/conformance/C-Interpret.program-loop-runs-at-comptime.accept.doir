@@ -1,35 +1,35 @@
 // C-Interpret: `sum_to` loops, so the comptime host runs it, and the sum of 1 to 100 is 5050 while compiling.
 // profile: full
-u64_pointer : type = std.types.pointer(std.numbers.u64)
-sum_to : (n: std.numbers.u64) -> std.numbers.u64 = {
-	total : u64_pointer = std.stack.allocate(std.numbers.u64)
-	index : u64_pointer = std.stack.allocate(std.numbers.u64)
-	zero : std.numbers.u64 = 0
-	_ : std.numbers.u64 = std.pointers.store(total, zero)
-	_ : std.numbers.u64 = std.pointers.store(index, n)
+u64_pointer : type = std.types.pointer(std.u64)
+sum_to : (n: std.u64) -> std.u64 = {
+	total : u64_pointer = std.stack.allocate(std.u64)
+	index : u64_pointer = std.stack.allocate(std.u64)
+	zero : std.u64 = 0
+	_ : std.u64 = std.pointers.store(total, zero)
+	_ : std.u64 = std.pointers.store(index, n)
 	more : block = {
-		current : std.numbers.u64 = std.pointers.load(index)
+		current : std.u64 = std.pointers.load(index)
 		going : std.u1 = std.integer.is_not_equal(current, zero)
 		_ : _ = std.block_result(going)
 	}
 	add_one : block = {
-		current : std.numbers.u64 = std.pointers.load(index)
-		sum : std.numbers.u64 = std.pointers.load(total)
-		next_sum : std.numbers.u64 = std.integer.add(sum, current)
-		_ : std.numbers.u64 = std.pointers.store(total, next_sum)
-		one : std.numbers.u64 = 1
-		next : std.numbers.u64 = std.integer.subtract(current, one)
-		_ : std.numbers.u64 = std.pointers.store(index, next)
+		current : std.u64 = std.pointers.load(index)
+		sum : std.u64 = std.pointers.load(total)
+		next_sum : std.u64 = std.integer.add(sum, current)
+		_ : std.u64 = std.pointers.store(total, next_sum)
+		one : std.u64 = 1
+		next : std.u64 = std.integer.subtract(current, one)
+		_ : std.u64 = std.pointers.store(index, next)
 		_ : _ = std.block_result(std.nothing)
 	}
 	_ : void = std.while(more, add_one)
-	result : std.numbers.u64 = std.pointers.load(total)
+	result : std.u64 = std.pointers.load(total)
 	_ : _ = std.return(result)
 }
-hundred : std.numbers.u64 = 100
-got : std.numbers.u64 = sum_to(hundred)
-expected : std.numbers.u64 = 5050
+hundred : std.u64 = 100
+got : std.u64 = sum_to(hundred)
+expected : std.u64 = 5050
 same : std.u1 = std.is_equal(got, expected)
-message : std.c_string = "C-Interpret: the sum of 1 to 100 is 5050"
+message : std.null_terminated_string = "C-Interpret: the sum of 1 to 100 is 5050"
 _ : void = std.diagnostics.assert(same, message)
 _ : _ = std.halt()

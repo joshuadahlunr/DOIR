@@ -2,7 +2,7 @@
  * Portable strict C99 embedding sample for `libdoir_core` (`<doir_core.h>`).
  *
  * Exercises both **Mizu JIT** (`doir_mizu_jit_create`) and **Core JIT**
- * (`doir_core_jit_create`) across Linux, macOS, Windows, and `wasm32-wasip1`:
+ * (`doir_core_jit_create`) across Linux, macOS, and `wasm32-wasip1`:
  *   - Disk prelude loading, warm `.bin.doir` export/reload, and pure-VFS loading
  *   - Generic stateful `doir_host_fn_t` (re-entrant C -> DOIR -> C -> DOIR + traps)
  *   - Raw `extern "C"` `doir_register_native_fn` (integer + double + pointer mutation)
@@ -155,10 +155,10 @@ typedef struct vfs_state {
 } vfs_state_t;
 
 static const char VFS_MODULE_SOURCE[] =
-	"export triple : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tthree_c : std.numbers.u64 = 3\n"
-	"\tthree : std.numbers.u64 = std.comptime_to_runtime(three_c)\n"
-	"\tp : std.numbers.u64 = std.integer.multiply(x, three)\n"
+	"export triple : (x: std.u64) -> std.u64 = {\n"
+	"\tthree_c : std.u64 = 3\n"
+	"\tthree : std.u64 = std.comptime_to_runtime(three_c)\n"
+	"\tp : std.u64 = std.integer.multiply(x, three)\n"
 	"\t_ : _ = std.return(p)\n"
 	"}\n";
 
@@ -228,60 +228,60 @@ static char* slurp_file(const char* path, size_t* out_len) {
 /* --- test script --------------------------------------------------------- */
 
 static const char MAIN_SCRIPT[] =
-	"u64_ptr : type = compiler.pointer(std.numbers.u64)\n"
-	"c_add_bias : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64\n"
-	"c_fma : (a: std.numbers.f64, b: std.numbers.f64, c: std.numbers.f64) -> std.numbers.f64\n"
-	"c_reenter : (x: std.numbers.u64) -> std.numbers.u64\n"
-	"c_bump_entry : (delta: std.numbers.u64) -> void\n"
-	"double_val : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tsum : std.numbers.u64 = std.integer.add(x, x)\n"
+	"u64_ptr : type = compiler.pointer(std.u64)\n"
+	"c_add_bias : (a: std.u64, b: std.u64) -> std.u64\n"
+	"c_fma : (a: std.f64, b: std.f64, c: std.f64) -> std.f64\n"
+	"c_reenter : (x: std.u64) -> std.u64\n"
+	"c_bump_entry : (delta: std.u64) -> void\n"
+	"double_val : (x: std.u64) -> std.u64 = {\n"
+	"\tsum : std.u64 = std.integer.add(x, x)\n"
 	"\t_ : _ = std.return(sum)\n"
 	"}\n"
-	"pipeline : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tbiased : std.numbers.u64 = c_add_bias(a, b)\n"
-	"\tscaled : std.numbers.u64 = c_reenter(biased)\n"
+	"pipeline : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+	"\tbiased : std.u64 = c_add_bias(a, b)\n"
+	"\tscaled : std.u64 = c_reenter(biased)\n"
 	"\t_ : _ = std.return(scaled)\n"
 	"}\n"
-	"call_fma : (a: std.numbers.f64, b: std.numbers.f64, c: std.numbers.f64) -> std.numbers.f64 = {\n"
-	"\tr : std.numbers.f64 = c_fma(a, b, c)\n"
+	"call_fma : (a: std.f64, b: std.f64, c: std.f64) -> std.f64 = {\n"
+	"\tr : std.f64 = c_fma(a, b, c)\n"
 	"\t_ : _ = std.return(r)\n"
 	"}\n"
-	"write_slot : (p: u64_ptr, v: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tprev : std.numbers.u64 = std.pointers.load(p)\n"
-	"\t_ : std.numbers.u64 = std.pointers.store(p, v)\n"
+	"write_slot : (p: u64_ptr, v: std.u64) -> std.u64 = {\n"
+	"\tprev : std.u64 = std.pointers.load(p)\n"
+	"\t_ : std.u64 = std.pointers.store(p, v)\n"
 	"\t_ : _ = std.return(prev)\n"
 	"}\n"
-	"fib : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tone_c : std.numbers.u64 = 1\n"
-	"\ttwo_c : std.numbers.u64 = 2\n"
-	"\tone : std.numbers.u64 = std.comptime_to_runtime(one_c)\n"
-	"\ttwo : std.numbers.u64 = std.comptime_to_runtime(two_c)\n"
+	"fib : (n: std.u64) -> std.u64 = {\n"
+	"\tone_c : std.u64 = 1\n"
+	"\ttwo_c : std.u64 = 2\n"
+	"\tone : std.u64 = std.comptime_to_runtime(one_c)\n"
+	"\ttwo : std.u64 = std.comptime_to_runtime(two_c)\n"
 	"\tbase : std.u1 = std.integer.is_less_equal(n, one)\n"
 	"\tbase_b : block = {\n"
 	"\t\t_ : _ = std.block_result(n)\n"
 	"\t}\n"
 	"\trec_b : block = {\n"
-	"\t\tn1 : std.numbers.u64 = std.integer.subtract(n, one)\n"
-	"\t\tn2 : std.numbers.u64 = std.integer.subtract(n, two)\n"
-	"\t\tf1 : std.numbers.u64 = fib(n1)\n"
-	"\t\tf2 : std.numbers.u64 = fib(n2)\n"
-	"\t\tsum : std.numbers.u64 = std.integer.add(f1, f2)\n"
+	"\t\tn1 : std.u64 = std.integer.subtract(n, one)\n"
+	"\t\tn2 : std.u64 = std.integer.subtract(n, two)\n"
+	"\t\tf1 : std.u64 = fib(n1)\n"
+	"\t\tf2 : std.u64 = fib(n2)\n"
+	"\t\tsum : std.u64 = std.integer.add(f1, f2)\n"
 	"\t\t_ : _ = std.block_result(sum)\n"
 	"\t}\n"
-	"\tout : std.numbers.u64 = std.if(base, base_b, rec_b)\n"
+	"\tout : std.u64 = std.if(base, base_b, rec_b)\n"
 	"\t_ : _ = std.return(out)\n"
 	"}\n"
-	"div_fn : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tq : std.numbers.u64 = std.integer.divide(a, b)\n"
+	"div_fn : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+	"\tq : std.u64 = std.integer.divide(a, b)\n"
 	"\t_ : _ = std.return(q)\n"
 	"}\n"
 	"assert_fn : (ok: std.u1) -> void = {\n"
-	"\tmsg : std.c_string = \"expected true\"\n"
+	"\tmsg : std.null_terminated_string = \"expected true\"\n"
 	"\t_ : void = std.diagnostics.assert(ok, msg)\n"
 	"\t_ : _ = std.return(std.nothing)\n"
 	"}\n"
-	"call_host : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tr : std.numbers.u64 = c_reenter(x)\n"
+	"call_host : (x: std.u64) -> std.u64 = {\n"
+	"\tr : std.u64 = c_reenter(x)\n"
 	"\t_ : _ = std.return(r)\n"
 	"}\n"
 	"spin : () -> void = {\n"
@@ -300,8 +300,8 @@ static const char MAIN_SCRIPT[] =
 	"\th : std.os.result = std.os.files.standard_output()\n"
 	"\t_ : _ = std.return(h)\n"
 	"}\n"
-	"entry_delta_c : std.numbers.u64 = 17\n"
-	"entry_delta : std.numbers.u64 = std.comptime_to_runtime(entry_delta_c)\n"
+	"entry_delta_c : std.u64 = 17\n"
+	"entry_delta : std.u64 = std.comptime_to_runtime(entry_delta_c)\n"
 	"_ : void = c_bump_entry(entry_delta)\n";
 
 int main(int argc, char** argv) {
@@ -484,10 +484,10 @@ int main(int argc, char** argv) {
 	CHECK(st == DOIR_OK && warm_ctx != NULL, "create pure-VFS warm context");
 
 	static const char VFS_USER[] =
-		"mod_path : std.c_string = \"vfs_mod.doir\"\n"
+		"mod_path : std.null_terminated_string = \"vfs_mod.doir\"\n"
 		"_ : _ = std.import(mod_path)\n"
-		"use_vfs : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-		"\tr : std.numbers.u64 = triple(x)\n"
+		"use_vfs : (x: std.u64) -> std.u64 = {\n"
+		"\tr : std.u64 = triple(x)\n"
 		"\t_ : _ = std.return(r)\n"
 		"}\n";
 	st = doir_load_source(warm_ctx, "vfs_user.doir", VFS_USER, sizeof(VFS_USER) - 1u);
@@ -521,7 +521,7 @@ int main(int argc, char** argv) {
 		: doir_mizu_jit_create(&warm_opts, &builder_ctx);
 	CHECK(st == DOIR_OK && builder_ctx != NULL, "create builder context");
 	doir_entity_t broot = doir_builder_root(builder_ctx);
-	doir_entity_t u64_ty = doir_builder_lookup(builder_ctx, "std.numbers.u64");
+	doir_entity_t u64_ty = doir_builder_lookup(builder_ctx, "std.u64");
 	doir_entity_t add_fn = doir_builder_lookup(builder_ctx, "std.integer.add");
 	doir_entity_t ret_fn = doir_builder_lookup(builder_ctx, "std.return");
 	CHECK(broot != DOIR_INVALID_ENTITY && u64_ty != DOIR_INVALID_ENTITY, "builder root & u64 type");

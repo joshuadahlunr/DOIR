@@ -1,15 +1,15 @@
 // backends: backends.linux_elf.doir
 // Linux x86-64 ELF PIE & ISO C11 executable testing `std.functions.runtime_variadic`, `std.variadic.*`, libc `vsnprintf` interop, >6 GPR, >8 XMM, >16 variadic args, mixed/memory structs, `va_copy`, indirect calls, and tail calls (`F-Pack`, `T-Optional`).
 
-u1 : alias = std.numbers.u1
-u8 : alias = std.numbers.u8
-i8 : alias = std.numbers.i8
-u16 : alias = std.numbers.u16
-i32 : alias = std.numbers.i32
-u64 : alias = std.numbers.u64
-i64 : alias = std.numbers.i64
-f32 : alias = std.numbers.f32
-f64 : alias = std.numbers.f64
+u1 : alias = std.u1
+u8 : alias = std.u8
+i8 : alias = std.i8
+u16 : alias = std.u16
+i32 : alias = std.i32
+u64 : alias = std.u64
+i64 : alias = std.i64
+f32 : alias = std.f32
+f64 : alias = std.f64
 ptr_sz : alias = std.pointer_sized
 byte_ptr : alias = std.byte_pointer
 i64_ptr : type = std.types.pointer(i64)
@@ -17,10 +17,10 @@ f64_ptr : type = std.types.pointer(f64)
 va_ptr : type = std.types.pointer(std.variadic.list)
 
 avail : u1 = std.variadic.available()
-avail_msg : std.c_string = "target must provide std.variadic"
+avail_msg : std.null_terminated_string = "target must provide std.variadic"
 _ : void = std.diagnostics.assert(avail, avail_msg)
 
-libc_name : std.c_string = "libc.so.6"
+libc_name : std.null_terminated_string = "libc.so.6"
 libc : std.library = std.load_library(libc_name)
 
 vsnprintf_t : type = (buf: byte_ptr, cap: ptr_sz, fmt: byte_ptr, ap: va_ptr) -> i32
@@ -87,8 +87,8 @@ sum_i64 : sum_i64_t = {
 		_ : _ = std.block_result(go)
 	}
 	body : block = {
-		v1 : i64 = std.variadic.arg(ap, i64)
-		v2 : i64 = std.variadic.arg(ap2, i64)
+		v1 : i64 = std.variadic.arg(ap)
+		v2 : i64 = std.variadic.arg(ap2)
 		acc : i64 = std.pointers.load(acc_c)
 		a1 : i64 = std.integer.add(acc, v1)
 		a2 : i64 = std.integer.add(a1, v2)
@@ -127,7 +127,7 @@ sum_f64 : sum_f64_t = {
 		_ : _ = std.block_result(go)
 	}
 	body : block = {
-		v : f64 = std.variadic.arg(ap, f64)
+		v : f64 = std.variadic.arg(ap)
 		acc : f64 = std.pointers.load(acc_c)
 		na : f64 = std.float.add(acc, v)
 		_ : f64 = std.pointers.store(acc_c, na)
@@ -148,12 +148,12 @@ _ : type = std.functions.runtime_variadic(mix_all_t)
 mix_all : mix_all_t = {
 	ap : va_ptr = std.stack.allocate(std.variadic.list)
 	_ : void = std.variadic.start(ap)
-	b_v : u1 = std.variadic.arg(ap, u1)
-	s8_v : i8 = std.variadic.arg(ap, i8)
-	u16_v : u16 = std.variadic.arg(ap, u16)
-	f32_v : f32 = std.variadic.arg(ap, f32)
-	mp : MixPair = std.variadic.arg(ap, MixPair)
-	bt : BigTriple = std.variadic.arg(ap, BigTriple)
+	b_v : u1 = std.variadic.arg(ap)
+	s8_v : i8 = std.variadic.arg(ap)
+	u16_v : u16 = std.variadic.arg(ap)
+	f32_v : f32 = std.variadic.arg(ap)
+	mp : MixPair = std.variadic.arg(ap)
+	bt : BigTriple = std.variadic.arg(ap)
 	_ : void = std.variadic.end(ap)
 
 	mp_s : MixPair_ptr = std.stack.allocate(MixPair)
@@ -188,7 +188,7 @@ mix_all : mix_all_t = {
 	_ : _ = std.return(r8)
 }
 
-// 5. Tail-call wrapper into a runtime_variadic callee (must fall back safely).
+// 5. O(1) sibling tail-call wrapper into a runtime_variadic callee (register-only args on SysV).
 tail_wrap_t : type = (a: i64, b: i64) -> i64
 _ : type = std.types.never_comptime(tail_wrap_t)
 tail_wrap : tail_wrap_t = {
@@ -203,11 +203,11 @@ buf_arr_t : type = std.types.array(u8, buf_len)
 buf_arr_ptr : type = std.types.pointer(buf_arr_t)
 buf_slot : buf_arr_ptr = std.stack.allocate(buf_arr_t)
 buf_p : byte_ptr = std.reinterpret_bits(buf_slot)
-fmt_lit : std.c_string = "n=%d f=%.2f s=%s"
+fmt_lit : std.null_terminated_string = "n=%d f=%.2f s=%s"
 fmt_ro : byte_ptr = std.static.allocate_read_only(fmt_lit)
-hi_lit : std.c_string = "hi"
+hi_lit : std.null_terminated_string = "hi"
 hi_ro : byte_ptr = std.static.allocate_read_only(hi_lit)
-exp_lit : std.c_string = "n=42 f=3.50 s=hi"
+exp_lit : std.null_terminated_string = "n=42 f=3.50 s=hi"
 exp_ro : byte_ptr = std.static.allocate_read_only(exp_lit)
 fmt_rt : byte_ptr = std.comptime_to_runtime(fmt_ro)
 hi_rt : byte_ptr = std.comptime_to_runtime(hi_ro)
@@ -363,9 +363,9 @@ a2 : u1 = std.logical_and(ok_ind, ok_tail)
 a3 : u1 = std.logical_and(a0, a1)
 ok_all : u1 = std.logical_and(a3, a2)
 
-ok_msg_lit : std.c_string = "variadic ok\n"
+ok_msg_lit : std.null_terminated_string = "variadic ok\n"
 ok_msg_ro : byte_ptr = std.static.allocate_read_only(ok_msg_lit)
-err_msg_lit : std.c_string = "variadic fail\n"
+err_msg_lit : std.null_terminated_string = "variadic fail\n"
 err_msg_ro : byte_ptr = std.static.allocate_read_only(err_msg_lit)
 ok_len_c : u64 = 12
 err_len_c : u64 = 14

@@ -232,9 +232,16 @@ bool ensureDefaultComptimeTarget(ref doir.core.evaluation.Evaluation evaluation,
 	if (path.isNull) return false;
 	scope(exit) fp.string.free(path);
 
+	version(DoirPhaseProfile) immutable t0 = bc.thread.monotonicNanoseconds();
 	const cached = obtainDefaultBackendBytes(evaluation, preludeDir, fp.string.slice(path), diskCache);
+	version(DoirPhaseProfile) immutable t1 = bc.thread.monotonicNanoseconds();
 	if (cached.length == 0) return false;
-	return spliceComptimeTargetBytes(evaluation, cached, fp.string.slice(path), targetRoot);
+	immutable spliced = spliceComptimeTargetBytes(evaluation, cached, fp.string.slice(path), targetRoot);
+	version(DoirPhaseProfile) {
+		immutable t2 = bc.thread.monotonicNanoseconds();
+		cast(void) fp.io.print(fp.io.Console.error, "[PROF] ensureDefaultComptimeTarget: obtain=", (t1 - t0) / 1_000_000, "ms splice=", (t2 - t1) / 1_000_000, "ms bytes=", cached.length, "\n");
+	}
+	return spliced;
 }
 
 /// Copies the compiled `.bin.doir` snapshot for `reference/backends.comptime_x64.doir` into `output` so embedders can persist it for warm zero-parse Core JIT startup (`roadmap.md` Phase 13).
@@ -459,7 +466,7 @@ private extern(C) doir.core.host.HookResult backendBuildFold(void* host, ecrs.re
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
-	if (path == "assembler.register_range" || path == "assembler.unified_argument_slots" || fp.string.endsWith(path, "_registers") || path == "jit_backend" || fp.string.startsWith(path, "levels.")) {
+	if (path == "assembler.register_range" || path == "assembler.unified_argument_slots" || fp.string.endsWith(path, "_registers") || fp.string.endsWith(path, "_register_range") || path == "jit_backend" || fp.string.startsWith(path, "levels.")) {
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
@@ -1115,9 +1122,9 @@ private ulong dispatchStackOp(NativeJitRuntime* runtime, ulong fnId, ulong a0, u
 		return cast(ulong) cast(size_t) ptr;
 	}
 	if (fnId == 4) {
-		ubyte* ptr = doir.core.std.memory.stackPop(*mem, cast(size_t) a0);
-		if (mem.lastFault != doir.core.std.memory.MemoryFault.none) trapFromMemory(runtime, "MEM-Stack: comptime stack.pop underflow");
-		return cast(ulong) cast(size_t) ptr;
+		if (!doir.core.std.memory.stackRestore(*mem, cast(const(ubyte)*) cast(size_t) a0))
+			trapFromMemory(runtime, "MEM-Stack: comptime stack.restore pointer invalid");
+		return 0;
 	}
 	if (fnId == 5) return cast(ulong) cast(size_t) doir.core.std.memory.stackTop(*mem);
 	const ubyte* top = doir.core.std.memory.stackTop(*mem);
@@ -1489,7 +1496,7 @@ private bool isNativeStatementHook(void* rawRuntime, ecrs.registry.EntityId stat
 				return true;
 		}
 	}
-	if (builtin.length != 0 && builtin != "assembler.share_register" && builtin != "assembler.pin_register")
+	if (builtin.length != 0 && builtin != "assembler.share_register" && builtin != "assembler.pin_register" && builtin != "assembler.clobber_registers")
 		return true;
 	if (path.length == 0 || doir.core.lowering.isIntrinsicPrimitive(path)) return false;
 	return doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null;
@@ -1918,15 +1925,71 @@ private bool emitAndPlaceNativeSlot(ref NativeJitRuntime runtime, ref doir.core.
 	}
 	doir.core.emission.Contribution contribution;
 	scope(exit) doir.core.emission.free(contribution);
+	version(DoirPhaseProfile) {
+		__gshared size_t profSlots = 0;
+		__gshared ulong profEmitNs = 0, profPlaceNs = 0, profLines = 0;
+		immutable ts0 = bc.thread.monotonicNanoseconds();
+	}
 	immutable emitted = doir.core.emit.emitStandaloneFunction(runtime.emitState, evaluation, runtime.emission, runtime.targetRoot, lowered.source, symEntity, lowered, *allocation, *profile, contribution, &hooks);
+	version(DoirPhaseProfile) immutable ts1 = bc.thread.monotonicNanoseconds();
 	if (emitted != doir.core.lowering.Lowered.done) return false;
 	codeSize = cast(uint) (fp.dynarray.size(contribution.sections) > 0 ? fp.dynarray.size(contribution.sections[0].bytes) : 0);
-	return placeNativeSlot(runtime, evaluation, symEntity, contribution, placed);
+	immutable placedOk = placeNativeSlot(runtime, evaluation, symEntity, contribution, placed);
+	version(DoirPhaseProfile) {
+		immutable ts2 = bc.thread.monotonicNanoseconds();
+		++profSlots;
+		profEmitNs += (ts1 - ts0);
+		profPlaceNs += (ts2 - ts1);
+		if (const blk = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, lowered.root))
+			profLines += fp.dynarray.size(blk.related);
+		cast(void) fp.io.print(fp.io.Console.error, "[PROF] nativeSlot #", profSlots, " irLines=", profLines, " emitTot=", profEmitNs / 1_000_000, "ms placeTot=", profPlaceNs / 1_000_000, "ms\n");
+	}
+	return placedOk;
+}
+
+private bool isDirectUserCall(ref const doir.core.lowering.LoweredFunction lowered, ecrs.registry.EntityId statement) {
+	foreach (ref item; fp.dynarray.slice(lowered.callees))
+		if (item.callSite == statement) return true;
+	return false;
+}
+
+private bool isNativeSupportedLowered(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered) {
+	if (lowered.isRuntimeVariadic) return false;
+	if (evaluation.targetPointerBits != 0 && evaluation.targetPointerBits != size_t.sizeof * 8)
+		return false;
+	auto store = evaluation.store;
+	if (doir.core.regalloc.isFrameBackedValueType(evaluation, doir.core.regalloc.loweredReturnTypeOf(*store, lowered)))
+		return false;
+	foreach (parameter; doir.core.regalloc.loweredParametersOf(*store, lowered)) {
+		if (const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter))
+			if (doir.core.regalloc.isFrameBackedValueType(evaluation, declared.type)) return false;
+	}
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, lowered.root);
+	if (block is null) return false;
+	foreach (statement; fp.dynarray.slice(block.related)) {
+		const callComp = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+		if (callComp is null) continue;
+		immutable callee = doir.core.types.through(*store, callComp.callee);
+		char[256] pathBuf;
+		const path = doir.core.folding.stdPath(evaluation, callee, pathBuf);
+		if (fp.string.startsWith(path, "variadic.") && path != "variadic.available") return false;
+		if (!doir.core.lowering.isIndirectCall(lowered, statement) && !isDirectUserCall(lowered, statement)) continue;
+		if (const retDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement))
+			if (doir.core.regalloc.isFrameBackedValueType(evaluation, retDecl.type)) return false;
+		if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement)) {
+			foreach (operand; fp.dynarray.slice(inputs.related))
+				if (const opDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operand))
+					if (doir.core.regalloc.isFrameBackedValueType(evaluation, opDecl.type)) return false;
+		}
+	}
+	return true;
 }
 
 private bool nativeCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, const(doir.core.regalloc.AllocationResult)* allocation, const(doir.core.regalloc.RegisterProfile)* profile, ref doir.core.jit.JitCompiledSlot output) @trusted {
 	auto runtime = cast(NativeJitRuntime*) raw;
 	if (runtime is null || allocation is null || profile is null || slot >= fp.dynarray.size(runtime.slots))
+		return false;
+	if (!isNativeSupportedLowered(evaluation, lowered))
 		return false;
 	// Exclude JIT compilation time from the comptime execution deadline (`IL-Steps`).
 	immutable compileStartNs = bc.thread.monotonicNanoseconds();
@@ -1969,6 +2032,9 @@ private bool nativeCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.
 	immutable symEntity = runtime.slots[slot].symbolEntity;
 	uint codeSize;
 	codeSize = 0;
+	immutable savedActiveTarget = evaluation.activeTarget;
+	evaluation.activeTarget = 0;
+	scope(exit) evaluation.activeTarget = savedActiveTarget;
 	if (!emitAndPlaceNativeSlot(*runtime, evaluation, symEntity, lowered, allocation, profile, hooks, placed, codeSize))
 		return false;
 
@@ -2114,6 +2180,12 @@ private void nativeResetSlot(void* raw, size_t slot) @trusted {
 		runtime.slotJumpTable[slot] = lazyThunkAddress(runtime.slab, slot);
 }
 
+private bool nativeStatementClobbers(void* raw, ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, ecrs.registry.EntityId statement, ref ulong[doir.core.regalloc.maskWordCount] outMask) @trusted {
+	auto runtime = cast(NativeJitRuntime*) raw;
+	if (runtime is null || runtime.targetRoot == ecrs.registry.invalidEntity) return false;
+	return doir.core.emit.resolveStatementEmitterClobbers(evaluation, lowered, runtime.targetRoot, statement, outMask);
+}
+
 private static immutable doir.core.jit.NativeEngine nativeX64Engine = doir.core.jit.NativeEngine(
 	"x64",
 	&nativeRegisterProfile,
@@ -2129,6 +2201,7 @@ private static immutable doir.core.jit.NativeEngine nativeX64Engine = doir.core.
 	&nativeLastTrapCode,
 	&nativeClearTrap,
 	&nativeResetSlot,
+	&nativeStatementClobbers,
 );
 
 
@@ -2203,28 +2276,28 @@ version(unittest) {
 	static if (supported) {
 		NativeTestWorld world;
 		openWorld(world,
-			"u64_ptr : type = compiler.pointer(std.numbers.u64)\n"
-			~ "fib : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tone_c : std.numbers.u64 = 1\n\ttwo_c : std.numbers.u64 = 2\n"
-			~ "\tone : std.numbers.u64 = std.comptime_to_runtime(one_c)\n\ttwo : std.numbers.u64 = std.comptime_to_runtime(two_c)\n"
+			"u64_ptr : type = compiler.pointer(std.u64)\n"
+			~ "fib : (n: std.u64) -> std.u64 = {\n"
+			~ "\tone_c : std.u64 = 1\n\ttwo_c : std.u64 = 2\n"
+			~ "\tone : std.u64 = std.comptime_to_runtime(one_c)\n\ttwo : std.u64 = std.comptime_to_runtime(two_c)\n"
 			~ "\tbase : std.u1 = std.integer.is_less_equal(n, one)\n"
 			~ "\tbase_b : block = {\n\t\t_ : _ = std.block_result(n)\n\t}\n"
 			~ "\trec_b : block = {\n"
-			~ "\t\tn1 : std.numbers.u64 = std.integer.subtract(n, one)\n\t\tn2 : std.numbers.u64 = std.integer.subtract(n, two)\n"
-			~ "\t\tf1 : std.numbers.u64 = fib(n1)\n\t\tf2 : std.numbers.u64 = fib(n2)\n"
-			~ "\t\tsum : std.numbers.u64 = std.integer.add(f1, f2)\n\t\t_ : _ = std.block_result(sum)\n\t}\n"
-			~ "\tout : std.numbers.u64 = std.if(base, base_b, rec_b)\n\t_ : _ = std.return(out)\n}\n"
-			~ "div_zero : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tq : std.numbers.u64 = std.integer.divide(a, b)\n\t_ : _ = std.return(q)\n}\n"
+			~ "\t\tn1 : std.u64 = std.integer.subtract(n, one)\n\t\tn2 : std.u64 = std.integer.subtract(n, two)\n"
+			~ "\t\tf1 : std.u64 = fib(n1)\n\t\tf2 : std.u64 = fib(n2)\n"
+			~ "\t\tsum : std.u64 = std.integer.add(f1, f2)\n\t\t_ : _ = std.block_result(sum)\n\t}\n"
+			~ "\tout : std.u64 = std.if(base, base_b, rec_b)\n\t_ : _ = std.return(out)\n}\n"
+			~ "div_zero : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+			~ "\tq : std.u64 = std.integer.divide(a, b)\n\t_ : _ = std.return(q)\n}\n"
 			~ "uaf : (sz: std.pointer_sized, al: std.pointer_sized) -> std.u8 = {\n"
-			~ "\tp : std.c_string = std.os.heap.allocate(sz, al)\n\t_ : void = std.os.heap.free(p)\n"
+			~ "\tp : std.null_terminated_string = std.os.heap.allocate(sz, al)\n\t_ : void = std.os.heap.free(p)\n"
 			~ "\tv : std.u8 = std.pointers.load(p)\n\t_ : _ = std.return(v)\n}\n"
-			~ "spin : () -> std.numbers.u64 = {\n"
+			~ "spin : () -> std.u64 = {\n"
 			~ "\tc : block = {\n\t\tt : std.u1 = 1\n\t\t_ : _ = std.block_result(t)\n\t}\n"
 			~ "\tb : block = {\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
-			~ "\t_ : void = std.while(c, b)\n\tz : std.numbers.u64 = 0\n\t_ : _ = std.return(z)\n}\n"
-			~ "n20 : std.numbers.u64 = 20\n"
-			~ "fib20 : std.numbers.u64 = fib(n20)\n");
+			~ "\t_ : void = std.while(c, b)\n\tz : std.u64 = 0\n\t_ : _ = std.return(z)\n}\n"
+			~ "n20 : std.u64 = 20\n"
+			~ "fib20 : std.u64 = fib(n20)\n");
 		scope(exit) closeWorld(world);
 
 		NativeJitContext context = NativeJitContext(&world.evaluation, world.targetRoot);
@@ -2318,25 +2391,25 @@ version(unittest) {
 
 		NativeTestWorld world;
 		openWorld(world,
-			"u64_ptr : type = compiler.pointer(std.numbers.u64)\n"
-			~ "host_mul_add : (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64) -> std.numbers.u64\n"
-			~ "host_scale : (v: std.numbers.f64, k: std.numbers.i64) -> std.numbers.f64\n"
-			~ "host_bounce : (x: std.numbers.u64) -> std.numbers.u64\n"
-			~ "double_it : (x: std.numbers.u64) -> std.numbers.u64 = {\n\tret : std.numbers.u64 = std.integer.add(x, x)\n\t_ : _ = std.return(ret)\n}\n"
-			~ "call_hosts : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tone : std.numbers.u64 = host_mul_add(a, b, a)\n"
-			~ "\ttwo : std.numbers.u64 = host_bounce(one)\n"
+			"u64_ptr : type = compiler.pointer(std.u64)\n"
+			~ "host_mul_add : (a: std.u64, b: std.u64, c: std.u64) -> std.u64\n"
+			~ "host_scale : (v: std.f64, k: std.i64) -> std.f64\n"
+			~ "host_bounce : (x: std.u64) -> std.u64\n"
+			~ "double_it : (x: std.u64) -> std.u64 = {\n\tret : std.u64 = std.integer.add(x, x)\n\t_ : _ = std.return(ret)\n}\n"
+			~ "call_hosts : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+			~ "\tone : std.u64 = host_mul_add(a, b, a)\n"
+			~ "\ttwo : std.u64 = host_bounce(one)\n"
 			~ "\t_ : _ = std.return(two)\n}\n"
-			~ "mix_float : (v: std.numbers.f64, k: std.numbers.i64) -> std.numbers.f64 = {\n"
-			~ "\ts : std.numbers.f64 = host_scale(v, k)\n"
+			~ "mix_float : (v: std.f64, k: std.i64) -> std.f64 = {\n"
+			~ "\ts : std.f64 = host_scale(v, k)\n"
 			~ "\t_ : _ = std.return(s)\n}\n"
-			~ "bump_ptr : (p: u64_ptr, delta: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\told : std.numbers.u64 = std.pointers.load(p)\n"
-			~ "\tnext : std.numbers.u64 = std.integer.add(old, delta)\n"
-			~ "\t_ : std.numbers.u64 = std.pointers.store(p, next)\n"
+			~ "bump_ptr : (p: u64_ptr, delta: std.u64) -> std.u64 = {\n"
+			~ "\told : std.u64 = std.pointers.load(p)\n"
+			~ "\tnext : std.u64 = std.integer.add(old, delta)\n"
+			~ "\t_ : std.u64 = std.pointers.store(p, next)\n"
 			~ "\t_ : _ = std.return(next)\n}\n"
-			~ "bad_div : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tq : std.numbers.u64 = std.integer.divide(a, b)\n\t_ : _ = std.return(q)\n}\n");
+			~ "bad_div : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+			~ "\tq : std.u64 = std.integer.divide(a, b)\n\t_ : _ = std.return(q)\n}\n");
 		scope(exit) closeWorld(world);
 		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(world.evaluation, world.program), "evaluates Core JIT runtime test program");
 
@@ -2394,49 +2467,49 @@ version(unittest) {
 	static if (supported) {
 		NativeTestWorld world;
 		openWorld(world,
-			"affine : (k: std.numbers.u64, b: std.numbers.u64, x: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tp : std.numbers.u64 = std.integer.multiply(k, x)\n\ts : std.numbers.u64 = std.integer.add(p, b)\n\t_ : _ = std.return(s)\n}\n"
-			~ "c3 : std.numbers.u64 = 3\nc7 : std.numbers.u64 = 7\n"
-			~ "unary_t : type = (x: std.numbers.u64) -> std.numbers.u64\n"
+			"affine : (k: std.u64, b: std.u64, x: std.u64) -> std.u64 = {\n"
+			~ "\tp : std.u64 = std.integer.multiply(k, x)\n\ts : std.u64 = std.integer.add(p, b)\n\t_ : _ = std.return(s)\n}\n"
+			~ "c3 : std.u64 = 3\nc7 : std.u64 = 7\n"
+			~ "unary_t : type = (x: std.u64) -> std.u64\n"
 			~ "unary_ptr : type = std.types.function_pointer(unary_t)\n"
 			~ "affine_bound : _ = std.functions.bind_arguments(affine, c3, c7)\n"
-			~ "even_sum : (n: std.numbers.u64, acc: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tc0 : std.numbers.u64 = 0\n\tc1 : std.numbers.u64 = 1\n\tz : std.numbers.u64 = std.comptime_to_runtime(c0)\n\to : std.numbers.u64 = std.comptime_to_runtime(c1)\n"
+			~ "even_sum : (n: std.u64, acc: std.u64) -> std.u64 = {\n"
+			~ "\tc0 : std.u64 = 0\n\tc1 : std.u64 = 1\n\tz : std.u64 = std.comptime_to_runtime(c0)\n\to : std.u64 = std.comptime_to_runtime(c1)\n"
 			~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
-			~ "\tgo_b : block = {\n\t\tn1 : std.numbers.u64 = std.integer.subtract(n, o)\n\t\ta1 : std.numbers.u64 = std.integer.add(acc, o)\n\t\t_ : _ = tail odd_sum(n1, a1)\n\t}\n"
+			~ "\tgo_b : block = {\n\t\tn1 : std.u64 = std.integer.subtract(n, o)\n\t\ta1 : std.u64 = std.integer.add(acc, o)\n\t\t_ : _ = tail odd_sum(n1, a1)\n\t}\n"
 			~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
-			~ "odd_sum : (n: std.numbers.u64, acc: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tc0 : std.numbers.u64 = 0\n\tc1 : std.numbers.u64 = 1\n\tc2 : std.numbers.u64 = 2\n"
-			~ "\tz : std.numbers.u64 = std.comptime_to_runtime(c0)\n\to : std.numbers.u64 = std.comptime_to_runtime(c1)\n\tt : std.numbers.u64 = std.comptime_to_runtime(c2)\n"
+			~ "odd_sum : (n: std.u64, acc: std.u64) -> std.u64 = {\n"
+			~ "\tc0 : std.u64 = 0\n\tc1 : std.u64 = 1\n\tc2 : std.u64 = 2\n"
+			~ "\tz : std.u64 = std.comptime_to_runtime(c0)\n\to : std.u64 = std.comptime_to_runtime(c1)\n\tt : std.u64 = std.comptime_to_runtime(c2)\n"
 			~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
-			~ "\tgo_b : block = {\n\t\tn1 : std.numbers.u64 = std.integer.subtract(n, o)\n\t\ta2 : std.numbers.u64 = std.integer.add(acc, t)\n\t\t_ : _ = tail even_sum(n1, a2)\n\t}\n"
+			~ "\tgo_b : block = {\n\t\tn1 : std.u64 = std.integer.subtract(n, o)\n\t\ta2 : std.u64 = std.integer.add(acc, t)\n\t\t_ : _ = tail even_sum(n1, a2)\n\t}\n"
 			~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
-			~ "hop_t : type = (n: std.numbers.u64, acc: std.numbers.u64, cur_raw: std.numbers.u64, next_raw: std.numbers.u64) -> std.numbers.u64\n"
+			~ "hop_t : type = (n: std.u64, acc: std.u64, cur_raw: std.u64, next_raw: std.u64) -> std.u64\n"
 			~ "hop_ptr : type = std.types.function_pointer(hop_t)\n"
 			~ "hop_a : hop_t = {\n"
-			~ "\tc0 : std.numbers.u64 = 0\n\tc1 : std.numbers.u64 = 1\n\tc3v : std.numbers.u64 = 3\n"
-			~ "\tz : std.numbers.u64 = std.comptime_to_runtime(c0)\n\to : std.numbers.u64 = std.comptime_to_runtime(c1)\n\tthree : std.numbers.u64 = std.comptime_to_runtime(c3v)\n"
+			~ "\tc0 : std.u64 = 0\n\tc1 : std.u64 = 1\n\tc3v : std.u64 = 3\n"
+			~ "\tz : std.u64 = std.comptime_to_runtime(c0)\n\to : std.u64 = std.comptime_to_runtime(c1)\n\tthree : std.u64 = std.comptime_to_runtime(c3v)\n"
 			~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
-			~ "\tgo_b : block = {\n\t\tn1 : std.numbers.u64 = std.integer.subtract(n, o)\n\t\ta3 : std.numbers.u64 = std.integer.add(acc, three)\n"
+			~ "\tgo_b : block = {\n\t\tn1 : std.u64 = std.integer.subtract(n, o)\n\t\ta3 : std.u64 = std.integer.add(acc, three)\n"
 			~ "\t\tcallee : hop_ptr = std.reinterpret_bits(next_raw)\n\t\t_ : _ = tail callee(n1, a3, next_raw, cur_raw)\n\t}\n"
 			~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
 			~ "hop_b : hop_t = {\n"
-			~ "\tc0 : std.numbers.u64 = 0\n\tc1 : std.numbers.u64 = 1\n\tc5v : std.numbers.u64 = 5\n"
-			~ "\tz : std.numbers.u64 = std.comptime_to_runtime(c0)\n\to : std.numbers.u64 = std.comptime_to_runtime(c1)\n\tfive : std.numbers.u64 = std.comptime_to_runtime(c5v)\n"
+			~ "\tc0 : std.u64 = 0\n\tc1 : std.u64 = 1\n\tc5v : std.u64 = 5\n"
+			~ "\tz : std.u64 = std.comptime_to_runtime(c0)\n\to : std.u64 = std.comptime_to_runtime(c1)\n\tfive : std.u64 = std.comptime_to_runtime(c5v)\n"
 			~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
-			~ "\tgo_b : block = {\n\t\tn1 : std.numbers.u64 = std.integer.subtract(n, o)\n\t\ta5 : std.numbers.u64 = std.integer.add(acc, five)\n"
+			~ "\tgo_b : block = {\n\t\tn1 : std.u64 = std.integer.subtract(n, o)\n\t\ta5 : std.u64 = std.integer.add(acc, five)\n"
 			~ "\t\tcallee : hop_ptr = std.reinterpret_bits(next_raw)\n\t\t_ : _ = tail callee(n1, a5, next_raw, cur_raw)\n\t}\n"
 			~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
-			~ "probe_fp_tail : (x: std.numbers.u64, steps: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tc0 : std.numbers.u64 = 0\n\tz : std.numbers.u64 = std.comptime_to_runtime(c0)\n"
+			~ "probe_fp_tail : (x: std.u64, steps: std.u64) -> std.u64 = {\n"
+			~ "\tc0 : std.u64 = 0\n\tz : std.u64 = std.comptime_to_runtime(c0)\n"
 			~ "\tfp_ct : unary_ptr = std.functions.address(affine_bound)\n\tfp_rt : unary_ptr = std.comptime_to_runtime(fp_ct)\n"
-			~ "\tb_val : std.numbers.u64 = fp_rt(x)\n"
-			~ "\td_val : std.numbers.u64 = even_sum(steps, z)\n"
+			~ "\tb_val : std.u64 = fp_rt(x)\n"
+			~ "\td_val : std.u64 = even_sum(steps, z)\n"
 			~ "\tha_ct : hop_ptr = std.functions.address(hop_a)\n\thb_ct : hop_ptr = std.functions.address(hop_b)\n"
 			~ "\tha_rt : hop_ptr = std.comptime_to_runtime(ha_ct)\n\thb_rt : hop_ptr = std.comptime_to_runtime(hb_ct)\n"
-			~ "\tha_raw : std.numbers.u64 = std.reinterpret_bits(ha_rt)\n\thb_raw : std.numbers.u64 = std.reinterpret_bits(hb_rt)\n"
-			~ "\ti_val : std.numbers.u64 = hop_a(steps, z, ha_raw, hb_raw)\n"
-			~ "\ts1 : std.numbers.u64 = std.integer.add(b_val, d_val)\n\ttotal : std.numbers.u64 = std.integer.add(s1, i_val)\n\t_ : _ = std.return(total)\n}\n");
+			~ "\tha_raw : std.u64 = std.reinterpret_bits(ha_rt)\n\thb_raw : std.u64 = std.reinterpret_bits(hb_rt)\n"
+			~ "\ti_val : std.u64 = hop_a(steps, z, ha_raw, hb_raw)\n"
+			~ "\ts1 : std.u64 = std.integer.add(b_val, d_val)\n\ttotal : std.u64 = std.integer.add(s1, i_val)\n\t_ : _ = std.return(total)\n}\n");
 		scope(exit) closeWorld(world);
 		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(world.evaluation, world.program), "evaluates native FP/tail test program");
 

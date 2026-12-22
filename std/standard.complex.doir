@@ -1,0 +1,490 @@
+// Standard ISO C11/C23 Annex G complex arithmetic (`std.complex.*`) over any `std.types.complex`-marked `{ re: F; im: F }` aggregate.
+// Pasted directly into `std` inside `standard.doir`, so every frontend (including Creek) and target backend shares Annex G `Inf`/`NaN`-safe `mul`, `div`, and `abs`.
+export complex : namespace = {
+	// Helper: `|v|` for any float `F`.
+	abs_f_t : type = (F: deduced type, v: F) -> F
+	_ : type = std.functions.always_inline(abs_f_t)
+	abs_f : abs_f_t = {
+		zero_c : F = 0.0
+		zero_r : F = std.comptime_to_runtime(zero_c)
+		neg : std.u1 = std.float.is_less(v, zero_r)
+		b_neg : block = {
+			r : F = std.float.negate(v)
+			_ : _ = std.block_result(r)
+		}
+		b_pos : block = { _ : _ = std.block_result(v) ; }
+		out : F = std.if(neg, b_neg, b_pos)
+		_ : _ = std.return(out)
+	}
+
+	// Helper: `copysign(mag, sign_src)` for positive magnitude `mag` (`>= 0`).
+	copysign_pos_t : type = (F: deduced type, mag: F, sign_src: F) -> F
+	_ : type = std.functions.always_inline(copysign_pos_t)
+	copysign_pos : copysign_pos_t = {
+		is_neg : std.u1 = std.float.is_negative(sign_src)
+		b_neg : block = {
+			r : F = std.float.negate(mag)
+			_ : _ = std.block_result(r)
+		}
+		b_pos : block = { _ : _ = std.block_result(mag) ; }
+		out : F = std.if(is_neg, b_neg, b_pos)
+		_ : _ = std.return(out)
+	}
+
+	// Helper: Annex G `Inf`/`NaN` component normalizer (`isinf(x) ? copysign(1, x) : copysign(0, x)`).
+	inf_unit_t : type = (F: deduced type, v: F) -> F
+	_ : type = std.functions.always_inline(inf_unit_t)
+	inf_unit : inf_unit_t = {
+		zero_c : F = 0.0
+		one_c : F = 1.0
+		zero_r : F = std.comptime_to_runtime(zero_c)
+		one_r : F = std.comptime_to_runtime(one_c)
+		is_inf : std.u1 = std.is_infinite(v)
+		b1 : block = { _ : _ = std.block_result(one_r) ; }
+		b0 : block = { _ : _ = std.block_result(zero_r) ; }
+		mag : F = std.if(is_inf, b1, b0)
+		out : F = copysign_pos(mag, v)
+		_ : _ = std.return(out)
+	}
+
+	// Helper: replaces `NaN` with `0.0` (preserving finite/infinite values) for Annex G recovery.
+	nan_to_zero_t : type = (F: deduced type, v: F) -> F
+	_ : type = std.functions.always_inline(nan_to_zero_t)
+	nan_to_zero : nan_to_zero_t = {
+		zero_c : F = 0.0
+		zero_r : F = std.comptime_to_runtime(zero_c)
+		is_n : std.u1 = std.is_not_a_number(v)
+		bz : block = { _ : _ = std.block_result(zero_r) ; }
+		bv : block = { _ : _ = std.block_result(v) ; }
+		out : F = std.if(is_n, bz, bv)
+		_ : _ = std.return(out)
+	}
+
+	// Helper: true when `v` is neither `Inf` nor `NaN`.
+	is_finite_t : type = (F: deduced type, v: F) -> std.u1
+	_ : type = std.functions.always_inline(is_finite_t)
+	is_finite : is_finite_t = {
+		inf : std.u1 = std.is_infinite(v)
+		nan : std.u1 = std.is_not_a_number(v)
+		bad : std.u1 = std.logical_or(inf, nan)
+		out : std.u1 = std.logical_not(bad)
+		_ : _ = std.return(out)
+	}
+
+	// Constructs a complex pair `Z` from its real and imaginary parts (`r + i*im`).
+	make_t : type = (Z: deduced type, F: deduced type, re_val: F, im_val: F) -> Z
+	_ : type = std.functions.always_inline(make_t)
+	export make : make_t = {
+		zero : std.pointer_sized = 0
+		one : std.pointer_sized = 1
+		f_re : std.meta.entity = std.types.field(Z, zero)
+		f_im : std.meta.entity = std.types.field(Z, one)
+		ZPtr : type = std.types.pointer(Z)
+		slot : ZPtr = std.stack.allocate(Z)
+		_ : F = std.pointers.store_field(slot, f_re, re_val)
+		_ : F = std.pointers.store_field(slot, f_im, im_val)
+		out : Z = std.pointers.load(slot)
+		_ : _ = std.return(out)
+	}
+
+	// Extracts the real part of complex value `z`.
+	part_t : type = (F: deduced type, Z: deduced type, z: Z) -> F
+	_ : type = std.functions.always_inline(part_t)
+	export real : part_t = {
+		zero : std.pointer_sized = 0
+		f_re : std.meta.entity = std.types.field(Z, zero)
+		ZPtr : type = std.types.pointer(Z)
+		slot : ZPtr = std.stack.allocate(Z)
+		_ : Z = std.pointers.store(slot, z)
+		out : F = std.pointers.load_field(slot, f_re)
+		_ : _ = std.return(out)
+	}
+
+	// Extracts the imaginary part of complex value `z`.
+	export imag : part_t = {
+		one : std.pointer_sized = 1
+		f_im : std.meta.entity = std.types.field(Z, one)
+		ZPtr : type = std.types.pointer(Z)
+		slot : ZPtr = std.stack.allocate(Z)
+		_ : Z = std.pointers.store(slot, z)
+		out : F = std.pointers.load_field(slot, f_im)
+		_ : _ = std.return(out)
+	}
+
+	// Returns the complex conjugate `re - i*im`.
+	unary_t : type = (Z: deduced type, z: Z) -> Z
+	_ : type = std.functions.always_inline(unary_t)
+	export conj : unary_t = {
+		zero : std.pointer_sized = 0
+		F : type = std.types.field_type(Z, zero)
+		r : F = real(z)
+		im : F = imag(z)
+		nim : F = std.float.negate(im)
+		out : Z = make(r, nim)
+		_ : _ = std.return(out)
+	}
+
+	// Returns `-z = (-re) + i*(-im)`.
+	export neg : unary_t = {
+		zero : std.pointer_sized = 0
+		F : type = std.types.field_type(Z, zero)
+		r : F = real(z)
+		im : F = imag(z)
+		nr : F = std.float.negate(r)
+		nim : F = std.float.negate(im)
+		out : Z = make(nr, nim)
+		_ : _ = std.return(out)
+	}
+
+	binary_t : type = (Z: deduced type, lhs: Z, rhs: Z) -> Z
+	_ : type = std.functions.always_inline(binary_t)
+
+	// Returns `lhs + rhs`.
+	export add : binary_t = {
+		zero : std.pointer_sized = 0
+		F : type = std.types.field_type(Z, zero)
+		a : F = real(lhs)
+		b : F = imag(lhs)
+		c : F = real(rhs)
+		d : F = imag(rhs)
+		rr : F = std.float.add(a, c)
+		ri : F = std.float.add(b, d)
+		out : Z = make(rr, ri)
+		_ : _ = std.return(out)
+	}
+
+	// Returns `lhs - rhs`.
+	export sub : binary_t = {
+		zero : std.pointer_sized = 0
+		F : type = std.types.field_type(Z, zero)
+		a : F = real(lhs)
+		b : F = imag(lhs)
+		c : F = real(rhs)
+		d : F = imag(rhs)
+		rr : F = std.float.subtract(a, c)
+		ri : F = std.float.subtract(b, d)
+		out : Z = make(rr, ri)
+		_ : _ = std.return(out)
+	}
+
+	// ISO C11/C23 Annex G §G.5.1 complex multiplication (`Inf`/`NaN`-safe).
+	export mul : binary_t = {
+		zero : std.pointer_sized = 0
+		F : type = std.types.field_type(Z, zero)
+		FPtr : type = std.types.pointer(F)
+		U1Ptr : type = std.types.pointer(std.u1)
+		a0 : F = real(lhs)
+		b0 : F = imag(lhs)
+		c0 : F = real(rhs)
+		d0 : F = imag(rhs)
+		ac : F = std.float.multiply(a0, c0)
+		bd : F = std.float.multiply(b0, d0)
+		ad : F = std.float.multiply(a0, d0)
+		bc : F = std.float.multiply(b0, c0)
+		x0 : F = std.float.subtract(ac, bd)
+		y0 : F = std.float.add(ad, bc)
+		x_nan : std.u1 = std.is_not_a_number(x0)
+		y_nan : std.u1 = std.is_not_a_number(y0)
+		both_nan : std.u1 = std.logical_and(x_nan, y_nan)
+		recover_b : block = {
+			a_s : FPtr = std.stack.allocate(F)
+			b_s : FPtr = std.stack.allocate(F)
+			c_s : FPtr = std.stack.allocate(F)
+			d_s : FPtr = std.stack.allocate(F)
+			rec_s : U1Ptr = std.stack.allocate(std.u1)
+			f_u1 : std.u1 = 0
+			t_u1 : std.u1 = 1
+			f_r : std.u1 = std.comptime_to_runtime(f_u1)
+			t_r : std.u1 = std.comptime_to_runtime(t_u1)
+			_ : F = std.pointers.store(a_s, a0)
+			_ : F = std.pointers.store(b_s, b0)
+			_ : F = std.pointers.store(c_s, c0)
+			_ : F = std.pointers.store(d_s, d0)
+			_ : std.u1 = std.pointers.store(rec_s, f_r)
+			a_inf : std.u1 = std.is_infinite(a0)
+			b_inf : std.u1 = std.is_infinite(b0)
+			ab_inf : std.u1 = std.logical_or(a_inf, b_inf)
+			skip_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			fix_ab : block = {
+				na : F = inf_unit(a0)
+				nb : F = inf_unit(b0)
+				nc : F = nan_to_zero(c0)
+				nd : F = nan_to_zero(d0)
+				_ : F = std.pointers.store(a_s, na)
+				_ : F = std.pointers.store(b_s, nb)
+				_ : F = std.pointers.store(c_s, nc)
+				_ : F = std.pointers.store(d_s, nd)
+				_ : std.u1 = std.pointers.store(rec_s, t_r)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(ab_inf, fix_ab, skip_b)
+			c_cur : F = std.pointers.load(c_s)
+			d_cur : F = std.pointers.load(d_s)
+			c_inf : std.u1 = std.is_infinite(c_cur)
+			d_inf : std.u1 = std.is_infinite(d_cur)
+			cd_inf : std.u1 = std.logical_or(c_inf, d_inf)
+			fix_cd : block = {
+				a_cur : F = std.pointers.load(a_s)
+				b_cur : F = std.pointers.load(b_s)
+				na : F = nan_to_zero(a_cur)
+				nb : F = nan_to_zero(b_cur)
+				nc : F = inf_unit(c_cur)
+				nd : F = inf_unit(d_cur)
+				_ : F = std.pointers.store(a_s, na)
+				_ : F = std.pointers.store(b_s, nb)
+				_ : F = std.pointers.store(c_s, nc)
+				_ : F = std.pointers.store(d_s, nd)
+				_ : std.u1 = std.pointers.store(rec_s, t_r)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(cd_inf, fix_cd, skip_b)
+			rec1 : std.u1 = std.pointers.load(rec_s)
+			not_rec1 : std.u1 = std.logical_not(rec1)
+			ac_i : std.u1 = std.is_infinite(ac)
+			bd_i : std.u1 = std.is_infinite(bd)
+			ad_i : std.u1 = std.is_infinite(ad)
+			bc_i : std.u1 = std.is_infinite(bc)
+			p0 : std.u1 = std.logical_or(ac_i, bd_i)
+			p1 : std.u1 = std.logical_or(ad_i, bc_i)
+			any_pi : std.u1 = std.logical_or(p0, p1)
+			need_ov : std.u1 = std.logical_and(not_rec1, any_pi)
+			fix_ov : block = {
+				a_cur : F = std.pointers.load(a_s)
+				b_cur : F = std.pointers.load(b_s)
+				c2 : F = std.pointers.load(c_s)
+				d2 : F = std.pointers.load(d_s)
+				na : F = nan_to_zero(a_cur)
+				nb : F = nan_to_zero(b_cur)
+				nc : F = nan_to_zero(c2)
+				nd : F = nan_to_zero(d2)
+				_ : F = std.pointers.store(a_s, na)
+				_ : F = std.pointers.store(b_s, nb)
+				_ : F = std.pointers.store(c_s, nc)
+				_ : F = std.pointers.store(d_s, nd)
+				_ : std.u1 = std.pointers.store(rec_s, t_r)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(need_ov, fix_ov, skip_b)
+			did_rec : std.u1 = std.pointers.load(rec_s)
+			emit_rec : block = {
+				fa : F = std.pointers.load(a_s)
+				fb : F = std.pointers.load(b_s)
+				fc : F = std.pointers.load(c_s)
+				fd : F = std.pointers.load(d_s)
+				inf_c : F = std.numbers.infinity(F)
+				inf_r : F = std.comptime_to_runtime(inf_c)
+				r1 : F = std.float.multiply(fa, fc)
+				r2 : F = std.float.multiply(fb, fd)
+				i1 : F = std.float.multiply(fa, fd)
+				i2 : F = std.float.multiply(fb, fc)
+				rd : F = std.float.subtract(r1, r2)
+				id : F = std.float.add(i1, i2)
+				rx : F = std.float.multiply(inf_r, rd)
+				ry : F = std.float.multiply(inf_r, id)
+				z_out : Z = make(rx, ry)
+				_ : _ = std.block_result(z_out)
+			}
+			keep_nan : block = {
+				z_out : Z = make(x0, y0)
+				_ : _ = std.block_result(z_out)
+			}
+			res : Z = std.if(did_rec, emit_rec, keep_nan)
+			_ : _ = std.block_result(res)
+		}
+		fast_b : block = {
+			z_out : Z = make(x0, y0)
+			_ : _ = std.block_result(z_out)
+		}
+		out : Z = std.if(both_nan, recover_b, fast_b)
+		_ : _ = std.return(out)
+	}
+
+	// ISO C11/C23 Annex G §G.5.1 complex division (Smith's scaling formula + `Inf`/`0`/`NaN` recovery).
+	export div : binary_t = {
+		zero : std.pointer_sized = 0
+		F : type = std.types.field_type(Z, zero)
+		zero_c : F = 0.0
+		zero_r : F = std.comptime_to_runtime(zero_c)
+		inf_c : F = std.numbers.infinity(F)
+		inf_r : F = std.comptime_to_runtime(inf_c)
+		a : F = real(lhs)
+		b : F = imag(lhs)
+		c : F = real(rhs)
+		d : F = imag(rhs)
+		ac_abs : F = abs_f(c)
+		ad_abs : F = abs_f(d)
+		c_ge_d : std.u1 = std.float.is_greater_equal(ac_abs, ad_abs)
+		smith_c : block = {
+			ratio : F = std.float.divide(d, c)
+			dr : F = std.float.multiply(d, ratio)
+			denom : F = std.float.add(c, dr)
+			br : F = std.float.multiply(b, ratio)
+			ar : F = std.float.multiply(a, ratio)
+			num_r : F = std.float.add(a, br)
+			num_i : F = std.float.subtract(b, ar)
+			rx : F = std.float.divide(num_r, denom)
+			ry : F = std.float.divide(num_i, denom)
+			z_s : Z = make(rx, ry)
+			_ : _ = std.block_result(z_s)
+		}
+		smith_d : block = {
+			ratio : F = std.float.divide(c, d)
+			cr : F = std.float.multiply(c, ratio)
+			denom : F = std.float.add(d, cr)
+			ar : F = std.float.multiply(a, ratio)
+			br : F = std.float.multiply(b, ratio)
+			num_r : F = std.float.add(ar, b)
+			num_i : F = std.float.subtract(br, a)
+			rx : F = std.float.divide(num_r, denom)
+			ry : F = std.float.divide(num_i, denom)
+			z_s : Z = make(rx, ry)
+			_ : _ = std.block_result(z_s)
+		}
+		z0 : Z = std.if(c_ge_d, smith_c, smith_d)
+		x0 : F = real(z0)
+		y0 : F = imag(z0)
+		x_nan : std.u1 = std.is_not_a_number(x0)
+		y_nan : std.u1 = std.is_not_a_number(y0)
+		both_nan : std.u1 = std.logical_and(x_nan, y_nan)
+		recover_b : block = {
+			c_z : std.u1 = std.float.is_equal(c, zero_r)
+			d_z : std.u1 = std.float.is_equal(d, zero_r)
+			denom_z : std.u1 = std.logical_and(c_z, d_z)
+			a_nan : std.u1 = std.is_not_a_number(a)
+			b_nan : std.u1 = std.is_not_a_number(b)
+			ab_both_nan : std.u1 = std.logical_and(a_nan, b_nan)
+			ab_not_both_nan : std.u1 = std.logical_not(ab_both_nan)
+			case1 : std.u1 = std.logical_and(denom_z, ab_not_both_nan)
+			b_case1 : block = {
+				sc : F = copysign_pos(inf_r, c)
+				rx : F = std.float.multiply(sc, a)
+				ry : F = std.float.multiply(sc, b)
+				z1 : Z = make(rx, ry)
+				_ : _ = std.block_result(z1)
+			}
+			b_other : block = {
+				a_inf : std.u1 = std.is_infinite(a)
+				b_inf : std.u1 = std.is_infinite(b)
+				ab_inf : std.u1 = std.logical_or(a_inf, b_inf)
+				c_fin : std.u1 = is_finite(c)
+				d_fin : std.u1 = is_finite(d)
+				cd_fin : std.u1 = std.logical_and(c_fin, d_fin)
+				case2 : std.u1 = std.logical_and(ab_inf, cd_fin)
+				b_case2 : block = {
+					ua : F = inf_unit(a)
+					ub : F = inf_unit(b)
+					p1 : F = std.float.multiply(ua, c)
+					p2 : F = std.float.multiply(ub, d)
+					q1 : F = std.float.multiply(ub, c)
+					q2 : F = std.float.multiply(ua, d)
+					sr : F = std.float.add(p1, p2)
+					si : F = std.float.subtract(q1, q2)
+					rx : F = std.float.multiply(inf_r, sr)
+					ry : F = std.float.multiply(inf_r, si)
+					z2 : Z = make(rx, ry)
+					_ : _ = std.block_result(z2)
+				}
+				b_case3_chk : block = {
+					c_inf : std.u1 = std.is_infinite(c)
+					d_inf : std.u1 = std.is_infinite(d)
+					cd_inf : std.u1 = std.logical_or(c_inf, d_inf)
+					a_fin : std.u1 = is_finite(a)
+					b_fin : std.u1 = is_finite(b)
+					ab_fin : std.u1 = std.logical_and(a_fin, b_fin)
+					case3 : std.u1 = std.logical_and(cd_inf, ab_fin)
+					b_case3 : block = {
+						uc : F = inf_unit(c)
+						ud : F = inf_unit(d)
+						p1 : F = std.float.multiply(a, uc)
+						p2 : F = std.float.multiply(b, ud)
+						q1 : F = std.float.multiply(b, uc)
+						q2 : F = std.float.multiply(a, ud)
+						sr : F = std.float.add(p1, p2)
+						si : F = std.float.subtract(q1, q2)
+						rx : F = std.float.multiply(zero_r, sr)
+						ry : F = std.float.multiply(zero_r, si)
+						z3 : Z = make(rx, ry)
+						_ : _ = std.block_result(z3)
+					}
+					b_keep : block = { _ : _ = std.block_result(z0) ; }
+					r3 : Z = std.if(case3, b_case3, b_keep)
+					_ : _ = std.block_result(r3)
+				}
+				r2 : Z = std.if(case2, b_case2, b_case3_chk)
+				_ : _ = std.block_result(r2)
+			}
+			res : Z = std.if(case1, b_case1, b_other)
+			_ : _ = std.block_result(res)
+		}
+		fast_b : block = { _ : _ = std.block_result(z0) ; }
+		out : Z = std.if(both_nan, recover_b, fast_b)
+		_ : _ = std.return(out)
+	}
+
+	// Overflow-safe complex magnitude `|z| = hypot(re, im)` with IEEE-754 / Annex F `Inf` precedence over `NaN`.
+	abs_t : type = (F: deduced type, Z: deduced type, z: Z) -> F
+	_ : type = std.functions.always_inline(abs_t)
+	export abs : abs_t = {
+		zero_c : F = 0.0
+		one_c : F = 1.0
+		inf_c : F = std.numbers.infinity(F)
+		zero_r : F = std.comptime_to_runtime(zero_c)
+		one_r : F = std.comptime_to_runtime(one_c)
+		inf_r : F = std.comptime_to_runtime(inf_c)
+		r : F = real(z)
+		im : F = imag(z)
+		r_inf : std.u1 = std.is_infinite(r)
+		i_inf : std.u1 = std.is_infinite(im)
+		any_inf : std.u1 = std.logical_or(r_inf, i_inf)
+		inf_b : block = { _ : _ = std.block_result(inf_r) ; }
+		fin_b : block = {
+			ar : F = abs_f(r)
+			ai : F = abs_f(im)
+			r_ge : std.u1 = std.float.is_greater_equal(ar, ai)
+			b_ar : block = { _ : _ = std.block_result(ar) ; }
+			b_ai : block = { _ : _ = std.block_result(ai) ; }
+			hi : F = std.if(r_ge, b_ar, b_ai)
+			lo : F = std.if(r_ge, b_ai, b_ar)
+			hi_z : std.u1 = std.float.is_equal(hi, zero_r)
+			z_b : block = { _ : _ = std.block_result(zero_r) ; }
+			nz_b : block = {
+				q : F = std.float.divide(lo, hi)
+				q2 : F = std.float.multiply(q, q)
+				s : F = std.float.add(one_r, q2)
+				rt : F = std.square_root(s)
+				mag : F = std.float.multiply(hi, rt)
+				_ : _ = std.block_result(mag)
+			}
+			res : F = std.if(hi_z, z_b, nz_b)
+			_ : _ = std.block_result(res)
+		}
+		out : F = std.if(any_inf, inf_b, fin_b)
+		_ : _ = std.return(out)
+	}
+
+	cmp_t : type = (Z: deduced type, lhs: Z, rhs: Z) -> std.u1
+	_ : type = std.functions.always_inline(cmp_t)
+
+	// Returns `1` when both real and imaginary parts are equal.
+	export eq : cmp_t = {
+		zero : std.pointer_sized = 0
+		F : type = std.types.field_type(Z, zero)
+		a : F = real(lhs)
+		b : F = imag(lhs)
+		c : F = real(rhs)
+		d : F = imag(rhs)
+		er : std.u1 = std.float.is_equal(a, c)
+		ei : std.u1 = std.float.is_equal(b, d)
+		out : std.u1 = std.logical_and(er, ei)
+		_ : _ = std.return(out)
+	}
+
+	// Returns `1` when either real or imaginary part differs.
+	ne_t : type = (Z: deduced type, lhs: Z, rhs: Z) -> std.u1
+	_ : type = std.functions.always_inline(ne_t)
+	export ne : ne_t = {
+		same : std.u1 = eq(lhs, rhs)
+		out : std.u1 = std.logical_not(same)
+		_ : _ = std.return(out)
+	}
+}

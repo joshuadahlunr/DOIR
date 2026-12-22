@@ -7,5 +7,5 @@ b_field : std.meta.entity = std.meta.entity_of(record.b)
 offset : std.pointer_sized = std.types.field_offset_bits(record, b_field)
 eight : std.pointer_sized = 8
 packed_offset : std.u1 = std.is_equal(offset, eight)
-message : std.c_string = "S-Field: b starts at bit 64, so this assertion fails"
+message : std.null_terminated_string = "S-Field: b starts at bit 64, so this assertion fails"
 _ : void = std.diagnostics.assert(packed_offset, message)

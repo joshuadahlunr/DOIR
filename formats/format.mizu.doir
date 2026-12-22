@@ -91,12 +91,12 @@ mizu_reloc : namespace = {
 		w1 : compiler.pointer_sized = std.numbers.widen(b1)
 		w2 : compiler.pointer_sized = std.numbers.widen(b2)
 		w3 : compiler.pointer_sized = std.numbers.widen(b3)
-		s1 : compiler.pointer_sized = std.shift_left(w1, %8)
-		s2 : compiler.pointer_sized = std.shift_left(w2, %16)
-		s3 : compiler.pointer_sized = std.shift_left(w3, %24)
-		a01 : compiler.pointer_sized = std.bitwise_or(w0, s1)
-		a23 : compiler.pointer_sized = std.bitwise_or(s2, s3)
-		lbl : compiler.pointer_sized = std.bitwise_or(a01, a23)
+		s1 : compiler.pointer_sized = std.integer.shift_left(w1, %8)
+		s2 : compiler.pointer_sized = std.integer.shift_left(w2, %16)
+		s3 : compiler.pointer_sized = std.integer.shift_left(w3, %24)
+		a01 : compiler.pointer_sized = std.integer.bitwise_or(w0, s1)
+		a23 : compiler.pointer_sized = std.integer.bitwise_or(s2, s3)
+		lbl : compiler.pointer_sized = std.integer.bitwise_or(a01, a23)
 		_ : _ = std.return(lbl)
 	}
 
@@ -212,8 +212,8 @@ export compiler_impl : namespace = {
 		tbss_align : compiler.pointer_sized = std.if(has_tbss, tbss_al_y, tbss_al_n)
 		tbss_mask : compiler.pointer_sized = std.integer.subtract(tbss_align, %1)
 		tdata_plus : compiler.pointer_sized = std.integer.add(tdata_sz, tbss_mask)
-		inv_mask : compiler.pointer_sized = std.bitwise_not(tbss_mask)
-		tdata_aligned : compiler.pointer_sized = std.bitwise_and(tdata_plus, inv_mask)
+		inv_mask : compiler.pointer_sized = std.integer.bitwise_not(tbss_mask)
+		tdata_aligned : compiler.pointer_sized = std.integer.bitwise_and(tdata_plus, inv_mask)
 		tls_total_sz : compiler.pointer_sized = std.integer.add(tdata_aligned, tbss_sz)
 		seg_sum : compiler.pointer_sized = std.integer.add(static_sz, tls_total_sz)
 		has_segments : machine.u1 = std.integer.is_greater(seg_sum, %0)
@@ -248,7 +248,19 @@ export compiler_impl : namespace = {
 		}
 		_ : void = std.if(has_segments, emit_segmented, emit_legacy)
 
-		_ : compiler.section = compiler.emit_artifact(file, output_path)
+		ovr_path : compiler.byte_pointer = compiler.build.output_path()
+		scr_name : compiler.byte_pointer = "mizu_path_probe"
+		scr : compiler.section = compiler.sections.make(scr_name, %0, %1)
+		_ : compiler.byte = compiler.emit_bytes(scr, ovr_path)
+		ovr_len : compiler.pointer_sized = compiler.sections.size(scr)
+		has_ovr : machine.u1 = std.integer.is_greater(ovr_len, %0)
+		emit_ovr : block = {
+			_ : compiler.section = compiler.emit_artifact(file, ovr_path)
+		}
+		emit_def : block = {
+			_ : compiler.section = compiler.emit_artifact(file, output_path)
+		}
+		_ : void = std.if(has_ovr, emit_ovr, emit_def)
 		_ : _ = std.return(%1)
 	}
 }

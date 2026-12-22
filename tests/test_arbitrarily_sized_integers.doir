@@ -1,0 +1,704 @@
+// Multi-target and comptime test suite for `std.arbitrarily_sized_integers` and `std.*` dispatchers.
+// Runs identically at comptime (`jit` and `mizu`) and at runtime on `x86_64`, `x86_32` (32-bit limbs), `mizu`, and `c11`.
+
+u1_bi_w : std.pointer_sized = 1
+u7_bi_w : std.pointer_sized = 7
+i17_bi_w : std.pointer_sized = 17
+u32_bi_w : std.pointer_sized = 32
+u65_bi_w : std.pointer_sized = 65
+u66_bi_w : std.pointer_sized = 66
+i128_bi_w : std.pointer_sized = 128
+i129_bi_w : std.pointer_sized = 129
+u256_bi_w : std.pointer_sized = 256
+
+u1_bi : type = std.arbitrarily_sized_integers.integer(u1_bi_w, std.false)
+u7_bi : type = std.arbitrarily_sized_integers.integer(u7_bi_w, std.false)
+i17_bi : type = std.arbitrarily_sized_integers.integer(i17_bi_w, std.true)
+u32_bi : type = std.arbitrarily_sized_integers.integer(u32_bi_w, std.false)
+u65_bi : type = std.arbitrarily_sized_integers.integer(u65_bi_w, std.false)
+u66_bi : type = std.arbitrarily_sized_integers.integer(u66_bi_w, std.false)
+i65_bi : type = std.arbitrarily_sized_integers.integer(u65_bi_w, std.true)
+i128_bi : type = std.types.arbitrarily_sized_integer(i128_bi_w, std.true)
+u128_bi : type = std.types.arbitrarily_sized_integer(i128_bi_w, std.false)
+i129_bi : type = std.arbitrarily_sized_integers.integer(i129_bi_w, std.true)
+u256_bi : type = std.arbitrarily_sized_integers.integer(u256_bi_w, std.false)
+
+// Memoized type identity (`TF-Memo`) and distinctness (`M-Distinct`).
+i17_bi_again : type = std.arbitrarily_sized_integers.integer(i17_bi_w, std.true)
+u65_bi_again : type = std.arbitrarily_sized_integers.integer(u65_bi_w, std.false)
+i128_bi_again : type = std.arbitrarily_sized_integers.integer(i128_bi_w, std.true)
+
+ct_same_i17 : std.u1 = std.types.is_same_type(i17_bi, i17_bi_again)
+ct_same_u65 : std.u1 = std.types.is_same_type(u65_bi, u65_bi_again)
+ct_same_i128 : std.u1 = std.types.is_same_type(i128_bi, i128_bi_again)
+ct_eq_u32 : std.u1 = std.types.is_same_type(u32_bi, std.u32)
+ct_diff_u32 : std.u1 = std.logical_not(ct_eq_u32)
+ct_eq_u7 : std.u1 = std.types.is_same_type(u7_bi, std.u8)
+ct_diff_u7 : std.u1 = std.logical_not(ct_eq_u7)
+ct_eq_w65_66 : std.u1 = std.types.is_same_type(u65_bi, u66_bi)
+ct_diff_w65_66 : std.u1 = std.logical_not(ct_eq_w65_66)
+ct_eq_sign65 : std.u1 = std.types.is_same_type(u65_bi, i65_bi)
+ct_diff_sign65 : std.u1 = std.logical_not(ct_eq_sign65)
+ct_eq_sign128 : std.u1 = std.types.is_same_type(i128_bi, u128_bi)
+ct_diff_sign128 : std.u1 = std.logical_not(ct_eq_sign128)
+
+// Type and numeric trait queries (`std.types`, `std.numbers`).
+ct_is_asi_u7 : std.u1 = std.types.is_arbitrarily_sized_integer(u7_bi)
+ct_is_asi_i128 : std.u1 = std.types.is_arbitrarily_sized_integer(i128_bi)
+ct_asi_u32 : std.u1 = std.types.is_arbitrarily_sized_integer(std.u32)
+ct_not_asi_u32 : std.u1 = std.logical_not(ct_asi_u32)
+ct_is_int_u7 : std.u1 = std.numbers.is_integer(u7_bi)
+ct_is_int_i128 : std.u1 = std.numbers.is_integer(i128_bi)
+ct_sgn_i17 : std.u1 = std.numbers.is_signed(i17_bi)
+ct_usgn_u7 : std.u1 = std.numbers.is_unsigned(u7_bi)
+ct_sgn_i128 : std.u1 = std.numbers.is_signed(i128_bi)
+ct_usgn_u65 : std.u1 = std.numbers.is_unsigned(u65_bi)
+ct_bes_u7 : std.pointer_sized = std.numbers.bits_excluding_sign(u7_bi)
+ct_bes_i17 : std.pointer_sized = std.numbers.bits_excluding_sign(i17_bi)
+ct_bes_i128 : std.pointer_sized = std.numbers.bits_excluding_sign(i128_bi)
+ct_bes_u65 : std.pointer_sized = std.numbers.bits_excluding_sign(u65_bi)
+
+c7_p : std.pointer_sized = 7
+c16_p : std.pointer_sized = 16
+c127_p : std.pointer_sized = 127
+c65_p : std.pointer_sized = 65
+ct_bes_ok1 : std.u1 = std.integer.is_equal(ct_bes_u7, c7_p)
+ct_bes_ok2 : std.u1 = std.integer.is_equal(ct_bes_i17, c16_p)
+ct_bes_ok3 : std.u1 = std.integer.is_equal(ct_bes_i128, c127_p)
+ct_bes_ok4 : std.u1 = std.integer.is_equal(ct_bes_u65, c65_p)
+
+// Target-adaptive limb layout check: `limb_count(u65_bi) * limb_bits == size_bits(u65_bi)`.
+ct_lc_u65 : std.pointer_sized = std.arbitrarily_sized_integers.limb_count(u65_bi)
+ct_sb_u65 : std.pointer_sized = std.types.size_bits(u65_bi)
+ct_lb : std.pointer_sized = std.arbitrarily_sized_integers.limb_bits
+ct_exp_sb_u65 : std.pointer_sized = std.integer.multiply(ct_lc_u65, ct_lb)
+ct_layout_ok : std.u1 = std.integer.is_equal(ct_sb_u65, ct_exp_sb_u65)
+
+// Pure comptime narrow arithmetic folding check.
+ct_u7_100_raw : std.u32 = 100
+ct_u7_50_raw : std.u32 = 50
+ct_u7_22_raw : std.u32 = 22
+ct_u7_100 : u7_bi = std.arbitrarily_sized_integers.from_integer(ct_u7_100_raw)
+ct_u7_50 : u7_bi = std.arbitrarily_sized_integers.from_integer(ct_u7_50_raw)
+ct_u7_22 : u7_bi = std.arbitrarily_sized_integers.from_integer(ct_u7_22_raw)
+ct_u7_sum : u7_bi = std.add(ct_u7_100, ct_u7_50)
+ct_u7_fold_ok : std.u1 = std.is_equal(ct_u7_sum, ct_u7_22)
+
+ct_min_i17 : i17_bi = std.numbers.min_value(i17_bi)
+ct_max_i17 : i17_bi = std.numbers.max_value(i17_bi)
+ct_min_i17_i32 : std.i32 = std.arbitrarily_sized_integers.to_integer(ct_min_i17)
+ct_max_i17_i32 : std.i32 = std.arbitrarily_sized_integers.to_integer(ct_max_i17)
+ct_exp_min_i17 : std.i32 = -65536
+ct_exp_max_i17 : std.i32 = 65535
+ct_lim_ok1 : std.u1 = std.integer.is_equal(ct_min_i17_i32, ct_exp_min_i17)
+ct_lim_ok2 : std.u1 = std.integer.is_equal(ct_max_i17_i32, ct_exp_max_i17)
+
+ct_max_u7 : u7_bi = std.numbers.max_value(u7_bi)
+ct_max_u7_u32 : std.u32 = std.arbitrarily_sized_integers.to_integer(ct_max_u7)
+ct_exp_max_u7 : std.u32 = 127
+ct_lim_ok3 : std.u1 = std.integer.is_equal(ct_max_u7_u32, ct_exp_max_u7)
+
+ct_a1 : std.u1 = std.logical_and(ct_same_i17, ct_same_u65)
+ct_a2 : std.u1 = std.logical_and(ct_same_i128, ct_diff_u32)
+ct_a3 : std.u1 = std.logical_and(ct_diff_u7, ct_diff_w65_66)
+ct_a4 : std.u1 = std.logical_and(ct_diff_sign65, ct_diff_sign128)
+ct_a5 : std.u1 = std.logical_and(ct_is_asi_u7, ct_is_asi_i128)
+ct_a6 : std.u1 = std.logical_and(ct_not_asi_u32, ct_is_int_u7)
+ct_a7 : std.u1 = std.logical_and(ct_is_int_i128, ct_sgn_i17)
+ct_a8 : std.u1 = std.logical_and(ct_usgn_u7, ct_sgn_i128)
+ct_a9 : std.u1 = std.logical_and(ct_usgn_u65, ct_bes_ok1)
+ct_a10 : std.u1 = std.logical_and(ct_bes_ok2, ct_bes_ok3)
+ct_a11 : std.u1 = std.logical_and(ct_bes_ok4, ct_layout_ok)
+ct_a12 : std.u1 = std.logical_and(ct_u7_fold_ok, ct_lim_ok1)
+ct_a13 : std.u1 = std.logical_and(ct_lim_ok2, ct_lim_ok3)
+ct_b1 : std.u1 = std.logical_and(ct_a1, ct_a2)
+ct_b2 : std.u1 = std.logical_and(ct_a3, ct_a4)
+ct_b3 : std.u1 = std.logical_and(ct_a5, ct_a6)
+ct_b4 : std.u1 = std.logical_and(ct_a7, ct_a8)
+ct_b5 : std.u1 = std.logical_and(ct_a9, ct_a10)
+ct_b6 : std.u1 = std.logical_and(ct_a11, ct_a12)
+ct_c1 : std.u1 = std.logical_and(ct_b1, ct_b2)
+ct_c2 : std.u1 = std.logical_and(ct_b3, ct_b4)
+ct_c3 : std.u1 = std.logical_and(ct_b5, ct_b6)
+ct_d1 : std.u1 = std.logical_and(ct_c1, ct_c2)
+ct_d2 : std.u1 = std.logical_and(ct_c3, ct_a13)
+ct_all_ok : std.u1 = std.logical_and(ct_d1, ct_d2)
+ct_msg : std.null_terminated_string = "arbitrarily_sized_integers comptime traits/folding failed"
+_ : void = std.diagnostics.assert(ct_all_ok, ct_msg)
+
+u32_ptr : type = std.types.pointer(std.u32)
+
+// Records the first failing check index into `fail_slot`.
+record_fail_t : type = (fail_slot: u32_ptr, ok: std.u1, code: std.u32) -> void
+_ : type = std.functions.never_inline(record_fail_t)
+record_fail : record_fail_t = {
+	pass_b : block = { _ : _ = std.block_result(std.nothing) ; }
+	fail_b : block = {
+		cur : std.u32 = std.pointers.load(fail_slot)
+		z_c : std.u32 = 0
+		z : std.u32 = std.comptime_to_runtime_if_needed(z_c)
+		unset : std.u1 = std.integer.is_equal(cur, z)
+		set_b : block = {
+			_ : std.u32 = std.pointers.store(fail_slot, code)
+			_ : _ = std.block_result(std.nothing)
+		}
+		keep_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(unset, set_b, keep_b)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(ok, pass_b, fail_b)
+	_ : _ = std.return(std.nothing)
+}
+
+suite_section_t : type = (fail_slot: u32_ptr, seed: std.u32) -> void
+_ : type = std.functions.never_inline(suite_section_t)
+
+// Section 1: narrow unsigned `u7_bi` wrapping arithmetic, bitwise, shift, compare, min/max, and sign checks.
+run_narrow_u7 : suite_section_t = {
+	c100 : std.u32 = 100
+	c50 : std.u32 = 50
+	c22 : std.u32 = 22
+	c10 : std.u32 = 10
+	c20 : std.u32 = 20
+	c118 : std.u32 = 118
+	c25 : std.u32 = 25
+	c11 : std.u32 = 11
+	c19 : std.u32 = 19
+	c7 : std.u32 = 7
+	c14 : std.u32 = 14
+	c2 : std.u32 = 2
+	c1 : std.u32 = 1
+	c127 : std.u32 = 127
+	c6 : std.u32 = 6
+	c64 : std.u32 = 64
+	k1_c : std.u32 = 1
+	k2_c : std.u32 = 2
+	k3_c : std.u32 = 3
+	k4_c : std.u32 = 4
+	k5_c : std.u32 = 5
+	k6_c : std.u32 = 6
+	k7_c : std.u32 = 7
+
+	r100 : std.u32 = std.comptime_to_runtime_if_needed(c100)
+	r50 : std.u32 = std.comptime_to_runtime_if_needed(c50)
+	r22 : std.u32 = std.comptime_to_runtime_if_needed(c22)
+	r10 : std.u32 = std.comptime_to_runtime_if_needed(c10)
+	r20 : std.u32 = std.comptime_to_runtime_if_needed(c20)
+	r118 : std.u32 = std.comptime_to_runtime_if_needed(c118)
+	r25 : std.u32 = std.comptime_to_runtime_if_needed(c25)
+	r11 : std.u32 = std.comptime_to_runtime_if_needed(c11)
+	r19 : std.u32 = std.comptime_to_runtime_if_needed(c19)
+	r7 : std.u32 = std.comptime_to_runtime_if_needed(c7)
+	r14 : std.u32 = std.comptime_to_runtime_if_needed(c14)
+	r2 : std.u32 = std.comptime_to_runtime_if_needed(c2)
+	r1 : std.u32 = std.comptime_to_runtime_if_needed(c1)
+	r127 : std.u32 = std.comptime_to_runtime_if_needed(c127)
+	r6 : std.u32 = std.comptime_to_runtime_if_needed(c6)
+	r64 : std.u32 = std.comptime_to_runtime_if_needed(c64)
+	k1 : std.u32 = std.comptime_to_runtime_if_needed(k1_c)
+	k2 : std.u32 = std.comptime_to_runtime_if_needed(k2_c)
+	k3 : std.u32 = std.comptime_to_runtime_if_needed(k3_c)
+	k4 : std.u32 = std.comptime_to_runtime_if_needed(k4_c)
+	k5 : std.u32 = std.comptime_to_runtime_if_needed(k5_c)
+	k6 : std.u32 = std.comptime_to_runtime_if_needed(k6_c)
+	k7 : std.u32 = std.comptime_to_runtime_if_needed(k7_c)
+
+	u7_100 : u7_bi = std.arbitrarily_sized_integers.from_integer(r100)
+	u7_50 : u7_bi = std.arbitrarily_sized_integers.from_integer(r50)
+	u7_22 : u7_bi = std.arbitrarily_sized_integers.from_integer(r22)
+	u7_10 : u7_bi = std.arbitrarily_sized_integers.from_integer(r10)
+	u7_20 : u7_bi = std.arbitrarily_sized_integers.from_integer(r20)
+	u7_118 : u7_bi = std.arbitrarily_sized_integers.from_integer(r118)
+	u7_25 : u7_bi = std.arbitrarily_sized_integers.from_integer(r25)
+	u7_11 : u7_bi = std.arbitrarily_sized_integers.from_integer(r11)
+	u7_19 : u7_bi = std.arbitrarily_sized_integers.from_integer(r19)
+	u7_7 : u7_bi = std.arbitrarily_sized_integers.from_integer(r7)
+	u7_14 : u7_bi = std.arbitrarily_sized_integers.from_integer(r14)
+	u7_2 : u7_bi = std.arbitrarily_sized_integers.from_integer(r2)
+	u7_1 : u7_bi = std.arbitrarily_sized_integers.from_integer(r1)
+	u7_0 : u7_bi = std.arbitrarily_sized_integers.from_integer(seed)
+	u7_127 : u7_bi = std.arbitrarily_sized_integers.from_integer(r127)
+	u7_6 : u7_bi = std.arbitrarily_sized_integers.from_integer(r6)
+	u7_64 : u7_bi = std.arbitrarily_sized_integers.from_integer(r64)
+
+	u7_add : u7_bi = std.add(u7_100, u7_50)
+	u7_sub : u7_bi = std.subtract(u7_10, u7_20)
+	u7_mul : u7_bi = std.multiply(u7_25, u7_11)
+	u7_div : u7_bi = std.divide(u7_100, u7_7)
+	u7_rem : u7_bi = std.remainder(u7_100, u7_7)
+	u7_neg : u7_bi = std.negate(u7_1)
+	u7_not0 : u7_bi = std.bitwise_not(u7_0)
+	u7_shl6 : u7_bi = std.shift_left(u7_1, u7_6)
+	u7_shl7 : u7_bi = std.shift_left(u7_64, u7_1)
+	u7_shr2 : u7_bi = std.shift_right(u7_100, u7_2)
+	u7_and : u7_bi = std.bitwise_and(u7_100, u7_50)
+	u7_or : u7_bi = std.bitwise_or(u7_100, u7_50)
+	u7_xor : u7_bi = std.bitwise_xor(u7_100, u7_50)
+	u7_and_or : u7_bi = std.bitwise_xor(u7_or, u7_and)
+
+	ok1 : std.u1 = std.is_equal(u7_add, u7_22)
+	_ : void = record_fail(fail_slot, ok1, k1)
+	ok2 : std.u1 = std.equals(u7_sub, u7_118)
+	_ : void = record_fail(fail_slot, ok2, k2)
+	ok3 : std.u1 = std.is_equal(u7_mul, u7_19)
+	_ : void = record_fail(fail_slot, ok3, k3)
+	ok4a : std.u1 = std.is_equal(u7_div, u7_14)
+	ok4b : std.u1 = std.is_equal(u7_rem, u7_2)
+	ok4 : std.u1 = std.logical_and(ok4a, ok4b)
+	_ : void = record_fail(fail_slot, ok4, k4)
+	ok5a : std.u1 = std.is_equal(u7_neg, u7_127)
+	ok5b : std.u1 = std.is_equal(u7_not0, u7_127)
+	ok5 : std.u1 = std.logical_and(ok5a, ok5b)
+	_ : void = record_fail(fail_slot, ok5, k5)
+	ok6a : std.u1 = std.is_equal(u7_shl6, u7_64)
+	ok6b : std.u1 = std.is_equal(u7_shl7, u7_0)
+	ok6c : std.u1 = std.is_equal(u7_shr2, u7_25)
+	ok6d : std.u1 = std.is_equal(u7_xor, u7_and_or)
+	ok6ab : std.u1 = std.logical_and(ok6a, ok6b)
+	ok6cd : std.u1 = std.logical_and(ok6c, ok6d)
+	ok6 : std.u1 = std.logical_and(ok6ab, ok6cd)
+	_ : void = record_fail(fail_slot, ok6, k6)
+	u7_minv : u7_bi = std.minimum(u7_100, u7_50)
+	u7_maxv : u7_bi = std.maximum(u7_100, u7_50)
+	ok7a : std.u1 = std.is_equal(u7_minv, u7_50)
+	ok7b : std.u1 = std.is_equal(u7_maxv, u7_100)
+	u7_neg127 : std.u1 = std.is_negative(u7_127)
+	ok7c : std.u1 = std.logical_not(u7_neg127)
+	ok7d : std.u1 = std.is_positive(u7_127)
+	u7_pos0 : std.u1 = std.is_positive(u7_0)
+	ok7e : std.u1 = std.logical_not(u7_pos0)
+	ok7f : std.u1 = std.is_not_equal(u7_127, u7_0)
+	ok7_1 : std.u1 = std.logical_and(ok7a, ok7b)
+	ok7_2 : std.u1 = std.logical_and(ok7c, ok7d)
+	ok7_3 : std.u1 = std.logical_and(ok7e, ok7f)
+	ok7_12 : std.u1 = std.logical_and(ok7_1, ok7_2)
+	ok7 : std.u1 = std.logical_and(ok7_12, ok7_3)
+	_ : void = record_fail(fail_slot, ok7, k7)
+	_ : _ = std.return(std.nothing)
+}
+
+// Section 2: narrow signed `i17_bi` wrap, division, arithmetic shift right, and comparisons.
+run_narrow_i17 : suite_section_t = {
+	c60000 : std.i32 = 60000
+	c10000 : std.i32 = 10000
+	cm61072 : std.i32 = -61072
+	cm1000 : std.i32 = -1000
+	c7 : std.i32 = 7
+	cm142 : std.i32 = -142
+	cm6 : std.i32 = -6
+	cm16 : std.i32 = -16
+	c2 : std.i32 = 2
+	cm4 : std.i32 = -4
+	c16 : std.i32 = 16
+	c1 : std.i32 = 1
+	cm65536 : std.i32 = -65536
+	cm1 : std.i32 = -1
+	k8_c : std.u32 = 8
+	k9_c : std.u32 = 9
+	k10_c : std.u32 = 10
+	k11_c : std.u32 = 11
+
+	r60000 : std.i32 = std.comptime_to_runtime_if_needed(c60000)
+	r10000 : std.i32 = std.comptime_to_runtime_if_needed(c10000)
+	rm61072 : std.i32 = std.comptime_to_runtime_if_needed(cm61072)
+	rm1000 : std.i32 = std.comptime_to_runtime_if_needed(cm1000)
+	r7 : std.i32 = std.comptime_to_runtime_if_needed(c7)
+	rm142 : std.i32 = std.comptime_to_runtime_if_needed(cm142)
+	rm6 : std.i32 = std.comptime_to_runtime_if_needed(cm6)
+	rm16 : std.i32 = std.comptime_to_runtime_if_needed(cm16)
+	r2 : std.i32 = std.comptime_to_runtime_if_needed(c2)
+	rm4 : std.i32 = std.comptime_to_runtime_if_needed(cm4)
+	r16 : std.i32 = std.comptime_to_runtime_if_needed(c16)
+	r1 : std.i32 = std.comptime_to_runtime_if_needed(c1)
+	rm65536 : std.i32 = std.comptime_to_runtime_if_needed(cm65536)
+	rm1 : std.i32 = std.comptime_to_runtime_if_needed(cm1)
+	k8 : std.u32 = std.comptime_to_runtime_if_needed(k8_c)
+	k9 : std.u32 = std.comptime_to_runtime_if_needed(k9_c)
+	k10 : std.u32 = std.comptime_to_runtime_if_needed(k10_c)
+	k11 : std.u32 = std.comptime_to_runtime_if_needed(k11_c)
+
+	i17_60000 : i17_bi = std.arbitrarily_sized_integers.from_integer(r60000)
+	i17_10000 : i17_bi = std.arbitrarily_sized_integers.from_integer(r10000)
+	i17_m61072 : i17_bi = std.arbitrarily_sized_integers.from_integer(rm61072)
+	i17_m1000 : i17_bi = std.arbitrarily_sized_integers.from_integer(rm1000)
+	i17_7 : i17_bi = std.arbitrarily_sized_integers.from_integer(r7)
+	i17_m142 : i17_bi = std.arbitrarily_sized_integers.from_integer(rm142)
+	i17_m6 : i17_bi = std.arbitrarily_sized_integers.from_integer(rm6)
+	i17_m16 : i17_bi = std.arbitrarily_sized_integers.from_integer(rm16)
+	i17_2 : i17_bi = std.arbitrarily_sized_integers.from_integer(r2)
+	i17_m4 : i17_bi = std.arbitrarily_sized_integers.from_integer(rm4)
+	i17_16 : i17_bi = std.arbitrarily_sized_integers.from_integer(r16)
+	i17_1 : i17_bi = std.arbitrarily_sized_integers.from_integer(r1)
+	i17_m65536 : i17_bi = std.arbitrarily_sized_integers.from_integer(rm65536)
+	i17_m1 : i17_bi = std.arbitrarily_sized_integers.from_integer(rm1)
+
+	i17_sum : i17_bi = std.add(i17_60000, i17_10000)
+	ok8 : std.u1 = std.is_equal(i17_sum, i17_m61072)
+	_ : void = record_fail(fail_slot, ok8, k8)
+	i17_q : i17_bi = std.divide(i17_m1000, i17_7)
+	i17_r : i17_bi = std.remainder(i17_m1000, i17_7)
+	ok9a : std.u1 = std.is_equal(i17_q, i17_m142)
+	ok9b : std.u1 = std.is_equal(i17_r, i17_m6)
+	ok9 : std.u1 = std.logical_and(ok9a, ok9b)
+	_ : void = record_fail(fail_slot, ok9, k9)
+	i17_sar : i17_bi = std.shift_right(i17_m16, i17_2)
+	i17_shl : i17_bi = std.shift_left(i17_1, i17_16)
+	ok10a : std.u1 = std.is_equal(i17_sar, i17_m4)
+	ok10b : std.u1 = std.is_equal(i17_shl, i17_m65536)
+	ok10 : std.u1 = std.logical_and(ok10a, ok10b)
+	_ : void = record_fail(fail_slot, ok10, k10)
+	ok11a : std.u1 = std.is_negative(i17_m65536)
+	ok11b : std.u1 = std.is_less(i17_m65536, i17_1)
+	ok11c : std.u1 = std.is_greater(i17_1, i17_m1)
+	ok11bc : std.u1 = std.logical_and(ok11b, ok11c)
+	ok11 : std.u1 = std.logical_and(ok11a, ok11bc)
+	_ : void = record_fail(fail_slot, ok11, k11)
+	_ : _ = std.return(std.nothing)
+}
+
+// Section 3: wide unsigned `u65_bi` limits, wrap at 2^65, shifts, subtraction, and top-bit division.
+run_wide_u65 : suite_section_t = {
+	c1_u32 : std.u32 = 1
+	r1_u32 : std.u32 = std.comptime_to_runtime_if_needed(c1_u32)
+	c64_ps : std.pointer_sized = 64
+	c65_ps : std.pointer_sized = 65
+	r64_ps : std.pointer_sized = std.comptime_to_runtime_if_needed(c64_ps)
+	r65_ps : std.pointer_sized = std.comptime_to_runtime_if_needed(c65_ps)
+	k12_c : std.u32 = 12
+	k13_c : std.u32 = 13
+	k14_c : std.u32 = 14
+	k15_c : std.u32 = 15
+	k16_c : std.u32 = 16
+	k25_c : std.u32 = 25
+	k12 : std.u32 = std.comptime_to_runtime_if_needed(k12_c)
+	k13 : std.u32 = std.comptime_to_runtime_if_needed(k13_c)
+	k14 : std.u32 = std.comptime_to_runtime_if_needed(k14_c)
+	k15 : std.u32 = std.comptime_to_runtime_if_needed(k15_c)
+	k16 : std.u32 = std.comptime_to_runtime_if_needed(k16_c)
+	k25 : std.u32 = std.comptime_to_runtime_if_needed(k25_c)
+
+	u65_min : u65_bi = std.numbers.min_value(u65_bi)
+	u65_max : u65_bi = std.numbers.max_value(u65_bi)
+	u65_zero : u65_bi = std.arbitrarily_sized_integers.zero(u65_bi)
+	u65_one : u65_bi = std.arbitrarily_sized_integers.from_integer(r1_u32)
+	u65_wrap : u65_bi = std.add(u65_max, u65_one)
+	ok12 : std.u1 = std.is_equal(u65_wrap, u65_zero)
+	_ : void = record_fail(fail_slot, ok12, k12)
+	u65_not0 : u65_bi = std.bitwise_not(u65_zero)
+	ok13 : std.u1 = std.is_equal(u65_not0, u65_max)
+	_ : void = record_fail(fail_slot, ok13, k13)
+	ok14 : std.u1 = std.equals(u65_min, u65_zero)
+	_ : void = record_fail(fail_slot, ok14, k14)
+	u65_bit64 : u65_bi = std.arbitrarily_sized_integers.shift_left_by(u65_one, r64_ps)
+	u65_bit64_back : u65_bi = std.arbitrarily_sized_integers.shift_right_by(u65_bit64, r64_ps)
+	u65_over : u65_bi = std.arbitrarily_sized_integers.shift_left_by(u65_one, r65_ps)
+	ok15a : std.u1 = std.is_equal(u65_bit64_back, u65_one)
+	ok15b : std.u1 = std.is_equal(u65_over, u65_zero)
+	ok15 : std.u1 = std.logical_and(ok15a, ok15b)
+	_ : void = record_fail(fail_slot, ok15, k15)
+	u65_sub_wrap : u65_bi = std.subtract(u65_zero, u65_one)
+	ok16 : std.u1 = std.is_equal(u65_sub_wrap, u65_max)
+	_ : void = record_fail(fail_slot, ok16, k16)
+	u65_q_top : u65_bi = std.divide(u65_max, u65_bit64)
+	u65_r_top : u65_bi = std.remainder(u65_max, u65_bit64)
+	u65_q_prod : u65_bi = std.multiply(u65_q_top, u65_bit64)
+	u65_rebuilt : u65_bi = std.add(u65_q_prod, u65_r_top)
+	ok25a : std.u1 = std.is_equal(u65_q_top, u65_one)
+	ok25b : std.u1 = std.is_equal(u65_rebuilt, u65_max)
+	ok25 : std.u1 = std.logical_and(ok25a, ok25b)
+	_ : void = record_fail(fail_slot, ok25, k25)
+	_ : _ = std.return(std.nothing)
+}
+
+// Section 4: wide signed `i128_bi` limits, wrap, arithmetic right shift, signs, comparisons, and min/max.
+run_wide_i128_basic : suite_section_t = {
+	c1_i32 : std.i32 = 1
+	cm1_i32 : std.i32 = -1
+	c2_i32 : std.i32 = 2
+	c127_i32 : std.i32 = 127
+	r1_i32 : std.i32 = std.comptime_to_runtime_if_needed(c1_i32)
+	rm1_i32 : std.i32 = std.comptime_to_runtime_if_needed(cm1_i32)
+	r2_i32 : std.i32 = std.comptime_to_runtime_if_needed(c2_i32)
+	r127_i32 : std.i32 = std.comptime_to_runtime_if_needed(c127_i32)
+	k17_c : std.u32 = 17
+	k18_c : std.u32 = 18
+	k19_c : std.u32 = 19
+	k20_c : std.u32 = 20
+	k21_c : std.u32 = 21
+	k24_c : std.u32 = 24
+	k17 : std.u32 = std.comptime_to_runtime_if_needed(k17_c)
+	k18 : std.u32 = std.comptime_to_runtime_if_needed(k18_c)
+	k19 : std.u32 = std.comptime_to_runtime_if_needed(k19_c)
+	k20 : std.u32 = std.comptime_to_runtime_if_needed(k20_c)
+	k21 : std.u32 = std.comptime_to_runtime_if_needed(k21_c)
+	k24 : std.u32 = std.comptime_to_runtime_if_needed(k24_c)
+
+	i128_min : i128_bi = std.numbers.min_value(i128_bi)
+	i128_max : i128_bi = std.numbers.max_value(i128_bi)
+	i128_zero : i128_bi = std.arbitrarily_sized_integers.zero(i128_bi)
+	i128_one : i128_bi = std.arbitrarily_sized_integers.from_integer(r1_i32)
+	i128_m1 : i128_bi = std.arbitrarily_sized_integers.from_integer(rm1_i32)
+	i128_2 : i128_bi = std.arbitrarily_sized_integers.from_integer(r2_i32)
+	i128_127 : i128_bi = std.arbitrarily_sized_integers.from_integer(r127_i32)
+
+	i128_min_m1 : i128_bi = std.subtract(i128_min, i128_one)
+	ok17 : std.u1 = std.is_equal(i128_min_m1, i128_max)
+	_ : void = record_fail(fail_slot, ok17, k17)
+	i128_max_p1 : i128_bi = std.add(i128_max, i128_one)
+	ok18 : std.u1 = std.is_equal(i128_max_p1, i128_min)
+	_ : void = record_fail(fail_slot, ok18, k18)
+	i128_sar : i128_bi = std.shift_right(i128_min, i128_127)
+	ok19 : std.u1 = std.is_equal(i128_sar, i128_m1)
+	_ : void = record_fail(fail_slot, ok19, k19)
+	s20a : std.u1 = std.is_negative(i128_min)
+	s20b_raw : std.u1 = std.is_positive(i128_min)
+	s20b : std.u1 = std.logical_not(s20b_raw)
+	s20c : std.u1 = std.is_positive(i128_max)
+	s20d_raw : std.u1 = std.is_negative(i128_max)
+	s20d : std.u1 = std.logical_not(s20d_raw)
+	s20e_raw : std.u1 = std.is_negative(i128_zero)
+	s20e : std.u1 = std.logical_not(s20e_raw)
+	s20f_raw : std.u1 = std.is_positive(i128_zero)
+	s20f : std.u1 = std.logical_not(s20f_raw)
+	ok20_1 : std.u1 = std.logical_and(s20a, s20b)
+	ok20_2 : std.u1 = std.logical_and(s20c, s20d)
+	ok20_3 : std.u1 = std.logical_and(s20e, s20f)
+	ok20_12 : std.u1 = std.logical_and(ok20_1, ok20_2)
+	ok20 : std.u1 = std.logical_and(ok20_12, ok20_3)
+	_ : void = record_fail(fail_slot, ok20, k20)
+	c21a : std.u1 = std.is_less(i128_min, i128_m1)
+	c21b : std.u1 = std.is_less_equal(i128_m1, i128_zero)
+	c21c : std.u1 = std.is_greater(i128_max, i128_one)
+	c21d : std.u1 = std.is_greater_equal(i128_max, i128_max)
+	i128_lo : i128_bi = std.minimum(i128_min, i128_max)
+	i128_hi : i128_bi = std.maximum(i128_min, i128_max)
+	c21e : std.u1 = std.is_equal(i128_lo, i128_min)
+	c21f : std.u1 = std.is_equal(i128_hi, i128_max)
+	ok21_1 : std.u1 = std.logical_and(c21a, c21b)
+	ok21_2 : std.u1 = std.logical_and(c21c, c21d)
+	ok21_3 : std.u1 = std.logical_and(c21e, c21f)
+	ok21_12 : std.u1 = std.logical_and(ok21_1, ok21_2)
+	ok21 : std.u1 = std.logical_and(ok21_12, ok21_3)
+	_ : void = record_fail(fail_slot, ok21, k21)
+	min_half : i128_bi = std.divide(i128_min, i128_2)
+	min_half_rem : i128_bi = std.remainder(i128_min, i128_2)
+	min_rebuilt : i128_bi = std.multiply(min_half, i128_2)
+	ok24a : std.u1 = std.is_equal(min_rebuilt, i128_min)
+	ok24b : std.u1 = std.is_equal(min_half_rem, i128_zero)
+	ok24 : std.u1 = std.logical_and(ok24a, ok24b)
+	_ : void = record_fail(fail_slot, ok24, k24)
+	_ : _ = std.return(std.nothing)
+}
+
+// Section 5: wide signed `i128_bi` multiplication, division, remainder, and bitwise ops.
+run_wide_i128_mul_div : suite_section_t = {
+	c40_ps : std.pointer_sized = 40
+	c80_ps : std.pointer_sized = 80
+	r40_ps : std.pointer_sized = std.comptime_to_runtime_if_needed(c40_ps)
+	r80_ps : std.pointer_sized = std.comptime_to_runtime_if_needed(c80_ps)
+	c1_i32 : std.i32 = 1
+	c5_i32 : std.i32 = 5
+	cm5_i32 : std.i32 = -5
+	c7_i32 : std.i32 = 7
+	c11_i32 : std.i32 = 11
+	c18_i32 : std.i32 = 18
+	c77_i32 : std.i32 = 77
+	r1_i32 : std.i32 = std.comptime_to_runtime_if_needed(c1_i32)
+	r5_i32 : std.i32 = std.comptime_to_runtime_if_needed(c5_i32)
+	rm5_i32 : std.i32 = std.comptime_to_runtime_if_needed(cm5_i32)
+	r7_i32 : std.i32 = std.comptime_to_runtime_if_needed(c7_i32)
+	r11_i32 : std.i32 = std.comptime_to_runtime_if_needed(c11_i32)
+	r18_i32 : std.i32 = std.comptime_to_runtime_if_needed(c18_i32)
+	r77_i32 : std.i32 = std.comptime_to_runtime_if_needed(c77_i32)
+	k22_c : std.u32 = 22
+	k23_c : std.u32 = 23
+	k26_c : std.u32 = 26
+	k27_c : std.u32 = 27
+	k22 : std.u32 = std.comptime_to_runtime_if_needed(k22_c)
+	k23 : std.u32 = std.comptime_to_runtime_if_needed(k23_c)
+	k26 : std.u32 = std.comptime_to_runtime_if_needed(k26_c)
+	k27 : std.u32 = std.comptime_to_runtime_if_needed(k27_c)
+
+	i128_one : i128_bi = std.arbitrarily_sized_integers.from_integer(r1_i32)
+	i128_5 : i128_bi = std.arbitrarily_sized_integers.from_integer(r5_i32)
+	i128_m5 : i128_bi = std.arbitrarily_sized_integers.from_integer(rm5_i32)
+	i128_7 : i128_bi = std.arbitrarily_sized_integers.from_integer(r7_i32)
+	i128_11 : i128_bi = std.arbitrarily_sized_integers.from_integer(r11_i32)
+	i128_18 : i128_bi = std.arbitrarily_sized_integers.from_integer(r18_i32)
+	i128_77 : i128_bi = std.arbitrarily_sized_integers.from_integer(r77_i32)
+
+	p40 : i128_bi = std.arbitrarily_sized_integers.shift_left_by(i128_one, r40_ps)
+	p80 : i128_bi = std.arbitrarily_sized_integers.shift_left_by(i128_one, r80_ps)
+	fa : i128_bi = std.add(p40, i128_7)
+	fb : i128_bi = std.add(p40, i128_11)
+	prod : i128_bi = std.multiply(fa, fb)
+	mid_term : i128_bi = std.multiply(i128_18, p40)
+	p80_mid : i128_bi = std.add(p80, mid_term)
+	exp_prod : i128_bi = std.add(p80_mid, i128_77)
+	ok22 : std.u1 = std.is_equal(prod, exp_prod)
+	_ : void = record_fail(fail_slot, ok22, k22)
+
+	neg_prod : i128_bi = std.negate(prod)
+	neg_prod_m5 : i128_bi = std.subtract(neg_prod, i128_5)
+	q_neg : i128_bi = std.divide(neg_prod_m5, fb)
+	r_neg : i128_bi = std.remainder(neg_prod_m5, fb)
+	neg_fa : i128_bi = std.negate(fa)
+	ok23a : std.u1 = std.is_equal(q_neg, neg_fa)
+	ok23b : std.u1 = std.is_equal(r_neg, i128_m5)
+	ok23 : std.u1 = std.logical_and(ok23a, ok23b)
+	_ : void = record_fail(fail_slot, ok23, k23)
+
+	w_and : i128_bi = std.bitwise_and(prod, fa)
+	w_or : i128_bi = std.bitwise_or(prod, fa)
+	w_xor : i128_bi = std.bitwise_xor(prod, fa)
+	w_or_xor_and : i128_bi = std.bitwise_xor(w_or, w_and)
+	ok26 : std.u1 = std.is_equal(w_xor, w_or_xor_and)
+	_ : void = record_fail(fail_slot, ok26, k26)
+	not_prod : i128_bi = std.bitwise_not(prod)
+	not_not_prod : i128_bi = std.bitwise_not(not_prod)
+	ok27 : std.u1 = std.is_equal(not_not_prod, prod)
+	_ : void = record_fail(fail_slot, ok27, k27)
+	_ : _ = std.return(std.nothing)
+}
+
+// Section 6: `u256_bi` shifts, cross-width conversions, and `u1_bi` wrapping.
+run_wide_u256_conv_u1 : suite_section_t = {
+	c1_u32 : std.u32 = 1
+	r1_u32 : std.u32 = std.comptime_to_runtime_if_needed(c1_u32)
+	c5_i32 : std.i32 = 5
+	cm5_i32 : std.i32 = -5
+	r5_i32 : std.i32 = std.comptime_to_runtime_if_needed(c5_i32)
+	rm5_i32 : std.i32 = std.comptime_to_runtime_if_needed(cm5_i32)
+	c200_ps : std.pointer_sized = 200
+	r200_ps : std.pointer_sized = std.comptime_to_runtime_if_needed(c200_ps)
+	k28_c : std.u32 = 28
+	k29_c : std.u32 = 29
+	k30_c : std.u32 = 30
+	k31_c : std.u32 = 31
+	k32_c : std.u32 = 32
+	k28 : std.u32 = std.comptime_to_runtime_if_needed(k28_c)
+	k29 : std.u32 = std.comptime_to_runtime_if_needed(k29_c)
+	k30 : std.u32 = std.comptime_to_runtime_if_needed(k30_c)
+	k31 : std.u32 = std.comptime_to_runtime_if_needed(k31_c)
+	k32 : std.u32 = std.comptime_to_runtime_if_needed(k32_c)
+
+	u256_one : u256_bi = std.arbitrarily_sized_integers.from_integer(r1_u32)
+	u256_p200 : u256_bi = std.arbitrarily_sized_integers.shift_left_by(u256_one, r200_ps)
+	u256_p200_m1 : u256_bi = std.subtract(u256_p200, u256_one)
+	u256_p200_back : u256_bi = std.add(u256_p200_m1, u256_one)
+	u256_shr200 : u256_bi = std.arbitrarily_sized_integers.shift_right_by(u256_p200_back, r200_ps)
+	ok28 : std.u1 = std.is_equal(u256_shr200, u256_one)
+	_ : void = record_fail(fail_slot, ok28, k28)
+
+	u65_zero : u65_bi = std.arbitrarily_sized_integers.zero(u65_bi)
+	i128_m5 : i128_bi = std.arbitrarily_sized_integers.from_integer(rm5_i32)
+	m5_as_u65 : u65_bi = std.arbitrarily_sized_integers.convert(i128_m5)
+	u65_5 : u65_bi = std.arbitrarily_sized_integers.from_integer(r5_i32)
+	m5_plus_5 : u65_bi = std.add(m5_as_u65, u65_5)
+	ok29 : std.u1 = std.is_equal(m5_plus_5, u65_zero)
+	_ : void = record_fail(fail_slot, ok29, k29)
+	m5_as_i17 : i17_bi = std.arbitrarily_sized_integers.convert(m5_as_u65)
+	m5_back_i32 : std.i32 = std.arbitrarily_sized_integers.convert(m5_as_i17)
+	ok30 : std.u1 = std.integer.is_equal(m5_back_i32, rm5_i32)
+	_ : void = record_fail(fail_slot, ok30, k30)
+
+	i128_min : i128_bi = std.numbers.min_value(i128_bi)
+	min128_as_i129 : i129_bi = std.arbitrarily_sized_integers.convert(i128_min)
+	i129_neg_min128 : i129_bi = std.negate(min128_as_i129)
+	ok31 : std.u1 = std.is_positive(i129_neg_min128)
+	_ : void = record_fail(fail_slot, ok31, k31)
+
+	u1_zero_c : u1_bi = std.arbitrarily_sized_integers.zero(u1_bi)
+	u1_zero : u1_bi = std.comptime_to_runtime_if_needed(u1_zero_c)
+	u1_one : u1_bi = std.arbitrarily_sized_integers.from_integer(r1_u32)
+	u1_sum : u1_bi = std.add(u1_one, u1_one)
+	ok32a : std.u1 = std.is_equal(u1_sum, u1_zero)
+	ok32b : std.u1 = std.arbitrarily_sized_integers.is_nonzero(u1_one)
+	u1_nz0 : std.u1 = std.arbitrarily_sized_integers.is_nonzero(u1_zero)
+	ok32c : std.u1 = std.logical_not(u1_nz0)
+	ok32bc : std.u1 = std.logical_and(ok32b, ok32c)
+	ok32 : std.u1 = std.logical_and(ok32a, ok32bc)
+	_ : void = record_fail(fail_slot, ok32, k32)
+	_ : _ = std.return(std.nothing)
+}
+
+// Exercises narrow (`u1_bi`, `u7_bi`, `i17_bi`) and wide (`u65_bi`, `i128_bi`, `u256_bi`, `i129_bi`) ops via `std.*`.
+// Returns `0` when every check passes, or the 1-based code of the first failed check.
+run_asi_suite : (seed: std.u32) -> std.u32 = {
+	fail_slot : u32_ptr = std.stack.allocate(std.u32)
+	_ : std.u32 = std.pointers.store(fail_slot, seed)
+	_ : void = run_narrow_u7(fail_slot, seed)
+	_ : void = run_narrow_i17(fail_slot, seed)
+	_ : void = run_wide_u65(fail_slot, seed)
+	_ : void = run_wide_i128_basic(fail_slot, seed)
+	_ : void = run_wide_i128_mul_div(fail_slot, seed)
+	_ : void = run_wide_u256_conv_u1(fail_slot, seed)
+	out : std.u32 = std.pointers.load(fail_slot)
+	_ : _ = std.return(out)
+}
+
+// Run the entire narrow + wide suite at compile time (`C-Interpret`, `H-Det`).
+comptime_suite_zero : std.u32 = 0
+comptime_suite_code : std.u32 = run_asi_suite(comptime_suite_zero)
+comptime_suite_ok : std.u1 = std.integer.is_equal(comptime_suite_code, comptime_suite_zero)
+comptime_suite_msg : std.null_terminated_string = "arbitrarily_sized_integers comptime suite returned non-zero failure code"
+_ : void = std.diagnostics.assert(comptime_suite_ok, comptime_suite_msg)
+
+// Runtime entry: runs `run_asi_suite()`, reports target limb width on hosted OS, and exits cleanly.
+rt_zero_c : std.u32 = 0
+rt_zero : std.u32 = std.comptime_to_runtime(rt_zero_c)
+rt_suite_code : std.u32 = run_asi_suite(rt_zero)
+rt_all_ok : std.u1 = std.integer.is_equal(rt_suite_code, rt_zero)
+
+stdout_h : std.pointer_difference = std.os.files.standard_output()
+zero_pd_c : std.pointer_difference = 0
+zero_pd : std.pointer_difference = std.comptime_to_runtime(zero_pd_c)
+has_stdout : std.u1 = std.integer.is_greater_equal(stdout_h, zero_pd)
+
+top_nothing : void = void()
+c64_lb : std.pointer_sized = 64
+is_64_lb : std.u1 = std.integer.is_equal(std.arbitrarily_sized_integers.limb_bits, c64_lb)
+
+hosted_blk : block = {
+	ok_print : block = {
+		p64_blk : block = {
+			msg64 : std.null_terminated_string = "ASI_OK:64\n"
+			msg64_s : std.null_terminated_string = std.static.allocate_read_only(msg64)
+			msg64_r : std.byte_pointer = std.comptime_to_runtime(msg64_s)
+			_ : std.pointer_difference = std.os.files.print(msg64_r)
+			_ : _ = std.block_result(top_nothing)
+		}
+		p32_blk : block = {
+			msg32 : std.null_terminated_string = "ASI_OK:32\n"
+			msg32_s : std.null_terminated_string = std.static.allocate_read_only(msg32)
+			msg32_r : std.byte_pointer = std.comptime_to_runtime(msg32_s)
+			_ : std.pointer_difference = std.os.files.print(msg32_r)
+			_ : _ = std.block_result(top_nothing)
+		}
+		_ : void = std.if(is_64_lb, p64_blk, p32_blk)
+		_ : _ = std.block_result(top_nothing)
+	}
+	skip_print : block = { _ : _ = std.block_result(top_nothing) ; }
+	_ : void = std.if(rt_all_ok, ok_print, skip_print)
+	exit_code : std.u8 = std.numbers.truncate(rt_suite_code)
+	_ : void = std.os.process.exit(exit_code)
+}
+freestanding_blk : block = {
+	failed_fs : std.u1 = std.logical_not(rt_all_ok)
+	trap_blk : block = {
+		one_c : std.u32 = 1
+		zero_c : std.u32 = 0
+		one_r : std.u32 = std.comptime_to_runtime(one_c)
+		zero_r : std.u32 = std.comptime_to_runtime(zero_c)
+		_ : std.u32 = std.divide(one_r, zero_r)
+		_ : _ = std.block_result(top_nothing)
+	}
+	done_blk : block = {
+		ok_exit : std.u8 = 0
+		ok_exit_r : std.u8 = std.comptime_to_runtime(ok_exit)
+		_ : void = std.os.process.exit(ok_exit_r)
+	}
+	_ : void = std.if(failed_fs, trap_blk, done_blk)
+	_ : _ = std.block_result(top_nothing)
+}
+_ : void = std.if(has_stdout, hosted_blk, freestanding_blk)

@@ -401,11 +401,11 @@ private bool reportSimpleError(ref diagnose.Manager manager, const(char)[] code,
 		cast(void) fp.io.removeFile(badBinPath);
 	}
 
-	assert(fp.io.writeFile(helperPath, "export bump : (v: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tone : std.numbers.u64 = 1\n\tr : std.numbers.u64 = std.integer.add(v, one)\n\t_ : _ = std.return(r)\n}\n"), "writes helper submodule");
-	assert(fp.io.writeFile(entryPath, "export sub : namespace = {\n\tp : std.c_string = \"sub/helper.doir\"\n\t_ : _ = std.import(p)\n}\n"
-		~ "export twice : (v: std.numbers.u64) -> std.numbers.u64 = {\n\ta : std.numbers.u64 = sub.bump(v)\n"
-		~ "\tb : std.numbers.u64 = sub.bump(a)\n\t_ : _ = std.return(b)\n}\n"), "writes entry module");
+	assert(fp.io.writeFile(helperPath, "export bump : (v: std.u64) -> std.u64 = {\n"
+		~ "\tone : std.u64 = 1\n\tr : std.u64 = std.integer.add(v, one)\n\t_ : _ = std.return(r)\n}\n"), "writes helper submodule");
+	assert(fp.io.writeFile(entryPath, "export sub : namespace = {\n\tp : std.null_terminated_string = \"sub/helper.doir\"\n\t_ : _ = std.import(p)\n}\n"
+		~ "export twice : (v: std.u64) -> std.u64 = {\n\ta : std.u64 = sub.bump(v)\n"
+		~ "\tb : std.u64 = sub.bump(a)\n\t_ : _ = std.return(b)\n}\n"), "writes entry module");
 
 	diagnose.Manager manager;
 	scope(exit) diagnose.free(manager);

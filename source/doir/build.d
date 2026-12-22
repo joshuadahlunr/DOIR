@@ -20,6 +20,7 @@ static import doir.components.lowering;
 static import doir.components.query;
 static import doir.components.source;
 static import doir.comptime;
+static import doir.core.compiles;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
@@ -33,6 +34,7 @@ static import doir.core.host;
 static import doir.core.imports;
 static import doir.core.ir_builder;
 static import doir.core.jit_loader;
+static import doir.core.jit_native;
 static import doir.core.limits;
 static import doir.core.locations;
 static import doir.core.lowering;
@@ -42,6 +44,7 @@ static import doir.core.paste;
 static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.regalloc;
+static import doir.core.semantics;
 static import doir.core.strings;
 static import doir.core.types;
 static import doir.core.verify;
@@ -70,6 +73,7 @@ static import std.typecons;
 
 version(unittest) {
 	static import fp.io.directory;
+	static import fp.os;
 	static import fp.testing;
 }
 
@@ -82,13 +86,13 @@ enum builtinText = import("compiler.doir");
 enum builtinFile = "reference/compiler.doir";
 
 /// The rule tags whose every case a build decides, for `tests/conformance.py --profile full`; a reject case for any other tag that it passes is pending.
-static immutable string[42] decidedTags = [
+static immutable string[43] decidedTags = [
 	"O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "O-Bundle",
 	"L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono",
 	"T-Value", "OS-Target", "T-Sig", "T-Optional", "T-Live", "T-Bridge", "T-Order", "T-Split", "T-Device",
 	"TF-Overload", "I-Extern", "I-Language", "N-Kind", "OS-Sig", "OS-Comptime", "OS-Unsupported", "FP-Address", "IL-Steps",
 	"I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "R-Merge", "M-Freeze", "Q-Cycle",
-	"WF-Term", "WF-Order", "B-Tail", "B-Defer",
+	"WF-Term", "WF-Order", "B-Tail", "B-Defer", "V-Move",
 ];
 
 /// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
@@ -366,9 +370,325 @@ bool openSharedBase(ref Build build, ref doir.query.QueryEngine engine, ref doir
 	engine.diagnostics = null;
 	scope(exit) engine.diagnostics = savedDiagnostics;
 	evaluateAndFreezeLowerLevels(build, 0, false);
+	if (build.tower.host < fp.dynarray.size(build.tower.levels))
+		syncTargetPointerBits(build, build.tower.levels[build.tower.host].root);
 	if (!evaluation.refused && !engine.refused && !syncFrontendsFromTower(build))
 		evaluation.refused = true;
 	return !evaluation.refused && !engine.refused;
+}
+
+/// Attaches an already-committed `subjectFile` onto level 0 of a `Build` opened with `openSharedBase`, allowing `evaluate` or `evaluateForJit` to compile it without reloading the frozen lower tower (`openSharedBase`).
+///
+/// Params:
+///   build = Build opened with `openSharedBase`.
+///   subjectFile = Already-committed `SourceFile` entity in `build.activeEngine.store`.
+///   role = Role of the subject file in the build.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// Build base;
+/// scope(exit) free(base);
+/// assert(openSharedBase(base, engine, strings, Prelude.init));
+/// immutable file = doir.source.addFile(engine, strings, "bound.doir");
+/// assert(doir.source.commit(engine, strings, file, "x : std.u8 = 7\n") == 0);
+/// assert(bindSharedBaseSubject(base, file, Role.program));
+/// assert(evaluate(base) == Outcome.built);
+/// ---
+bool bindSharedBaseSubject(ref Build build, ecrs.registry.EntityId subjectFile, Role role = Role.program) {
+	assert(build.activeEngine !is null, "binding subject on an unopened build");
+	assert(build.topSlot != ecrs.registry.invalidEntity, "binding subject on a build without a shared base");
+	assert(subjectFile != ecrs.registry.invalidEntity, "binding no subject file");
+
+	const source = ecrs.context.getComponent!(doir.components.source.SourceFile)(*build.activeEngine.store, subjectFile);
+	const path = doir.core.strings.text(*build.activeStrings, source.path);
+	const rope = doir.source.textOf(*build.activeEngine, subjectFile);
+	auto flat = fp.rope.text(rope, 0, fp.rope.size(rope));
+	if (flat.isNull && fp.rope.size(rope) != 0) return false;
+	scope(exit) if (!flat.isNull) fp.string.free(flat.get);
+
+	build.role = role;
+	if (!attachCommittedSubject(build, subjectFile, path, flat.isNull ? null : fp.string.slice(flat.get)))
+		return false;
+	if (doir.tower.levelOfRoot(build.tower, build.subject) == fp.pointer.notFound) {
+		immutable levelIdx = fp.dynarray.size(build.tower.levels);
+		immutable targetIdx = build.tower.standard != fp.pointer.notFound ? build.tower.standard : 0;
+		ushort rank = 1;
+		ulong belowMask = 0;
+		if (targetIdx < levelIdx) {
+			rank = cast(ushort) (build.tower.levels[targetIdx].rank + 1);
+			belowMask = build.tower.levels[targetIdx].below | (1UL << targetIdx);
+		}
+		if (!fp.dynarray.pushBack(build.tower.levels, doir.tower.Level([build.subject, ecrs.registry.invalidEntity], doir.tower.LevelKind.file, rank, false, belowMask))
+			|| !fp.dynarray.pushBack(build.tower.edges, doir.tower.Edge([ecrs.registry.invalidEntity, ecrs.registry.invalidEntity], levelIdx, targetIdx, false)))
+			return false;
+	}
+	build.semantics.evaluation.levels[0] = build.subject;
+	build.semantics.evaluation.program = role == Role.program ? build.subject : ecrs.registry.invalidEntity;
+	build.comptime.programBytes = fp.rope.size(rope);
+	return true;
+}
+
+/// Outcome status of a live in-store sandboxed evaluation via `evaluateScratch`.
+enum ScratchStatus : ubyte {
+	evaluated, /// Target declaration folded to a comptime constant (or no target was requested and evaluation succeeded).
+	notConstant, /// Evaluation succeeded with no errors, but `target` did not fold to a comptime value.
+	pending, /// Evaluation left a declaration pending.
+	failed, /// A semantic, typing, or comptime error occurred (`errorMessage` holds the first diagnostic).
+	refused, /// Host allocation refusal.
+}
+
+/// Owned outcome returned by `evaluateScratch`.
+/// Release with `scope(exit) free(result)`.
+struct ScratchResult {
+	ScratchStatus status = ScratchStatus.failed; /// Evaluation outcome status.
+	doir.core.components.semantics.Comptime value; /// Folded comptime scalar, float, pointer, or bytes `StringId` value.
+	fp.string.String errorMessage; /// First error diagnostic text when `status == ScratchStatus.failed`; owned.
+}
+
+/// Releases heap storage owned by `result`.
+///
+/// Params:
+///   result = Scratch evaluation result to free.
+/// Examples:
+/// ---
+/// ScratchResult result;
+/// free(result);
+/// assert(result.status == ScratchStatus.failed);
+/// ---
+void free(ref ScratchResult result) {
+	fp.string.free(result.errorMessage);
+	result = ScratchResult.init;
+}
+
+/// Evaluates an in-store `scratchRoot` block on top of an `openSharedBase` build inside a full-rollback `doir.core.compiles.SandboxState` (`evaluateScratch`).
+/// Reuses the frozen lower tower (`compiler`, `builtin`, `std`) directly in the caller's ECRS store with zero text printing or re-parsing, rolling back every store write, created entity, diagnostic, and comptime memory allocation before returning.
+///
+/// Params:
+///   build = Build opened with `openSharedBase`.
+///   scratchRoot = Temporary top-level `Block` entity in `build.activeEngine.store` with valid preorder `LexicalPosition` keys.
+///   target = Optional declaration entity inside `scratchRoot` whose folded `Comptime` value should be extracted, or `invalidEntity`.
+///
+/// Returns: Owned `ScratchResult` holding status, folded value, and any diagnostic text.
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// static import fp.dynarray;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// Build base;
+/// scope(exit) free(base);
+/// assert(openSharedBase(base, engine, strings, Prelude.init));
+/// immutable file = doir.source.addFile(engine, strings, "scratch.doir");
+/// assert(doir.source.commit(engine, strings, file, "x : std.u64 = 42\n") == 0);
+/// immutable root = doir.source.rootOf(engine, file);
+/// immutable target = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[0];
+/// auto scratch = evaluateScratch(base, root, target);
+/// scope(exit) free(scratch);
+/// assert(scratch.status == ScratchStatus.evaluated);
+/// assert(scratch.value.bits == 42);
+/// ---
+ScratchResult evaluateScratch(ref Build build, ecrs.registry.EntityId scratchRoot, ecrs.registry.EntityId target = ecrs.registry.invalidEntity) {
+	ScratchResult result;
+	assert(build.activeEngine !is null, "evaluating scratch on an unopened build");
+	assert(build.topSlot != ecrs.registry.invalidEntity, "evaluating scratch on a build without a shared base");
+	if (scratchRoot == ecrs.registry.invalidEntity || build.unreadable || build.tower.failed)
+		return result;
+
+	auto evaluation = &build.semantics.evaluation;
+	auto engine = build.activeEngine;
+	prewarmScratchNativeHost(build);
+	immutable hadNativeTarget = build.comptime.defaultNativeTarget != ecrs.registry.invalidEntity;
+
+	doir.core.emission.Emission scratchEmission;
+	scope(exit) doir.core.emission.free(scratchEmission);
+	doir.core.emission.Emission* savedActiveEmission;
+	savedActiveEmission = build.activeEmission;
+	doir.core.emission.Emission* savedEmitEmission;
+	savedEmitEmission = build.emit.emission;
+	diagnose.Manager* savedDiagnostics;
+	savedDiagnostics = engine.diagnostics;
+	immutable savedLevel0 = evaluation.levels[0];
+	immutable savedProgram = evaluation.program;
+	build.activeEmission = &scratchEmission;
+	build.emit.emission = &scratchEmission;
+	engine.diagnostics = null;
+	scope(exit) {
+		doir.comptime.invalidate(build.comptime);
+		if (!hadNativeTarget) build.comptime.defaultNativeTarget = ecrs.registry.invalidEntity;
+		evaluation.levels[0] = savedLevel0;
+		evaluation.program = savedProgram;
+		engine.diagnostics = savedDiagnostics;
+		build.activeEmission = savedActiveEmission;
+		build.emit.emission = savedEmitEmission;
+	}
+
+	doir.core.compiles.SandboxState sandbox;
+	if (!doir.core.compiles.enterSandbox(sandbox, *evaluation, scratchRoot)) {
+		result.status = evaluation.refused ? ScratchStatus.refused : ScratchStatus.failed;
+		return result;
+	}
+	scope(exit) doir.core.compiles.leaveSandbox(sandbox);
+
+	evaluation.levels[0] = scratchRoot;
+	evaluation.program = scratchRoot;
+	evaluation.checkTerminators = false;
+	evaluation.requireEntryTerminator = false;
+	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	evaluation.pendingReason = null;
+
+	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(*evaluation, scratchRoot);
+	return collectScratchResult(*evaluation, sandbox.savedDiagnostics, target);
+}
+
+/// Speculatively checks whether `probeBlock` compiles cleanly against the context declarations in `contextRoot` on top of an `openSharedBase` build, rolling back every store and evaluation mutation (`C-Compiles`, `probeScratch`).
+///
+/// Params:
+///   build = Build opened with `openSharedBase`.
+///   contextRoot = Top-level context `Block` entity in `build.activeEngine.store` (must contain or be an ancestor of `probeBlock`, or hold visible sibling declarations).
+///   probeBlock = Candidate `Block` entity to probe via `doir.core.compiles.probeBlock`.
+///
+/// Returns: `ProbeResult.compiles`, `ProbeResult.fails`, `ProbeResult.perSpecialization`, or `ProbeResult.refused`.
+/// Examples:
+/// ---
+/// static import doir.core.compiles;
+/// static import doir.core.components.ast;
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// Build base;
+/// scope(exit) free(base);
+/// assert(openSharedBase(base, engine, strings, Prelude.init));
+/// immutable file = doir.source.addFile(engine, strings, "probe.doir");
+/// assert(doir.source.commit(engine, strings, file, "p : block = { x : std.u64 = 1 ; }\n") == 0);
+/// immutable root = doir.source.rootOf(engine, file);
+/// immutable blk = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[0];
+/// assert(probeScratch(base, root, blk) == doir.core.compiles.ProbeResult.compiles);
+/// ---
+doir.core.compiles.ProbeResult probeScratch(ref Build build, ecrs.registry.EntityId contextRoot, ecrs.registry.EntityId probeBlock) {
+	assert(build.activeEngine !is null, "probing scratch on an unopened build");
+	assert(build.topSlot != ecrs.registry.invalidEntity, "probing scratch on a build without a shared base");
+	if (contextRoot == ecrs.registry.invalidEntity || probeBlock == ecrs.registry.invalidEntity || build.unreadable || build.tower.failed)
+		return doir.core.compiles.ProbeResult.fails;
+
+	auto evaluation = &build.semantics.evaluation;
+	auto engine = build.activeEngine;
+	prewarmScratchNativeHost(build);
+	immutable hadNativeTarget = build.comptime.defaultNativeTarget != ecrs.registry.invalidEntity;
+
+	doir.core.emission.Emission scratchEmission;
+	scope(exit) doir.core.emission.free(scratchEmission);
+	doir.core.emission.Emission* savedActiveEmission;
+	savedActiveEmission = build.activeEmission;
+	doir.core.emission.Emission* savedEmitEmission;
+	savedEmitEmission = build.emit.emission;
+	diagnose.Manager* savedDiagnostics;
+	savedDiagnostics = engine.diagnostics;
+	immutable savedLevel0 = evaluation.levels[0];
+	immutable savedProgram = evaluation.program;
+	build.activeEmission = &scratchEmission;
+	build.emit.emission = &scratchEmission;
+	engine.diagnostics = null;
+	scope(exit) {
+		doir.comptime.invalidate(build.comptime);
+		if (!hadNativeTarget) build.comptime.defaultNativeTarget = ecrs.registry.invalidEntity;
+		evaluation.levels[0] = savedLevel0;
+		evaluation.program = savedProgram;
+		engine.diagnostics = savedDiagnostics;
+		build.activeEmission = savedActiveEmission;
+		build.emit.emission = savedEmitEmission;
+	}
+
+	doir.core.compiles.SandboxState sandbox;
+	if (!doir.core.compiles.enterSandbox(sandbox, *evaluation, contextRoot))
+		return evaluation.refused ? doir.core.compiles.ProbeResult.refused : doir.core.compiles.ProbeResult.fails;
+	scope(exit) doir.core.compiles.leaveSandbox(sandbox);
+
+	evaluation.levels[0] = contextRoot;
+	evaluation.program = contextRoot;
+	evaluation.checkTerminators = false;
+	evaluation.requireEntryTerminator = false;
+	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	evaluation.pendingReason = null;
+
+	const ctxBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, contextRoot);
+	if (ctxBlock !is null) {
+		foreach (declaration; fp.dynarray.slice(ctxBlock.related)) {
+			if (declaration == probeBlock) continue;
+			cast(void) doir.core.semantics.evaluate(*evaluation, declaration, null);
+			if (evaluation.refused) return doir.core.compiles.ProbeResult.refused;
+		}
+	}
+	doir.core.compiles.ProbeContext probeCtx;
+	return doir.core.compiles.probeBlock(*evaluation, probeBlock, probeBlock, probeCtx);
+}
+
+private void prewarmScratchNativeHost(ref Build build) {
+	if (build.comptime.host != doir.comptime.ComptimeHost.jit || !doir.core.jit_native.supported)
+		return;
+	if (build.comptime.jitBackendRoot != ecrs.registry.invalidEntity || build.comptime.defaultNativeTarget != ecrs.registry.invalidEntity)
+		return;
+	auto evaluation = &build.semantics.evaluation;
+	if (evaluation.targetPointerBits != 0 && evaluation.targetPointerBits != size_t.sizeof * 8)
+		return;
+	auto diskCache = doir.module_cache.backendDiskCache(build.comptime.moduleCache);
+	cast(void) doir.core.jit_native.ensureDefaultComptimeTarget(*evaluation, build.comptime.preludeDir, build.comptime.moduleCache !is null ? &diskCache : null, build.comptime.defaultNativeTarget);
+}
+
+private ScratchResult collectScratchResult(ref doir.core.evaluation.Evaluation evaluation, size_t savedDiagnostics, ecrs.registry.EntityId target) {
+	ScratchResult result;
+	if (evaluation.refused) {
+		result.status = ScratchStatus.refused;
+		return result;
+	}
+	const reports = fp.dynarray.slice(evaluation.diagnostics);
+	foreach (ref report; reports[savedDiagnostics .. $]) {
+		if (report.kind != diagnose.Kind.error) continue;
+		const copy = fp.string.clone(fp.string.slice(report.message));
+		if (!copy.isNull) result.errorMessage = cast(fp.string.String) copy.get;
+		result.status = ScratchStatus.failed;
+		return result;
+	}
+	if (target == ecrs.registry.invalidEntity) {
+		result.status = ScratchStatus.evaluated;
+		return result;
+	}
+	const folded = doir.core.folding.valueOf(evaluation, target);
+	if (folded.isNull) {
+		result.status = evaluation.pendingAt != ecrs.registry.invalidEntity ? ScratchStatus.pending : ScratchStatus.notConstant;
+		return result;
+	}
+	result.value = folded.get;
+	result.status = ScratchStatus.evaluated;
+	return result;
 }
 
 /// Whether `evaluateDocument` emits collected semantic diagnostics into `manager`.
@@ -416,6 +736,7 @@ bool evaluateDocument(ref Build build, ecrs.registry.EntityId root, DocumentDiag
 	auto engine = build.activeEngine;
 	if (build.comptime.cachedRevision != engine.revision) {
 		doir.comptime.invalidate(build.comptime);
+		doir.core.emit.invalidateEncoders(build.emit.core);
 		build.comptime.cachedRevision = engine.revision;
 	}
 	diagnose.Manager* savedDiagnostics;
@@ -522,6 +843,7 @@ Outcome evaluate(ref Build build) {
 	auto engine = build.activeEngine;
 	if (build.comptime.cachedRevision != engine.revision) {
 		doir.comptime.invalidate(build.comptime);
+		doir.core.emit.invalidateEncoders(build.emit.core);
 		build.comptime.cachedRevision = engine.revision;
 	}
 	diagnose.Manager* savedDiagnostics;
@@ -538,7 +860,9 @@ Outcome evaluate(ref Build build) {
 	build.targetStats = doir.multitarget.TargetStats(fp.dynarray.size(build.tower.targets), 0, 0);
 	if (build.tower.host < fp.dynarray.size(build.tower.levels))
 		syncTargetPointerBits(build, build.tower.levels[build.tower.host].root);
+	version(DoirPhaseProfile) { static import bc.thread; immutable t0 = bc.thread.monotonicNanoseconds(); }
 	evaluateAndFreezeLowerLevels(build, subject, true);
+	version(DoirPhaseProfile) immutable t1 = bc.thread.monotonicNanoseconds();
 	if (!evaluation.refused && !reportedError(build) && !expandLanguageBlocks(build, build.subject))
 		evaluation.refused = true;
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
@@ -548,6 +872,7 @@ Outcome evaluate(ref Build build) {
 	evaluation.checkTerminators = build.role != Role.backends;
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
 	evaluation.checkTerminators = savedCheckTerm;
+	version(DoirPhaseProfile) immutable t2 = bc.thread.monotonicNanoseconds();
 	if (!evaluation.refused && !reportedError(build))
 		if (!runChecksForEvaluated(build, true)) evaluation.refused = true;
 	if (build.runUnitTests && !evaluation.refused && !reportedError(build))
@@ -555,6 +880,7 @@ Outcome evaluate(ref Build build) {
 	if (!evaluation.refused && !reportedError(build))
 		if (!doir.multitarget.analyzeLiveness(build.multiTargetPlan, build.tower, *evaluation, build.subject)) evaluation.refused = true;
 	checkFormatImports(build);
+	version(DoirPhaseProfile) immutable t3 = bc.thread.monotonicNanoseconds();
 	immutable lowers = evaluation.program != ecrs.registry.invalidEntity && fp.dynarray.size(build.tower.levels) > build.tower.host;
 	if (fp.dynarray.size(build.buildRequests) > 0) {
 		if (!evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build))
@@ -566,6 +892,10 @@ Outcome evaluate(ref Build build) {
 			runLibraryEmission(build);
 		else if (doir.query.query!LowerProgram(*engine, LowerProgram.Key([build.subject, build.tower.levels[build.tower.host].root])) is null)
 			evaluation.refused = true;
+	}
+	version(DoirPhaseProfile) {
+		immutable t4 = bc.thread.monotonicNanoseconds();
+		cast(void) fp.io.print(fp.io.Console.error, "[PROF] eval: lowerLevels=", (t1 - t0) / 1_000_000, "ms subject=", (t2 - t1) / 1_000_000, "ms checks+live=", (t3 - t2) / 1_000_000, "ms LowerProgram=", (t4 - t3) / 1_000_000, "ms\n");
 	}
 	if (evaluation.poisoned) {
 		evaluation.pendingAt = ecrs.registry.invalidEntity;
@@ -619,6 +949,7 @@ Outcome evaluateForJit(ref Build build) {
 	auto engine = build.activeEngine;
 	if (build.comptime.cachedRevision != engine.revision) {
 		doir.comptime.invalidate(build.comptime);
+		doir.core.emit.invalidateEncoders(build.emit.core);
 		build.comptime.cachedRevision = engine.revision;
 	}
 	diagnose.Manager* savedDiagnostics;
@@ -895,10 +1226,18 @@ struct LowerProgram {
 	static Value compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
 		auto evaluation = &(cast(doir.semantics.Semantics*) engine.semantics).evaluation;
 		auto build = cast(Build*) evaluation.builtinContext;
+		version(DoirPhaseProfile) { static import bc.thread; immutable t0 = bc.thread.monotonicNanoseconds(); }
 		immutable lowered = runDescentPipeline(*build, engine, key.related[0], key.related[1]);
+		version(DoirPhaseProfile) immutable t1 = bc.thread.monotonicNanoseconds();
 		if (lowered != doir.core.lowering.Lowered.done || build.emit.runtimeLines == 0) return lowered;
 		if (!retireAll(engine, key.related[0], key.related[1])) return doir.core.lowering.Lowered.failed;
-		return readBarrier(*build, key.related[0]) ? lowered : doir.core.lowering.Lowered.failed;
+		version(DoirPhaseProfile) immutable t2 = bc.thread.monotonicNanoseconds();
+		immutable rb = readBarrier(*build, key.related[0]);
+		version(DoirPhaseProfile) {
+			immutable t3 = bc.thread.monotonicNanoseconds();
+			cast(void) fp.io.print(fp.io.Console.error, "[PROF] LowerProgram: descent=", (t1 - t0) / 1_000_000, "ms retire=", (t2 - t1) / 1_000_000, "ms readBarrier=", (t3 - t2) / 1_000_000, "ms\n");
+		}
+		return rb ? lowered : doir.core.lowering.Lowered.failed;
 	}
 }
 
@@ -1094,10 +1433,17 @@ std.typecons.Nullable!(diagnose.Location) locate(ref const Build build, ecrs.reg
 	if (const annotated = ecrs.context.findComponent!(doir.core.components.source.SourceAnnotation)(*store, entity))
 		return typeof(return)(diagnose.Location(annotated.location));
 	auto found = doir.core.locations.rootRange(*store, entity);
-	if (found.isNull) return typeof(return).init;
-	auto file = doir.core.evaluation.fileOf(build.semantics.evaluation, found.get.root);
-	if (file is null) return typeof(return).init;
-	return doir.core.locations.locationOf(*store, entity, fp.string.slice(file.path), fp.string.slice(file.text));
+	if (!found.isNull) {
+		if (auto file = doir.core.evaluation.fileOf(build.semantics.evaluation, found.get.root))
+			return doir.core.locations.locationOf(*store, entity, fp.string.slice(file.path), fp.string.slice(file.text));
+	}
+	if (const stored = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*store, entity)) {
+		if (build.activeStrings !is null && stored.file != doir.core.strings.unnamed) {
+			const filePath = doir.core.strings.text(*build.activeStrings, stored.file);
+			return typeof(return)(diagnose.Location(diagnose.LineColumnRange(filePath, diagnose.LineColumn(stored.startLine, stored.startColumn), diagnose.LineColumn(stored.endLine, stored.endColumn))));
+		}
+	}
+	return typeof(return).init;
 }
 
 
@@ -1283,7 +1629,7 @@ private bool expandImportedLanguageBlocks(void* rawBuild, ecrs.registry.EntityId
 	return expandLanguageBlocks(*build, root);
 }
 
-private enum standardStubText = "std : namespace = {\n\texport level : compiler.level = compiler.levels.this_file()\n}\n";
+private enum standardStubText = "std : namespace = {\n\texport level : compiler.level = compiler.levels.this_file()\n\texport os : namespace = {}\n\texport u1 : alias = machine.u1\n}\n";
 
 private enum StandardLoad : ubyte { failed, queued, deferred }
 
@@ -1382,13 +1728,15 @@ private bool commitDeferredBackendsSource(ref Build build, const Prelude prelude
 	if (!commitPending(build, pendingBackends[], backendRoots[])) return false;
 	backendsRoot = backendRoots[0];
 	build.backendsRoot = backendsRoot;
-	if (build.usingBuiltinRegistry && !prepareBuiltinRegistry(build, prelude, backendsRoot, sharedBase)) return false;
+	if (!prepareCommittedBackends(build, prelude, backendsRoot, sharedBase)) return false;
 	return true;
 }
 
 // Replays cached backend emission settings (`bitOrder` and section definitions) into `build.emission`; false on refusal.
 private bool replayBackendEmission(ref Build build) {
 	build.emission.bitOrder = build.cachedBackendMeta.bitOrder;
+	if (build.emission.bitOrder != doir.core.emission.BitOrder.undeclared)
+		build.emission.bitOrderSite = build.backendsRoot;
 	foreach (ref item; fp.dynarray.slice(build.cachedBackendMeta.sections)) {
 		const copiedName = fp.string.clone(fp.string.slice(item.name));
 		if (copiedName.isNull && fp.string.size(item.name) > 0) return false;
@@ -1398,6 +1746,7 @@ private bool replayBackendEmission(ref Build build) {
 		section.alignment = item.alignment;
 		section.fixedAddress = item.fixedAddress;
 		section.hasFixedAddress = item.hasFixedAddress;
+		section.made = build.backendsRoot;
 		if (!fp.dynarray.pushBack(build.emission.sections, section)) {
 			fp.string.free(section.name);
 			return false;
@@ -1406,15 +1755,33 @@ private bool replayBackendEmission(ref Build build) {
 	return true;
 }
 
+private ecrs.registry.EntityId childAtDottedPath(ref const Build build, ecrs.registry.EntityId root, const(char)[] dottedPath) {
+	if (dottedPath.length == 0) return root;
+	ecrs.registry.EntityId cursor = root;
+	size_t start = 0;
+	foreach (i; 0 .. dottedPath.length + 1) {
+		if (i < dottedPath.length && dottedPath[i] != '.') continue;
+		const segment = dottedPath[start .. i];
+		if (segment.length > 0) {
+			cursor = directChildNamed(build, cursor, segment);
+			if (cursor == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+		}
+		start = i + 1;
+	}
+	return cursor;
+}
+
 // Replays cached backend register ranges into `build.emit` after the tower and spliced backend root exist; false on refusal.
 private bool replayBackendProfiles(ref Build build) {
 	foreach (ref profile; fp.dynarray.slice(build.cachedBackendMeta.profiles)) {
 		const targetName = fp.string.slice(profile.targetName);
-		immutable targetRoot = targetName.length == 0
-			? build.backendsRoot : directChildNamed(build, build.backendsRoot, targetName);
+		immutable targetRoot = childAtDottedPath(build, build.backendsRoot, targetName);
 		if (targetRoot == ecrs.registry.invalidEntity) continue;
 		foreach (ref range; fp.dynarray.slice(profile.ranges))
 			if (!doir.core.emit.addRegisterRange(build.emit.core, targetRoot, range.kind, range.first, range.last))
+				return false;
+		foreach (aliasPair; fp.dynarray.slice(profile.aliases))
+			if (!doir.core.emit.addRegisterAlias(build.emit.core, targetRoot, aliasPair.first, aliasPair.second))
 				return false;
 		if (profile.unifiedArgSlots && !doir.core.emit.enableUnifiedArgSlots(build.emit.core, targetRoot))
 			return false;
@@ -1583,9 +1950,9 @@ private ulong hashSubjectTargetRefs(ref const ecrs.context.Context store, ref co
 // Computes a deterministic target fingerprint from the builtin block, backends files (with pasted machine/OS/format sources), and `-D` defines.
 private ulong computeTargetFingerprint(ref const Build build, ecrs.registry.EntityId backendsRoot, const(char[])[] defines) {
 	ulong hash = doir.core.modules.hashText(builtinText);
-	if (backendsRoot != ecrs.registry.invalidEntity) {
+	if (backendsRoot != ecrs.registry.invalidEntity || build.role == Role.backends) {
 		foreach (ref file; fp.dynarray.slice(build.semantics.evaluation.files)) {
-			if (file.root == build.subject) continue;
+			if (build.role != Role.backends && file.root == build.subject) continue;
 			hash = hashCombine(hash, doir.core.modules.hashText(fp.string.slice(file.path)));
 			hash = hashCombine(hash, doir.core.modules.hashText(fp.string.slice(file.text)));
 		}
@@ -2213,22 +2580,46 @@ private bool pruneUnusedBuiltinTargets(ref Build build, ecrs.registry.EntityId b
 	return pruneBuiltinBlock(*store, *strings, backendsRoot, backendsRoot, overlayRoot, scan);
 }
 
+private void saveBackendCacheWithStdStub(ref Build build, ecrs.registry.EntityId root, size_t replacedStdLevel, ecrs.registry.EntityId replacedStdStub) {
+	auto evaluation = &build.semantics.evaluation;
+	ecrs.registry.EntityId savedLoaded = ecrs.registry.invalidEntity;
+	if (replacedStdStub != ecrs.registry.invalidEntity && replacedStdLevel < fp.dynarray.size(evaluation.levels)) {
+		savedLoaded = evaluation.levels[replacedStdLevel];
+		evaluation.levels[replacedStdLevel] = replacedStdStub;
+	}
+	scope(exit) {
+		if (savedLoaded != ecrs.registry.invalidEntity)
+			evaluation.levels[replacedStdLevel] = savedLoaded;
+	}
+	cast(void) doir.module_cache.saveBackendCache(build.moduleCache, *evaluation, build.emission, build.emit.core, root, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned), build.builtinDefinesHash);
+}
+
 // Evaluates, checks, freezes, and caches every level below `skipIndex` (lowest first).
 private void evaluateAndFreezeLowerLevels(ref Build build, size_t skipIndex, bool runChecks) {
 	auto evaluation = &build.semantics.evaluation;
 	immutable levelCount = fp.dynarray.size(evaluation.levels);
+	size_t replacedStdLevel = fp.pointer.notFound;
+	ecrs.registry.EntityId replacedStdStub = ecrs.registry.invalidEntity;
 	foreach_reverse (i; 0 .. levelCount) {
-		if (i == skipIndex) continue;
+		if (i == skipIndex || doir.semantics.isFrozen(build.semantics, i)) continue;
 		immutable root = evaluation.levels[i];
+		version(DoirPhaseProfile) { static import bc.thread; immutable tl0 = bc.thread.monotonicNanoseconds(); }
 		if (build.backendsFromCache && root == build.backendsRoot) continue;
 		if (build.standardFromCache && root == standardRoot(build)) {
+			replacedStdLevel = i;
+			replacedStdStub = root;
 			if (!loadCachedStandard(build, i)) evaluation.refused = true;
+			version(DoirPhaseProfile) cast(void) fp.io.print(fp.io.Console.error, "[PROF] level ", i, " (cached std): ", (bc.thread.monotonicNanoseconds() - tl0) / 1_000_000, "ms\n");
 			continue;
 		}
 		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
 		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root);
 		if (root == build.backendsRoot && build.tower.host < fp.dynarray.size(build.tower.levels))
 			syncTargetPointerBits(build, build.tower.levels[build.tower.host].root);
+		version(DoirPhaseProfile) {
+			const fileInfo = doir.core.evaluation.fileOf(*evaluation, root);
+			cast(void) fp.io.print(fp.io.Console.error, "[PROF] level ", i, " (", fileInfo !is null ? fp.string.slice(fileInfo.path) : "?", "): ", (bc.thread.monotonicNanoseconds() - tl0) / 1_000_000, "ms\n");
+		}
 	}
 	if (runChecks && !evaluation.refused && !reportedError(build))
 		if (!runChecksForEvaluated(build, false)) evaluation.refused = true;
@@ -2238,7 +2629,7 @@ private void evaluateAndFreezeLowerLevels(ref Build build, size_t skipIndex, boo
 		immutable root = evaluation.levels[i];
 		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
 		if (!build.backendsFromCache && root == build.backendsRoot && doir.module_cache.isEnabled(build.moduleCache) && fp.dynarray.size(build.tower.targets) <= 1 && !build.keepAllBuiltinFrontends && fp.dynarray.size(build.tower.frontends) == 0 && !reportedError(build))
-			cast(void) doir.module_cache.saveBackendCache(build.moduleCache, *evaluation, build.emission, build.emit.core, root, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned), build.builtinDefinesHash);
+			saveBackendCacheWithStdStub(build, root, replacedStdLevel, replacedStdStub);
 		if (!build.standardFromCache && root == standardRoot(build) && evaluation.targetPointerBits == 64 && doir.module_cache.isEnabled(build.moduleCache) && fp.dynarray.size(build.tower.targets) <= 1 && !reportedError(build))
 			cast(void) doir.module_cache.saveStandardCache(build.moduleCache, *evaluation, root, fp.string.slice(build.standardPath), fp.string.slice(build.standardText));
 	}
@@ -2386,6 +2777,7 @@ private bool retireAll(ref doir.query.QueryEngine engine, ecrs.registry.EntityId
 
 // The L-Erase read barrier: no query but the program's own read a declaration lowering retired; false if one did, reported.
 private bool readBarrier(ref Build build, ecrs.registry.EntityId program) {
+	if (!build.activeEngine.trackDependencies) return true;
 	auto store = build.activeEngine.store;
 	immutable id = ecrs.registry.componentId!(doir.components.query.Reads)();
 	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, id);
@@ -2764,7 +3156,9 @@ package(doir) bool expandBuiltinPegBlocks(ref Build build, ecrs.registry.EntityI
 		if (!doir.peg_frontend.expandPegBlock(build.semantics.evaluation, enclosingBlock, langEntity, bodyText, origin))
 			return false;
 		detachLanguageBlock(*store, enclosingBlock, langEntity);
-		if (doir.query.runsNoQuery(*engine)) {
+		if (!engine.trackDependencies) {
+			++build.semantics.evaluation.nameIndexEpoch;
+		} else if (doir.query.runsNoQuery(*engine)) {
 			doir.query.beginRevision(*engine);
 			if (!doir.query.markChanged(*engine, enclosingBlock)) return false;
 			build.comptime.cachedRevision = engine.revision;
@@ -2849,7 +3243,9 @@ package(doir) bool expandLanguageBlocks(ref Build build, ecrs.registry.EntityId 
 		}
 		if (!runFrontendOnBlock(build, *entry, enclosingBlock, langEntity, langBlock)) return false;
 		detachLanguageBlock(*store, enclosingBlock, langEntity);
-		if (doir.query.runsNoQuery(*engine)) {
+		if (!engine.trackDependencies) {
+			++build.semantics.evaluation.nameIndexEpoch;
+		} else if (doir.query.runsNoQuery(*engine)) {
 			doir.query.beginRevision(*engine);
 			if (!doir.query.markChanged(*engine, enclosingBlock)) return false;
 			build.comptime.cachedRevision = engine.revision;
@@ -3379,6 +3775,10 @@ private bool configureChildTargetAndPasses(ref Build parent, ref Build child, re
 		}
 		child.explicitBackendsPath = cast(fp.string.String) pathCopy.get;
 		child.explicitBackendsText = cast(fp.string.String) textCopy.get;
+	} else if (targetFileRoot == parent.backendsRoot && fp.string.size(parent.backendsPathOwned) > 0) {
+		const pathCopy = fp.string.clone(fp.string.slice(parent.backendsPathOwned));
+		if (pathCopy.isNull) return false;
+		child.explicitBackendsPath = cast(fp.string.String) pathCopy.get;
 	}
 	if (const targetNameComp = ecrs.context.findComponent!(doir.core.components.ast.Name)(*parent.activeEngine.store, request.targetRoot)) {
 		const tname = doir.core.strings.text(*parent.activeStrings, targetNameComp.value);
@@ -3398,6 +3798,7 @@ private bool configureChildTargetAndPasses(ref Build parent, ref Build child, re
 		fp.string.free(child.explicitStdSchedule);
 		child.explicitStdSchedule = cast(fp.string.String) schedCopy.get;
 	}
+	if (!scanImportedModuleBindings(parent)) return false;
 	foreach (ref imported; fp.dynarray.slice(parent.semantics.evaluation.imports)) {
 		bool hasPass = false;
 		foreach (ref bound; fp.dynarray.slice(parent.tower.bound)) {
@@ -3561,14 +3962,54 @@ private bool loadExtraPassImports(ref Build build) {
 	return true;
 }
 
-private bool collectLibraryRoots(ref Build build, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) entries) {
+private bool hasUnspecializableComptimeParameter(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId fnType) {
+	auto store = evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, fnType);
+	if (inputs is null || fp.dynarray.size(inputs.related) == 0) return false;
+	const parameters = fp.dynarray.slice(inputs.related);
+	immutable count = parameters.length;
+	immutable isVariadic = doir.core.types.isRuntimeVariadicFunctionType(evaluation, fnType);
+	immutable limit = isVariadic ? count - 1 : count;
+	foreach (parameter; parameters[0 .. limit]) {
+		doir.core.types.demand(evaluation, parameter);
+		immutable paramFlags = doir.core.types.flagsAt(evaluation, parameter, doir.core.positions.end);
+		if ((paramFlags & (doir.core.components.ast.Flags.Comptime | doir.core.components.ast.Flags.AlwaysComptime)) != 0)
+			return true;
+		const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
+		if (written is null) continue;
+		immutable paramType = doir.core.types.demandThrough(evaluation, written.type);
+		if (const def = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, paramType)) {
+			if (def.unique == doir.core.components.ast.ReservedUnique.deducedType
+				|| def.unique == doir.core.components.ast.ReservedUnique.type
+				|| def.unique == doir.core.components.ast.ReservedUnique.block
+				|| def.unique == doir.core.components.ast.ReservedUnique.pack)
+				return true;
+		}
+		if (doir.core.types.shapeOf(*store, paramType) == doir.core.types.Shape.function_) return true;
+		immutable typeFlags = doir.core.types.flagsAt(evaluation, paramType, doir.core.positions.end);
+		if ((typeFlags & doir.core.components.ast.Flags.AlwaysComptime) != 0) return true;
+	}
+	return false;
+}
+
+// bounded: `doir.core.limits.maxNesting`, nested exported namespace depth inside `build.subject`
+private bool collectLibraryRootsInBlock(ref Build build, ecrs.registry.EntityId blockEntity, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) entries, size_t depth, bool inheritedExport = false) {
+	if (depth >= doir.core.limits.maxNesting) return true;
 	auto store = build.activeEngine.store;
 	auto evaluation = &build.semantics.evaluation;
-	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, build.subject);
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, blockEntity);
 	if (block is null) return true;
 	foreach (declaration; fp.dynarray.slice(block.related)) {
 		immutable flags = doir.core.types.flagsAt(*evaluation, declaration, doir.core.positions.end);
 		immutable target = doir.core.types.through(*store, declaration);
+		immutable isInternal = (flags & doir.core.components.ast.Flags.Internal) != 0;
+		if (isInternal) continue;
+		immutable hasExport = (flags & doir.core.components.ast.Flags.Export) != 0;
+		immutable isExport = hasExport || inheritedExport;
+		if ((flags & doir.core.components.ast.Flags.Namespace) != 0) {
+			if (!collectLibraryRootsInBlock(build, target, entries, depth + 1, isExport)) return false;
+			continue;
+		}
 		if (!doir.core.evaluation.hasBody(*store, target)) continue;
 		const typeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, target);
 		if (typeComp is null) continue;
@@ -3576,7 +4017,7 @@ private bool collectLibraryRoots(ref Build build, ref fp.dynarray.DynamicArray!(
 		if (doir.core.types.shapeOf(*store, fnType) != doir.core.types.Shape.function_) continue;
 		immutable fnFlags = doir.core.types.flagsAt(*evaluation, fnType, doir.core.positions.end);
 		if ((fnFlags & (doir.core.components.ast.Flags.Comptime | doir.core.components.ast.Flags.AlwaysComptime)) != 0) continue;
-		immutable isExport = (flags & doir.core.components.ast.Flags.Export) != 0;
+		if (hasUnspecializableComptimeParameter(*evaluation, fnType)) continue;
 		immutable hasLinker = ecrs.context.hasComponent!(doir.core.components.types.LinkerMetadata)(*store, target);
 		if (!isExport && !hasLinker) continue;
 		bool seen = false;
@@ -3590,7 +4031,7 @@ private bool collectLibraryRoots(ref Build build, ref fp.dynarray.DynamicArray!(
 private void runLibraryEmission(ref Build build) {
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) entries;
 	scope(exit) fp.dynarray.free(entries);
-	if (!collectLibraryRoots(build, entries)) {
+	if (!collectLibraryRootsInBlock(build, build.subject, entries, 0)) {
 		build.semantics.evaluation.refused = true;
 		return;
 	}
@@ -3799,6 +4240,7 @@ private void evaluateSharedLevels(ref Build build, bool runChecks) {
 private bool switchActiveTarget(ref Build build, size_t targetIdx) {
 	auto evaluation = &build.semantics.evaluation;
 	doir.comptime.invalidate(build.comptime);
+	doir.core.emit.invalidateEncoders(build.emit.core);
 	if (!configureTargetVisibility(build, targetIdx)) {
 		evaluation.refused = true;
 		return false;
@@ -3902,6 +4344,7 @@ private bool emitOneTarget(ref Build build, size_t targetIndex, size_t hostTarge
 
 // Multi-target `evaluate` path (`T-Split`, `T-Live`, `T-Bridge`, `T-Order`, `O-Bundle`).
 private Outcome evaluateMultiTarget(ref Build build) {
+	build.activeEngine.trackDependencies = true;
 	const engine = build.activeEngine;
 	auto evaluation = &build.semantics.evaluation;
 	immutable targetCount = fp.dynarray.size(build.tower.targets);
@@ -3990,26 +4433,64 @@ private bool isAssemblerRuntimeBuiltin(const(char)[] path) {
 		|| path == "assembler.frame_size" || path == "assembler.frame_alignment"
 		|| path == "assembler.callee_saved_count"
 		|| path == "assembler.callee_saved_at" || path == "assembler.stack_offset"
-		|| path == "assembler.pin_register" || path == "assembler.share_register";
+		|| path == "assembler.pin_register" || path == "assembler.share_register"
+		|| path == "assembler.clobber_registers";
+}
+
+private ecrs.registry.EntityId profileOwnerOf(ref const Build build, ecrs.registry.EntityId site) {
+	auto store = build.activeEngine.store;
+	if (const parentComp = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, site)) {
+		ecrs.registry.EntityId owner = parentComp.parent;
+		if (owner != ecrs.registry.invalidEntity && build.activeStrings !is null) {
+			if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, owner)) {
+				const ownerName = doir.core.strings.text(*build.activeStrings, named.value);
+				if (ownerName == "machine" || ownerName == "registers") {
+					if (const grand = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, owner))
+						if (grand.parent != ecrs.registry.invalidEntity) owner = grand.parent;
+				}
+			}
+		}
+		if (owner != ecrs.registry.invalidEntity) return owner;
+	}
+	immutable levelIdx = towerLevelOf(build, site);
+	return levelIdx < fp.dynarray.size(build.tower.levels) ? build.tower.levels[levelIdx].root : ecrs.registry.invalidEntity;
 }
 
 private doir.core.host.HookResult foldRegisterRange(ref Build build, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] path, const(doir.core.components.semantics.Comptime)[] given, doir.core.components.semantics.Comptime* result) {
 	if (path == "assembler.unified_argument_slots") {
-		immutable levelIdx = towerLevelOf(build, site);
-		immutable targetRoot = levelIdx < fp.dynarray.size(build.tower.levels) ? build.tower.levels[levelIdx].root : ecrs.registry.invalidEntity;
-		if (!doir.core.emit.enableUnifiedArgSlots(build.emit.core, targetRoot)) {
+		immutable profileOwner = profileOwnerOf(build, site);
+		if (!doir.core.emit.enableUnifiedArgSlots(build.emit.core, profileOwner)) {
 			evaluation.refused = true;
 			return doir.core.host.HookResult.failed;
 		}
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 1, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
-	if (fp.string.endsWith(path, "_registers") && given.length == 2) {
-		doir.core.regalloc.RegisterRangeKind rangeKind;
-		if (parseRegisterRangeKind(path, rangeKind)) {
-			immutable levelIdx = towerLevelOf(build, site);
-			immutable targetRoot = levelIdx < fp.dynarray.size(build.tower.levels) ? build.tower.levels[levelIdx].root : ecrs.registry.invalidEntity;
-			if (!doir.core.emit.addRegisterRange(build.emit.core, targetRoot, rangeKind, cast(uint) given[0].bits, cast(uint) given[1].bits)) {
+	if (path == "assembler.alias_registers") {
+		immutable profileOwner = profileOwnerOf(build, site);
+		foreach (i; 0 .. given.length) {
+			foreach (j; i + 1 .. given.length) {
+				if (!doir.core.emit.addRegisterAlias(build.emit.core, profileOwner, cast(uint) given[i].bits, cast(uint) given[j].bits)) {
+					evaluation.refused = true;
+					return doir.core.host.HookResult.failed;
+				}
+			}
+		}
+		*result = given.length ? given[0] : doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	doir.core.regalloc.RegisterRangeKind rangeKind;
+	if (fp.string.endsWith(path, "_register_range") && given.length == 2 && parseRegisterRangeKind(path, rangeKind)) {
+		immutable profileOwner = profileOwnerOf(build, site);
+		if (!doir.core.emit.addRegisterRange(build.emit.core, profileOwner, rangeKind, cast(uint) given[0].bits, cast(uint) given[1].bits)) {
+			evaluation.refused = true;
+			return doir.core.host.HookResult.failed;
+		}
+	} else if (fp.string.endsWith(path, "_registers") && given.length >= 1 && parseRegisterRangeKind(path, rangeKind)) {
+		immutable profileOwner = profileOwnerOf(build, site);
+		foreach (ref entry; given) {
+			immutable reg = cast(uint) entry.bits;
+			if (!doir.core.emit.addRegisterRange(build.emit.core, profileOwner, rangeKind, reg, reg)) {
 				evaluation.refused = true;
 				return doir.core.host.HookResult.failed;
 			}
@@ -4020,18 +4501,22 @@ private doir.core.host.HookResult foldRegisterRange(ref Build build, ref doir.co
 }
 
 private bool parseRegisterRangeKind(const(char)[] path, ref doir.core.regalloc.RegisterRangeKind kind) {
-	if (path == "assembler.caller_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.callerSaved; return true; }
-	if (path == "assembler.callee_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.calleeSaved; return true; }
-	if (path == "assembler.argument_registers") { kind = doir.core.regalloc.RegisterRangeKind.argument; return true; }
-	if (path == "assembler.scratch_registers") { kind = doir.core.regalloc.RegisterRangeKind.scratch; return true; }
-	if (path == "assembler.float_caller_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatCallerSaved; return true; }
-	if (path == "assembler.float_callee_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatCalleeSaved; return true; }
-	if (path == "assembler.float_argument_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatArgument; return true; }
-	if (path == "assembler.float_scratch_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatScratch; return true; }
-	if (path == "assembler.vector_caller_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.vectorCallerSaved; return true; }
-	if (path == "assembler.vector_callee_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.vectorCalleeSaved; return true; }
-	if (path == "assembler.vector_argument_registers") { kind = doir.core.regalloc.RegisterRangeKind.vectorArgument; return true; }
-	if (path == "assembler.vector_scratch_registers") { kind = doir.core.regalloc.RegisterRangeKind.vectorScratch; return true; }
+	const(char)[] stem = path;
+	if (fp.string.endsWith(path, "_register_range")) stem = path[0 .. $ - "_register_range".length];
+	else if (fp.string.endsWith(path, "_registers")) stem = path[0 .. $ - "_registers".length];
+	else return false;
+	if (stem == "assembler.caller_saved") { kind = doir.core.regalloc.RegisterRangeKind.callerSaved; return true; }
+	if (stem == "assembler.callee_saved") { kind = doir.core.regalloc.RegisterRangeKind.calleeSaved; return true; }
+	if (stem == "assembler.argument") { kind = doir.core.regalloc.RegisterRangeKind.argument; return true; }
+	if (stem == "assembler.scratch") { kind = doir.core.regalloc.RegisterRangeKind.scratch; return true; }
+	if (stem == "assembler.float_caller_saved") { kind = doir.core.regalloc.RegisterRangeKind.floatCallerSaved; return true; }
+	if (stem == "assembler.float_callee_saved") { kind = doir.core.regalloc.RegisterRangeKind.floatCalleeSaved; return true; }
+	if (stem == "assembler.float_argument") { kind = doir.core.regalloc.RegisterRangeKind.floatArgument; return true; }
+	if (stem == "assembler.float_scratch") { kind = doir.core.regalloc.RegisterRangeKind.floatScratch; return true; }
+	if (stem == "assembler.vector_caller_saved") { kind = doir.core.regalloc.RegisterRangeKind.vectorCallerSaved; return true; }
+	if (stem == "assembler.vector_callee_saved") { kind = doir.core.regalloc.RegisterRangeKind.vectorCalleeSaved; return true; }
+	if (stem == "assembler.vector_argument") { kind = doir.core.regalloc.RegisterRangeKind.vectorArgument; return true; }
+	if (stem == "assembler.vector_scratch") { kind = doir.core.regalloc.RegisterRangeKind.vectorScratch; return true; }
 	return false;
 }
 
@@ -4076,7 +4561,7 @@ private bool reportSyntaxErrors(ref const Build build, ref const doir.core.evalu
 		immutable at = diagnose.lineColumn(text, error.at);
 		out_.location = diagnose.Location(diagnose.LineColumnRange(fp.string.slice(file.path), at, at));
 		auto message = fp.string.joined("in a -D declaration, ", fp.string.slice(error.message));
-		auto hint = fp.string.clone(fp.string.slice(error.hint).length ? fp.string.slice(error.hint) : "give -D one whole declaration, as in -D\"platform_windows : compiler.pointer_sized = 1\"");
+		auto hint = fp.string.clone(fp.string.slice(error.hint).length ? fp.string.slice(error.hint) : "give -D one whole declaration, as in -D\"platform_linux : compiler.pointer_sized = 1\"");
 		if (!message.isNull) out_.message = message.get;
 		if (!hint.isNull) out_.note = hint.get;
 		if (!message.isNull && !hint.isNull && diagnose.push(manager, out_) !is null) continue;
@@ -4256,23 +4741,23 @@ version(unittest) {
 }
 
 @system unittest { // -D declarations join the builtin block, so the backends file, std and the program all see them, and their diagnostics name the command line
-	static immutable string[1] defines = ["platform_windows : compiler.pointer_sized = 1"];
+	static immutable string[1] defines = ["platform_linux : compiler.pointer_sized = 1"];
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "windows : compiler.pointer_sized = platform_windows\nx : std.u8 = 1\n", Role.program, defines[]), "the program's build opens");
+		assert(open(build, Prelude.init, "p.doir", "linux : compiler.pointer_sized = platform_linux\nx : std.u8 = 1\n", Role.program, defines[]), "the program's build opens");
 		assert(!build.tower.failed, "the tower is well formed");
 		assert(evaluate(build) != Outcome.failed, "the program reads the flag");
 	}
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "backends.doir", "named : compiler.pointer_sized = platform_windows\n", Role.backends, defines[]), "the backends file's build opens");
+		assert(open(build, Prelude.init, "backends.doir", "named : compiler.pointer_sized = platform_linux\n", Role.backends, defines[]), "the backends file's build opens");
 		assert(!build.tower.failed, "the tower is well formed");
 		foreach (ref diagnostic; fp.dynarray.slice(build.semantics.evaluation.diagnostics)) assert(diagnostic.kind != diagnose.Kind.error, "the backends file reads the flag");
 	}
 	{
-		static immutable string[1] broken = ["platform_windows : compiler.pointer_sized ="];
+		static immutable string[1] broken = ["platform_linux : compiler.pointer_sized ="];
 		Build build;
 		scope(exit) free(build);
 		assert(open(build, Prelude.init, "p.doir", "x : compiler.pointer_sized = 1\n", Role.program, broken[]), "the build opens");
@@ -4286,7 +4771,7 @@ version(unittest) {
 @system unittest { // a program's runtime lines lower in order to Mizu's opcodes, each value in its own register, and the format writes it (L-Entry, L-Lower, REG-Phys)
 	Build build;
 	scope(exit) free(build);
-	assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\ny : std.numbers.u64 = std.comptime_to_runtime(x)\nz : std.numbers.u64 = std.integer.add(y, y)\n_ : compiler.level = compiler.levels.set_host(targets.mizu)\n_ : _ = std.halt()\n"), "the build opens");
+	assert(open(build, Prelude.init, "p.doir", "x : std.u64 = 5\ny : std.u64 = std.comptime_to_runtime(x)\nz : std.u64 = std.integer.add(y, y)\n_ : compiler.level = compiler.levels.set_host(targets.mizu)\n_ : _ = std.halt()\n"), "the build opens");
 	assert(evaluate(build) == Outcome.built, "the program builds");
 	assert(build.emit.runtimeLines == 3, "its three runtime lines are lowered");
 	auto artifacts = artifactsOf(build);
@@ -4310,14 +4795,14 @@ version(unittest) {
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\ny : std.numbers.u64 = std.comptime_to_runtime(x)\nz : std.numbers.u64 = std.integer.max(y, y)\n_ : _ = std.halt()\n"), "the build opens");
+		assert(open(build, Prelude.init, "p.doir", "x : std.u64 = 5\ny : std.u64 = std.comptime_to_runtime(x)\nz : std.u64 = std.integer.maximum(y, y)\n_ : _ = std.halt()\n"), "the build opens");
 		assert(evaluate(build) == Outcome.built, "max lowers through standard.emulated.doir via I-Extern");
 		assert(artifactsOf(build).length == 1, "emits one Mizu artifact");
 	}
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\n"), "the build opens");
+		assert(open(build, Prelude.init, "p.doir", "x : std.u64 = 5\n"), "the build opens");
 		assert(evaluate(build) == Outcome.built, "a comptime program builds");
 		assert(build.emit.runtimeLines == 0, "and lowers nothing");
 		assert(artifactsOf(build).length == 0, "and writes nothing");
@@ -4347,8 +4832,8 @@ version(unittest) {
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "f_t : type = (a: std.numbers.u64) -> std.numbers.u64\nf : f_t = {\n\t_ : _ = std.return(a)\n}\n"
-			~ "c : std.numbers.u64 = 5\nr : std.numbers.u64 = std.comptime_to_runtime(c)\nx : std.numbers.u64 = f(r)\ny : std.numbers.u64 = f(x)\n_ : _ = std.halt()\n"), "the build opens");
+		assert(open(build, Prelude.init, "p.doir", "f_t : type = (a: std.u64) -> std.u64\nf : f_t = {\n\t_ : _ = std.return(a)\n}\n"
+			~ "c : std.u64 = 5\nr : std.u64 = std.comptime_to_runtime(c)\nx : std.u64 = f(r)\ny : std.u64 = f(x)\n_ : _ = std.halt()\n"), "the build opens");
 		assert(evaluate(build) == Outcome.built, "the program builds");
 		assert(build.emit.emittedFunctions == 1, "f is emitted once");
 		assert(build.emit.emittedCalls == 2, "and called twice");
@@ -4356,19 +4841,19 @@ version(unittest) {
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "_ : compiler.level = compiler.levels.set_host(targets.mizu)\nfact : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tone_c : std.numbers.u64 = 1\n\tone : std.numbers.u64 = std.comptime_to_runtime(one_c)\n"
+		assert(open(build, Prelude.init, "p.doir", "_ : compiler.level = compiler.levels.set_host(targets.mizu)\nfact : (n: std.u64) -> std.u64 = {\n"
+			~ "\tone_c : std.u64 = 1\n\tone : std.u64 = std.comptime_to_runtime(one_c)\n"
 			~ "\tdone : std.u1 = std.integer.is_less_equal(n, one)\n"
 			~ "\tbase : block = {\n\t\t_ : _ = std.return(one)\n\t}\n"
 			~ "\tkeep : block = {\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
 			~ "\t_ : void = std.if(done, base, keep)\n"
-			~ "\tprev : std.numbers.u64 = std.integer.subtract(n, one)\n"
-			~ "\tsub : std.numbers.u64 = fact(prev)\n"
-			~ "\tprod : std.numbers.u64 = std.integer.multiply(n, sub)\n"
+			~ "\tprev : std.u64 = std.integer.subtract(n, one)\n"
+			~ "\tsub : std.u64 = fact(prev)\n"
+			~ "\tprod : std.u64 = std.integer.multiply(n, sub)\n"
 			~ "\t_ : _ = std.return(prod)\n}\n"
-			~ "five_c : std.numbers.u64 = 5\nfive : std.numbers.u64 = std.comptime_to_runtime(five_c)\n"
-			~ "res : std.numbers.u64 = fact(five)\n"
-			~ "pinned : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, res, pinned)\n"
+			~ "five_c : std.u64 = 5\nfive : std.u64 = std.comptime_to_runtime(five_c)\n"
+			~ "res : std.u64 = fact(five)\n"
+			~ "pinned : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, res, pinned)\n"
 			~ "_ : _ = std.halt()\n"), "recursive factorial opens");
 		assert(evaluate(build) == Outcome.built, "recursive factorial builds with saved registers");
 		auto loaded = mizu.portable_format.fromPortable(doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
@@ -4384,13 +4869,13 @@ version(unittest) {
 		scope(exit) free(build);
 		assert(open(build, Prelude.init, "p.doir", "_ : compiler.level = compiler.levels.set_host(targets.mizu)\nlane_count : type = std.types.distinct_copy(std.u8)\n_ : type = std.types.always_comptime(lane_count)\n"
 			~ "scale : (T: type, lanes: lane_count, v: T) -> T = {\n\tbits : T = std.numbers.widen(lanes)\n\tfactor : T = std.comptime_to_runtime(bits)\n\tproduct : T = std.integer.multiply(v, factor)\n\t_ : _ = std.return(product)\n}\n"
-			~ "four : lane_count = 4\nthree : lane_count = 3\nfive_c : std.numbers.u64 = 5\nten_c : std.numbers.u64 = 10\nseven_c : std.numbers.u64 = 7\n"
-			~ "five : std.numbers.u64 = std.comptime_to_runtime(five_c)\nten : std.numbers.u64 = std.comptime_to_runtime(ten_c)\nseven : std.numbers.u64 = std.comptime_to_runtime(seven_c)\n"
-			~ "twenty : std.numbers.u64 = scale(std.numbers.u64, four, five)\nthirty : std.numbers.u64 = scale(std.numbers.u64, three, ten)\ntwenty_one : std.numbers.u64 = scale(std.numbers.u64, three, seven)\n"
-			~ "r1 : compiler.assembler.register = 30\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, twenty, r1)\n"
-			~ "r2 : compiler.assembler.register = 31\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, thirty, r2)\n"
-			~ "r3 : compiler.assembler.register = 32\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, twenty_one, r3)\n"
-			~ "keep : std.numbers.u64 = std.integer.add(twenty, thirty)\ntotal : std.numbers.u64 = std.integer.add(keep, twenty_one)\n_ : _ = std.halt()\n"), "the build opens");
+			~ "four : lane_count = 4\nthree : lane_count = 3\nfive_c : std.u64 = 5\nten_c : std.u64 = 10\nseven_c : std.u64 = 7\n"
+			~ "five : std.u64 = std.comptime_to_runtime(five_c)\nten : std.u64 = std.comptime_to_runtime(ten_c)\nseven : std.u64 = std.comptime_to_runtime(seven_c)\n"
+			~ "twenty : std.u64 = scale(std.u64, four, five)\nthirty : std.u64 = scale(std.u64, three, ten)\ntwenty_one : std.u64 = scale(std.u64, three, seven)\n"
+			~ "r1 : compiler.assembler.register = 30\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, twenty, r1)\n"
+			~ "r2 : compiler.assembler.register = 31\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, thirty, r2)\n"
+			~ "r3 : compiler.assembler.register = 32\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, twenty_one, r3)\n"
+			~ "keep : std.u64 = std.integer.add(twenty, thirty)\ntotal : std.u64 = std.integer.add(keep, twenty_one)\n_ : _ = std.halt()\n"), "the build opens");
 		assert(evaluate(build) == Outcome.built, "specialized calls build (C-Specialize, C-RuntimeParam)");
 		assert(build.emit.emittedFunctions == 2, "two specializations: four and three lanes");
 		assert(build.emit.emittedCalls == 3, "across three calls");
@@ -4407,12 +4892,12 @@ version(unittest) {
 }
 
 @system unittest { // a looping comptime call runs on Mizu, its code cut back out, and an endless one stops at its time limit (C-Interpret, IL-Steps)
-	enum loop(string limit) = "u64_pointer : type = std.types.pointer(std.numbers.u64)\nspin : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tcell : u64_pointer = std.stack.allocate(std.numbers.u64)\n\t_ : std.numbers.u64 = std.pointers.store(cell, n)\n"
-		~ "\tmore : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tlimit : std.numbers.u64 = " ~ limit ~ "\n\t\tgoing : std.u1 = std.integer.is_less(current, limit)\n\t\t_ : _ = std.block_result(going)\n\t}\n"
-		~ "\tstep : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tone : std.numbers.u64 = 1\n\t\tnext : std.numbers.u64 = std.integer.add(current, one)\n\t\t_ : std.numbers.u64 = std.pointers.store(cell, next)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
-		~ "\t_ : void = std.while(more, step)\n\tresult : std.numbers.u64 = std.pointers.load(cell)\n\t_ : _ = std.return(result)\n}\n"
-		~ "zero : std.numbers.u64 = 0\nr : std.numbers.u64 = spin(zero)\n";
+	enum loop(string limit) = "u64_pointer : type = std.types.pointer(std.u64)\nspin : (n: std.u64) -> std.u64 = {\n"
+		~ "\tcell : u64_pointer = std.stack.allocate(std.u64)\n\t_ : std.u64 = std.pointers.store(cell, n)\n"
+		~ "\tmore : block = {\n\t\tcurrent : std.u64 = std.pointers.load(cell)\n\t\tlimit : std.u64 = " ~ limit ~ "\n\t\tgoing : std.u1 = std.integer.is_less(current, limit)\n\t\t_ : _ = std.block_result(going)\n\t}\n"
+		~ "\tstep : block = {\n\t\tcurrent : std.u64 = std.pointers.load(cell)\n\t\tone : std.u64 = 1\n\t\tnext : std.u64 = std.integer.add(current, one)\n\t\t_ : std.u64 = std.pointers.store(cell, next)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+		~ "\t_ : void = std.while(more, step)\n\tresult : std.u64 = std.pointers.load(cell)\n\t_ : _ = std.return(result)\n}\n"
+		~ "zero : std.u64 = 0\nr : std.u64 = spin(zero)\n";
 	{
 		Build build;
 		scope(exit) free(build);
@@ -4436,17 +4921,17 @@ version(unittest) {
 }
 
 @system unittest { // Mizu comptime runs dispatch dynamic HostServices hooks: diagnostics.assert, untaken runtime branches, numeric hooks, and meta.types (H-Hook)
-	enum checkedLoop(string limit) = "u64_pointer : type = std.types.pointer(std.numbers.u64)\nrun : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tcell : u64_pointer = std.stack.allocate(std.numbers.u64)\n\t_ : std.numbers.u64 = std.pointers.store(cell, n)\n"
-		~ "\tmore : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tlimit : std.numbers.u64 = " ~ limit ~ "\n\t\tgoing : std.u1 = std.integer.is_less(current, limit)\n\t\t_ : _ = std.block_result(going)\n\t}\n"
-		~ "\tstep : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tone : std.numbers.u64 = 1\n\t\tnext : std.numbers.u64 = std.integer.add(current, one)\n"
-		~ "\t\tcap : std.numbers.u64 = 10\n\t\tok : std.u1 = std.integer.is_less_equal(next, cap)\n\t\tmsg : std.c_string = \"loop exceeded bound\"\n\t\t_ : void = std.diagnostics.assert(ok, msg)\n"
-		~ "\t\t_ : std.numbers.u64 = std.pointers.store(cell, next)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
-		~ "\t_ : void = std.while(more, step)\n\tcount : std.numbers.u64 = std.pointers.load(cell)\n"
-		~ "\tfloor : std.numbers.u64 = 3\n\tbest : std.numbers.u64 = std.integer.max(count, floor)\n"
-		~ "\tarr : type = std.types.array(std.u8, best)\n\tbits : std.numbers.u64 = std.types.size_bits(arr)\n"
+	enum checkedLoop(string limit) = "u64_pointer : type = std.types.pointer(std.u64)\nrun : (n: std.u64) -> std.u64 = {\n"
+		~ "\tcell : u64_pointer = std.stack.allocate(std.u64)\n\t_ : std.u64 = std.pointers.store(cell, n)\n"
+		~ "\tmore : block = {\n\t\tcurrent : std.u64 = std.pointers.load(cell)\n\t\tlimit : std.u64 = " ~ limit ~ "\n\t\tgoing : std.u1 = std.integer.is_less(current, limit)\n\t\t_ : _ = std.block_result(going)\n\t}\n"
+		~ "\tstep : block = {\n\t\tcurrent : std.u64 = std.pointers.load(cell)\n\t\tone : std.u64 = 1\n\t\tnext : std.u64 = std.integer.add(current, one)\n"
+		~ "\t\tcap : std.u64 = 10\n\t\tok : std.u1 = std.integer.is_less_equal(next, cap)\n\t\tmsg : std.null_terminated_string = \"loop exceeded bound\"\n\t\t_ : void = std.diagnostics.assert(ok, msg)\n"
+		~ "\t\t_ : std.u64 = std.pointers.store(cell, next)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+		~ "\t_ : void = std.while(more, step)\n\tcount : std.u64 = std.pointers.load(cell)\n"
+		~ "\tfloor : std.u64 = 3\n\tbest : std.u64 = std.integer.maximum(count, floor)\n"
+		~ "\tarr : type = std.types.array(std.u8, best)\n\tbits : std.u64 = std.types.size_bits(arr)\n"
 		~ "\t_ : _ = std.return(bits)\n}\n"
-		~ "zero : std.numbers.u64 = 0\nr : std.numbers.u64 = run(zero)\n";
+		~ "zero : std.u64 = 0\nr : std.u64 = run(zero)\n";
 	{
 		Build build;
 		scope(exit) free(build);
@@ -4467,13 +4952,13 @@ version(unittest) {
 	}
 	{
 		// An assertion inside an untaken runtime branch must not fire eagerly during lowering.
-		enum branchAssert(string start) = "u64_pointer : type = std.types.pointer(std.numbers.u64)\ncheck_branch : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tcell : u64_pointer = std.stack.allocate(std.numbers.u64)\n\t_ : std.numbers.u64 = std.pointers.store(cell, n)\n"
-			~ "\tv : std.numbers.u64 = std.pointers.load(cell)\n\tzero : std.numbers.u64 = 0\n\tnonzero : std.u1 = std.integer.is_not_equal(v, zero)\n"
-			~ "\tbad : block = {\n\t\tno : std.u1 = 0\n\t\tmsg : std.c_string = \"branch taken\"\n\t\t_ : void = std.diagnostics.assert(no, msg)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+		enum branchAssert(string start) = "u64_pointer : type = std.types.pointer(std.u64)\ncheck_branch : (n: std.u64) -> std.u64 = {\n"
+			~ "\tcell : u64_pointer = std.stack.allocate(std.u64)\n\t_ : std.u64 = std.pointers.store(cell, n)\n"
+			~ "\tv : std.u64 = std.pointers.load(cell)\n\tzero : std.u64 = 0\n\tnonzero : std.u1 = std.integer.is_not_equal(v, zero)\n"
+			~ "\tbad : block = {\n\t\tno : std.u1 = 0\n\t\tmsg : std.null_terminated_string = \"branch taken\"\n\t\t_ : void = std.diagnostics.assert(no, msg)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
 			~ "\tgood : block = {\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
 			~ "\t_ : void = std.if(nonzero, bad, good)\n\t_ : _ = std.return(v)\n}\n"
-			~ "input : std.numbers.u64 = " ~ start ~ "\nr : std.numbers.u64 = check_branch(input)\n";
+			~ "input : std.u64 = " ~ start ~ "\nr : std.u64 = check_branch(input)\n";
 		Build okBuild;
 		scope(exit) free(okBuild);
 		assert(open(okBuild, Prelude.init, "p.doir", branchAssert!"0"), "untaken branch build opens");
@@ -4487,13 +4972,13 @@ version(unittest) {
 }
 
 @system unittest { // A Mizu comptime function can return a constructed `type` handle directly to the caller (H-Hook)
-	enum source = "u64_pointer : type = std.types.pointer(std.numbers.u64)\nmake_array : (n: std.numbers.u64) -> type = {\n"
-		~ "\tcell : u64_pointer = std.stack.allocate(std.numbers.u64)\n\t_ : std.numbers.u64 = std.pointers.store(cell, n)\n"
-		~ "\tmore : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tlimit : std.numbers.u64 = 6\n\t\tgoing : std.u1 = std.integer.is_less(current, limit)\n\t\t_ : _ = std.block_result(going)\n\t}\n"
-		~ "\tstep : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tone : std.numbers.u64 = 1\n\t\tnext : std.numbers.u64 = std.integer.add(current, one)\n\t\t_ : std.numbers.u64 = std.pointers.store(cell, next)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
-		~ "\t_ : void = std.while(more, step)\n\tcount : std.numbers.u64 = std.pointers.load(cell)\n"
+	enum source = "u64_pointer : type = std.types.pointer(std.u64)\nmake_array : (n: std.u64) -> type = {\n"
+		~ "\tcell : u64_pointer = std.stack.allocate(std.u64)\n\t_ : std.u64 = std.pointers.store(cell, n)\n"
+		~ "\tmore : block = {\n\t\tcurrent : std.u64 = std.pointers.load(cell)\n\t\tlimit : std.u64 = 6\n\t\tgoing : std.u1 = std.integer.is_less(current, limit)\n\t\t_ : _ = std.block_result(going)\n\t}\n"
+		~ "\tstep : block = {\n\t\tcurrent : std.u64 = std.pointers.load(cell)\n\t\tone : std.u64 = 1\n\t\tnext : std.u64 = std.integer.add(current, one)\n\t\t_ : std.u64 = std.pointers.store(cell, next)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+		~ "\t_ : void = std.while(more, step)\n\tcount : std.u64 = std.pointers.load(cell)\n"
 		~ "\tarr : type = std.types.array(std.u8, count)\n\t_ : _ = std.return(arr)\n}\n"
-		~ "zero : std.numbers.u64 = 0\nT : type = make_array(zero)\nbits : std.numbers.u64 = std.types.size_bits(T)\n";
+		~ "zero : std.u64 = 0\nT : type = make_array(zero)\nbits : std.u64 = std.types.size_bits(T)\n";
 	Build build;
 	scope(exit) free(build);
 	assert(open(build, Prelude.init, "p.doir", source), "type-returning comptime build opens");
@@ -4504,12 +4989,12 @@ version(unittest) {
 	assert(build.comptime.runs == 1, "one Mizu run constructed the type");
 }
 
-@system unittest { // std.types.array_size folds; comptime_to_runtime rejects functions (C-FnType) and runtime values (C-ToRuntime); emitted constant return is C-Term
+@system unittest { // std.types.element_count folds; comptime_to_runtime rejects functions (C-FnType) and runtime values (C-ToRuntime); emitted constant return is C-Term
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "count : std.pointer_sized = 6\narr : type = std.types.array(std.u8, count)\nlen : std.pointer_sized = std.types.array_size(arr)\n"), "array_size build opens");
-		assert(evaluate(build) == Outcome.built, "std.types.array_size folds cleanly");
+		assert(open(build, Prelude.init, "p.doir", "count : std.pointer_sized = 6\narr : type = std.types.array(std.u8, count)\nlen : std.pointer_sized = std.types.element_count(arr)\n"), "array_size build opens");
+		assert(evaluate(build) == Outcome.built, "std.types.element_count folds cleanly");
 		const value = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 2));
 		assert(!value.isNull, "array_size produced a comptime value");
 		assert(value.get.bits == 6, "array_size returns element count");
@@ -4541,14 +5026,14 @@ version(unittest) {
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "msg : std.c_string = \"hello\"\nrt : std.c_string = std.comptime_to_runtime(msg)\n"), "raw string build opens");
+		assert(open(build, Prelude.init, "p.doir", "msg : std.null_terminated_string = \"hello\"\nrt : std.null_terminated_string = std.comptime_to_runtime(msg)\n"), "raw string build opens");
 		assert(evaluate(build) == Outcome.failed, "raw string literal rejected by comptime_to_runtime");
 		assert(fp.string.startsWith(fp.string.slice(build.semantics.evaluation.diagnostics[0].message), "MEM-String:"), "reports MEM-String");
 	}
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "msg : std.c_string = \"hello\"\nslot : std.c_string = std.static.allocate_read_only(msg)\nrt : std.c_string = std.comptime_to_runtime(slot)\n_ : _ = std.halt()\n"), "static string build opens");
+		assert(open(build, Prelude.init, "p.doir", "msg : std.null_terminated_string = \"hello\"\nslot : std.null_terminated_string = std.static.allocate_read_only(msg)\nrt : std.null_terminated_string = std.comptime_to_runtime(slot)\n_ : _ = std.halt()\n"), "static string build opens");
 		assert(evaluate(build) == Outcome.built, "static.allocate_read_only pointer passes comptime_to_runtime");
 	}
 	{
@@ -4578,16 +5063,16 @@ version(unittest) {
 		// Constrained 2-register pool forces automatic spill reload/store on Mizu and computes the exact sum.
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "spill.doir", "sum6 : (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64, d: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\ts1 : std.numbers.u64 = std.integer.add(a, b)\n\ts2 : std.numbers.u64 = std.integer.add(c, d)\n"
-			~ "\ts3 : std.numbers.u64 = std.integer.add(a, c)\n\ts4 : std.numbers.u64 = std.integer.add(b, d)\n"
-			~ "\tp1 : std.numbers.u64 = std.integer.add(s1, s2)\n\tp2 : std.numbers.u64 = std.integer.add(s3, s4)\n"
-			~ "\ttotal : std.numbers.u64 = std.integer.add(p1, p2)\n\t_ : _ = std.return(total)\n}\n"
-			~ "c1 : std.numbers.u64 = 10\nc2 : std.numbers.u64 = 20\nc3 : std.numbers.u64 = 30\nc4 : std.numbers.u64 = 40\n"
-			~ "v1 : std.numbers.u64 = std.comptime_to_runtime(c1)\nv2 : std.numbers.u64 = std.comptime_to_runtime(c2)\n"
-			~ "v3 : std.numbers.u64 = std.comptime_to_runtime(c3)\nv4 : std.numbers.u64 = std.comptime_to_runtime(c4)\n"
-			~ "out : std.numbers.u64 = sum6(v1, v2, v3, v4)\n"
-			~ "r1 : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, out, r1)\n"
+		assert(open(build, Prelude.init, "spill.doir", "sum6 : (a: std.u64, b: std.u64, c: std.u64, d: std.u64) -> std.u64 = {\n"
+			~ "\ts1 : std.u64 = std.integer.add(a, b)\n\ts2 : std.u64 = std.integer.add(c, d)\n"
+			~ "\ts3 : std.u64 = std.integer.add(a, c)\n\ts4 : std.u64 = std.integer.add(b, d)\n"
+			~ "\tp1 : std.u64 = std.integer.add(s1, s2)\n\tp2 : std.u64 = std.integer.add(s3, s4)\n"
+			~ "\ttotal : std.u64 = std.integer.add(p1, p2)\n\t_ : _ = std.return(total)\n}\n"
+			~ "c1 : std.u64 = 10\nc2 : std.u64 = 20\nc3 : std.u64 = 30\nc4 : std.u64 = 40\n"
+			~ "v1 : std.u64 = std.comptime_to_runtime(c1)\nv2 : std.u64 = std.comptime_to_runtime(c2)\n"
+			~ "v3 : std.u64 = std.comptime_to_runtime(c3)\nv4 : std.u64 = std.comptime_to_runtime(c4)\n"
+			~ "out : std.u64 = sum6(v1, v2, v3, v4)\n"
+			~ "r1 : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, out, r1)\n"
 			~ "_ : compiler.level = compiler.levels.set_host(targets.mizu)\n"
 			~ "_ : _ = std.halt()\n"), "spill program opens");
 		immutable target = build.tower.levels[build.tower.host].root;
@@ -4624,31 +5109,31 @@ version(unittest) {
 		// Value-yielding runtime std.if (copy + share_register), explicit share_register, fixed-frame while loop, and floats execute on Mizu.
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "features.doir", "u64_ptr : type = std.types.pointer(std.numbers.u64)\n"
-			~ "pick : (cond: std.u1, a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
+		assert(open(build, Prelude.init, "features.doir", "u64_ptr : type = std.types.pointer(std.u64)\n"
+			~ "pick : (cond: std.u1, a: std.u64, b: std.u64) -> std.u64 = {\n"
 			~ "\tthen_b : block = {\n\t\t_ : _ = std.block_result(a)\n\t}\n"
 			~ "\telse_b : block = {\n\t\t_ : _ = std.block_result(b)\n\t}\n"
-			~ "\tjoined : std.numbers.u64 = std.if(cond, then_b, else_b)\n"
+			~ "\tjoined : std.u64 = std.if(cond, then_b, else_b)\n"
 			~ "\t_ : _ = std.return(joined)\n}\n"
-			~ "sum_to : (limit: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tacc : u64_ptr = std.stack.allocate(std.numbers.u64)\n"
-			~ "\tidx : u64_ptr = std.stack.allocate(std.numbers.u64)\n"
-			~ "\tz_c : std.numbers.u64 = 0\n\tz : std.numbers.u64 = std.comptime_to_runtime(z_c)\n"
-			~ "\t_ : std.numbers.u64 = std.pointers.store(acc, z)\n\t_ : std.numbers.u64 = std.pointers.store(idx, z)\n"
-			~ "\tmore : block = {\n\t\ti : std.numbers.u64 = std.pointers.load(idx)\n\t\tg : std.u1 = std.integer.is_less(i, limit)\n\t\t_ : _ = std.block_result(g)\n\t}\n"
-			~ "\tstep : block = {\n\t\ti : std.numbers.u64 = std.pointers.load(idx)\n\t\ts : std.numbers.u64 = std.pointers.load(acc)\n"
-			~ "\t\tns : std.numbers.u64 = std.integer.add(s, i)\n\t\t_ : std.numbers.u64 = std.pointers.store(acc, ns)\n"
-			~ "\t\to_c : std.numbers.u64 = 1\n\t\to : std.numbers.u64 = std.comptime_to_runtime(o_c)\n"
-			~ "\t\tni : std.numbers.u64 = std.integer.add(i, o)\n\t\t_ : std.numbers.u64 = std.pointers.store(idx, ni)\n"
+			~ "sum_to : (limit: std.u64) -> std.u64 = {\n"
+			~ "\tacc : u64_ptr = std.stack.allocate(std.u64)\n"
+			~ "\tidx : u64_ptr = std.stack.allocate(std.u64)\n"
+			~ "\tz_c : std.u64 = 0\n\tz : std.u64 = std.comptime_to_runtime(z_c)\n"
+			~ "\t_ : std.u64 = std.pointers.store(acc, z)\n\t_ : std.u64 = std.pointers.store(idx, z)\n"
+			~ "\tmore : block = {\n\t\ti : std.u64 = std.pointers.load(idx)\n\t\tg : std.u1 = std.integer.is_less(i, limit)\n\t\t_ : _ = std.block_result(g)\n\t}\n"
+			~ "\tstep : block = {\n\t\ti : std.u64 = std.pointers.load(idx)\n\t\ts : std.u64 = std.pointers.load(acc)\n"
+			~ "\t\tns : std.u64 = std.integer.add(s, i)\n\t\t_ : std.u64 = std.pointers.store(acc, ns)\n"
+			~ "\t\to_c : std.u64 = 1\n\t\to : std.u64 = std.comptime_to_runtime(o_c)\n"
+			~ "\t\tni : std.u64 = std.integer.add(i, o)\n\t\t_ : std.u64 = std.pointers.store(idx, ni)\n"
 			~ "\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
-			~ "\t_ : void = std.while(more, step)\n\tout : std.numbers.u64 = std.pointers.load(acc)\n\t_ : _ = std.return(out)\n}\n"
+			~ "\t_ : void = std.while(more, step)\n\tout : std.u64 = std.pointers.load(acc)\n\t_ : _ = std.return(out)\n}\n"
 			~ "yes_c : std.u1 = 1\nyes : std.u1 = std.comptime_to_runtime(yes_c)\n"
-			~ "c7 : std.numbers.u64 = 7\nc9 : std.numbers.u64 = 9\nc6 : std.numbers.u64 = 6\n"
-			~ "r7 : std.numbers.u64 = std.comptime_to_runtime(c7)\nr9 : std.numbers.u64 = std.comptime_to_runtime(c9)\nr6 : std.numbers.u64 = std.comptime_to_runtime(c6)\n"
-			~ "picked : std.numbers.u64 = pick(yes, r7, r9)\nlooped : std.numbers.u64 = sum_to(r6)\n"
-			~ "reg1 : compiler.assembler.register = 30\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, picked, reg1)\n"
-			~ "reg2 : compiler.assembler.register = 31\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, looped, reg2)\n"
-			~ "keep : std.numbers.u64 = std.integer.add(picked, looped)\n_ : compiler.level = compiler.levels.set_host(targets.mizu)\n_ : _ = std.halt()\n"), "features build opens");
+			~ "c7 : std.u64 = 7\nc9 : std.u64 = 9\nc6 : std.u64 = 6\n"
+			~ "r7 : std.u64 = std.comptime_to_runtime(c7)\nr9 : std.u64 = std.comptime_to_runtime(c9)\nr6 : std.u64 = std.comptime_to_runtime(c6)\n"
+			~ "picked : std.u64 = pick(yes, r7, r9)\nlooped : std.u64 = sum_to(r6)\n"
+			~ "reg1 : compiler.assembler.register = 30\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, picked, reg1)\n"
+			~ "reg2 : compiler.assembler.register = 31\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, looped, reg2)\n"
+			~ "keep : std.u64 = std.integer.add(picked, looped)\n_ : compiler.level = compiler.levels.set_host(targets.mizu)\n_ : _ = std.halt()\n"), "features build opens");
 		assert(evaluate(build) == Outcome.built, "features program builds cleanly");
 		auto loaded = mizu.portable_format.fromPortable(doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
 		assert(!loaded.isNull, "Mizu loads features binary");
@@ -4669,10 +5154,10 @@ version(unittest) {
 		scope(exit) doir.core.strings.free(strings);
 		engine.strings = &strings;
 		immutable file = doir.source.addFile(engine, strings, "inc.doir");
-		enum versionOne = "foo : (x: std.numbers.u64) -> std.numbers.u64 = {\n\tone_c : std.numbers.u64 = 1\n\tone : std.numbers.u64 = std.comptime_to_runtime(one_c)\n\tout : std.numbers.u64 = std.integer.add(x, one)\n\t_ : _ = std.return(out)\n}\n"
-			~ "bar : (x: std.numbers.u64) -> std.numbers.u64 = {\n\ttwo_c : std.numbers.u64 = 2\n\ttwo : std.numbers.u64 = std.comptime_to_runtime(two_c)\n\tout : std.numbers.u64 = std.integer.add(x, two)\n\t_ : _ = std.return(out)\n}\n";
-		enum versionTwo = "foo : (x: std.numbers.u64) -> std.numbers.u64 = {\n\tthree_c : std.numbers.u64 = 3\n\tthree : std.numbers.u64 = std.comptime_to_runtime(three_c)\n\tout : std.numbers.u64 = std.integer.add(x, three)\n\t_ : _ = std.return(out)\n}\n"
-			~ "bar : (x: std.numbers.u64) -> std.numbers.u64 = {\n\ttwo_c : std.numbers.u64 = 2\n\ttwo : std.numbers.u64 = std.comptime_to_runtime(two_c)\n\tout : std.numbers.u64 = std.integer.add(x, two)\n\t_ : _ = std.return(out)\n}\n";
+		enum versionOne = "foo : (x: std.u64) -> std.u64 = {\n\tone_c : std.u64 = 1\n\tone : std.u64 = std.comptime_to_runtime(one_c)\n\tout : std.u64 = std.integer.add(x, one)\n\t_ : _ = std.return(out)\n}\n"
+			~ "bar : (x: std.u64) -> std.u64 = {\n\ttwo_c : std.u64 = 2\n\ttwo : std.u64 = std.comptime_to_runtime(two_c)\n\tout : std.u64 = std.integer.add(x, two)\n\t_ : _ = std.return(out)\n}\n";
+		enum versionTwo = "foo : (x: std.u64) -> std.u64 = {\n\tthree_c : std.u64 = 3\n\tthree : std.u64 = std.comptime_to_runtime(three_c)\n\tout : std.u64 = std.integer.add(x, three)\n\t_ : _ = std.return(out)\n}\n"
+			~ "bar : (x: std.u64) -> std.u64 = {\n\ttwo_c : std.u64 = 2\n\ttwo : std.u64 = std.comptime_to_runtime(two_c)\n\tout : std.u64 = std.integer.add(x, two)\n\t_ : _ = std.return(out)\n}\n";
 		assert(doir.source.commit(engine, strings, file, versionOne) == 0, "commits version one");
 		Build build;
 		scope(exit) free(build);
@@ -4767,9 +5252,9 @@ version(unittest) {
 	Build build;
 	scope(exit) free(build);
 	assert(open(build, Prelude.init, "slice5_prog.doir", "// backends: bin/slice5_backends.doir\n"
-		~ "msg : std.c_string = \"Hi!\"\n"
-		~ "slot : std.c_string = std.static.allocate_read_only(msg)\n"
-		~ "rt : std.c_string = std.comptime_to_runtime(slot)\n"
+		~ "msg : std.null_terminated_string = \"Hi!\"\n"
+		~ "slot : std.null_terminated_string = std.static.allocate_read_only(msg)\n"
+		~ "rt : std.null_terminated_string = std.comptime_to_runtime(slot)\n"
 		~ "_ : _ = std.halt()\n"), "slice5 program opens");
 	assert(evaluate(build) == Outcome.built, "slice5 program builds with writer floor queries");
 	assert(artifactsOf(build).length == 1, "one summary artifact emitted");
@@ -4801,7 +5286,7 @@ version(unittest) {
 		~ "\t\tu1 : type = compiler.base_type(%1, %1)\n\t\tu8 : type = compiler.base_type(%8, %8)\n\t\tu32 : type = compiler.base_type(%32, %32)\n\t\tu64 : type = compiler.base_type(%64, %64)\n"
 		~ "\t\tpointer_sized : alias = u64\n\t\ti64 : type = compiler.signed_base_type(%64, %64)\n\t\tpointer_difference : alias = i64\n\t\tbyte_order : compiler.pointer_sized = 0\n"
 		~ "\t\tr0 : compiler.assembler.register = 0\n\t\tr7 : compiler.assembler.register = 7\n"
-		~ "\t\t_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(r0, r7)\n"
+		~ "\t\t_ : compiler.assembler.register = compiler.assembler.caller_saved_register_range(r0, r7)\n"
 		~ "\t\t_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()\n"
 		~ "\t}\n"
 		~ "\texport std : namespace = {\n"
@@ -4862,17 +5347,17 @@ version(unittest) {
 	Build build;
 	scope(exit) free(build);
 	assert(open(build, Prelude.init, "slice6_prog.doir", "// backends: bin/slice6_backends.doir\n"
-		~ "u64_ptr : type = std.types.pointer(std.numbers.u64)\n"
-		~ "sum_to : (limit: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tacc : u64_ptr = std.stack.allocate(std.numbers.u64)\n\tidx : u64_ptr = std.stack.allocate(std.numbers.u64)\n"
-		~ "\tz : std.numbers.u64 = 0\n\t_ : std.numbers.u64 = std.pointers.store(acc, z)\n\t_ : std.numbers.u64 = std.pointers.store(idx, z)\n"
-		~ "\tmore : block = {\n\t\ti : std.numbers.u64 = std.pointers.load(idx)\n\t\tg : std.u1 = std.integer.is_less(i, limit)\n\t\t_ : _ = std.block_result(g)\n\t}\n"
-		~ "\tstep : block = {\n\t\ti : std.numbers.u64 = std.pointers.load(idx)\n\t\ts : std.numbers.u64 = std.pointers.load(acc)\n"
-		~ "\t\tns : std.numbers.u64 = std.integer.add(s, i)\n\t\t_ : std.numbers.u64 = std.pointers.store(acc, ns)\n"
-		~ "\t\tone : std.numbers.u64 = 1\n\t\tni : std.numbers.u64 = std.integer.add(i, one)\n\t\t_ : std.numbers.u64 = std.pointers.store(idx, ni)\n"
+		~ "u64_ptr : type = std.types.pointer(std.u64)\n"
+		~ "sum_to : (limit: std.u64) -> std.u64 = {\n"
+		~ "\tacc : u64_ptr = std.stack.allocate(std.u64)\n\tidx : u64_ptr = std.stack.allocate(std.u64)\n"
+		~ "\tz : std.u64 = 0\n\t_ : std.u64 = std.pointers.store(acc, z)\n\t_ : std.u64 = std.pointers.store(idx, z)\n"
+		~ "\tmore : block = {\n\t\ti : std.u64 = std.pointers.load(idx)\n\t\tg : std.u1 = std.integer.is_less(i, limit)\n\t\t_ : _ = std.block_result(g)\n\t}\n"
+		~ "\tstep : block = {\n\t\ti : std.u64 = std.pointers.load(idx)\n\t\ts : std.u64 = std.pointers.load(acc)\n"
+		~ "\t\tns : std.u64 = std.integer.add(s, i)\n\t\t_ : std.u64 = std.pointers.store(acc, ns)\n"
+		~ "\t\tone : std.u64 = 1\n\t\tni : std.u64 = std.integer.add(i, one)\n\t\t_ : std.u64 = std.pointers.store(idx, ni)\n"
 		~ "\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
-		~ "\t_ : void = std.while(more, step)\n\tout : std.numbers.u64 = std.pointers.load(acc)\n\t_ : _ = std.return(out)\n}\n"
-		~ "six : std.numbers.u64 = 6\nfolded : std.numbers.u64 = sum_to(six)\n"
+		~ "\t_ : void = std.while(more, step)\n\tout : std.u64 = std.pointers.load(acc)\n\t_ : _ = std.return(out)\n}\n"
+		~ "six : std.u64 = 6\nfolded : std.u64 = sum_to(six)\n"
 		~ "_ : void = tiny.emit_marker()\n"), "non-Mizu target build opens");
 	assert(evaluate(build) == Outcome.built, "comptime loop and looping write_object both run on non-Mizu target");
 	const folded = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 3));
@@ -4928,47 +5413,47 @@ version(unittest) {
 }
 
 @system unittest { // Slice 7a: x86_64.doir executes recursion, >6 stack arguments, signed/unsigned arithmetic, div/rem, shifts, and narrow widths natively
-	enum sourceText = "fact : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tone : std.numbers.u64 = 1\n\tr_one : std.numbers.u64 = std.comptime_to_runtime(one)\n"
+	enum sourceText = "fact : (n: std.u64) -> std.u64 = {\n"
+		~ "\tone : std.u64 = 1\n\tr_one : std.u64 = std.comptime_to_runtime(one)\n"
 		~ "\tbase : std.u1 = std.integer.is_less_equal(n, r_one)\n"
 		~ "\tt : block = {\n\t\t_ : _ = std.block_result(r_one)\n\t}\n"
-		~ "\tf : block = {\n\t\tprev : std.numbers.u64 = std.integer.subtract(n, r_one)\n"
-		~ "\t\tsub : std.numbers.u64 = fact(prev)\n\t\tprod : std.numbers.u64 = std.integer.multiply(n, sub)\n"
+		~ "\tf : block = {\n\t\tprev : std.u64 = std.integer.subtract(n, r_one)\n"
+		~ "\t\tsub : std.u64 = fact(prev)\n\t\tprod : std.u64 = std.integer.multiply(n, sub)\n"
 		~ "\t\t_ : _ = std.block_result(prod)\n\t}\n"
-		~ "\tans : std.numbers.u64 = std.if(base, t, f)\n\t_ : _ = std.return(ans)\n}\n"
-		~ "weighted8 : (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64, d: std.numbers.u64, e: std.numbers.u64, f: std.numbers.u64, g: std.numbers.u64, h: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\t%2 : std.numbers.u64 = 2\n\t%3 : std.numbers.u64 = 3\n\t%4 : std.numbers.u64 = 4\n\t%5 : std.numbers.u64 = 5\n\t%6 : std.numbers.u64 = 6\n\t%7 : std.numbers.u64 = 7\n\t%8 : std.numbers.u64 = 8\n"
-		~ "\tr2 : std.numbers.u64 = std.comptime_to_runtime(%2)\n\tr3 : std.numbers.u64 = std.comptime_to_runtime(%3)\n\tr4 : std.numbers.u64 = std.comptime_to_runtime(%4)\n"
-		~ "\tr5 : std.numbers.u64 = std.comptime_to_runtime(%5)\n\tr6 : std.numbers.u64 = std.comptime_to_runtime(%6)\n\tr7 : std.numbers.u64 = std.comptime_to_runtime(%7)\n\tr8 : std.numbers.u64 = std.comptime_to_runtime(%8)\n"
-		~ "\tp2 : std.numbers.u64 = std.integer.multiply(b, r2)\n\ts0 : std.numbers.u64 = std.integer.add(a, p2)\n"
-		~ "\tp3 : std.numbers.u64 = std.integer.multiply(c, r3)\n\ts1 : std.numbers.u64 = std.integer.add(s0, p3)\n"
-		~ "\tp4 : std.numbers.u64 = std.integer.multiply(d, r4)\n\ts2 : std.numbers.u64 = std.integer.add(s1, p4)\n"
-		~ "\tp5 : std.numbers.u64 = std.integer.multiply(e, r5)\n\ts3 : std.numbers.u64 = std.integer.add(s2, p5)\n"
-		~ "\tp6 : std.numbers.u64 = std.integer.multiply(f, r6)\n\ts4 : std.numbers.u64 = std.integer.add(s3, p6)\n"
-		~ "\tp7 : std.numbers.u64 = std.integer.multiply(g, r7)\n\ts5 : std.numbers.u64 = std.integer.add(s4, p7)\n"
-		~ "\tp8 : std.numbers.u64 = std.integer.multiply(h, r8)\n\ts6 : std.numbers.u64 = std.integer.add(s5, p8)\n"
+		~ "\tans : std.u64 = std.if(base, t, f)\n\t_ : _ = std.return(ans)\n}\n"
+		~ "weighted8 : (a: std.u64, b: std.u64, c: std.u64, d: std.u64, e: std.u64, f: std.u64, g: std.u64, h: std.u64) -> std.u64 = {\n"
+		~ "\t%2 : std.u64 = 2\n\t%3 : std.u64 = 3\n\t%4 : std.u64 = 4\n\t%5 : std.u64 = 5\n\t%6 : std.u64 = 6\n\t%7 : std.u64 = 7\n\t%8 : std.u64 = 8\n"
+		~ "\tr2 : std.u64 = std.comptime_to_runtime(%2)\n\tr3 : std.u64 = std.comptime_to_runtime(%3)\n\tr4 : std.u64 = std.comptime_to_runtime(%4)\n"
+		~ "\tr5 : std.u64 = std.comptime_to_runtime(%5)\n\tr6 : std.u64 = std.comptime_to_runtime(%6)\n\tr7 : std.u64 = std.comptime_to_runtime(%7)\n\tr8 : std.u64 = std.comptime_to_runtime(%8)\n"
+		~ "\tp2 : std.u64 = std.integer.multiply(b, r2)\n\ts0 : std.u64 = std.integer.add(a, p2)\n"
+		~ "\tp3 : std.u64 = std.integer.multiply(c, r3)\n\ts1 : std.u64 = std.integer.add(s0, p3)\n"
+		~ "\tp4 : std.u64 = std.integer.multiply(d, r4)\n\ts2 : std.u64 = std.integer.add(s1, p4)\n"
+		~ "\tp5 : std.u64 = std.integer.multiply(e, r5)\n\ts3 : std.u64 = std.integer.add(s2, p5)\n"
+		~ "\tp6 : std.u64 = std.integer.multiply(f, r6)\n\ts4 : std.u64 = std.integer.add(s3, p6)\n"
+		~ "\tp7 : std.u64 = std.integer.multiply(g, r7)\n\ts5 : std.u64 = std.integer.add(s4, p7)\n"
+		~ "\tp8 : std.u64 = std.integer.multiply(h, r8)\n\ts6 : std.u64 = std.integer.add(s5, p8)\n"
 		~ "\t_ : _ = std.return(s6)\n}\n"
-		~ "odd7 : (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64, d: std.numbers.u64, e: std.numbers.u64, f: std.numbers.u64, g: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tab : std.numbers.u64 = std.integer.add(a, b)\n\tcd : std.numbers.u64 = std.integer.add(c, d)\n"
-		~ "\tef : std.numbers.u64 = std.integer.add(e, f)\n\tabcd : std.numbers.u64 = std.integer.add(ab, cd)\n"
-		~ "\tefg : std.numbers.u64 = std.integer.add(ef, g)\n\ts : std.numbers.u64 = std.integer.add(abcd, efg)\n"
+		~ "odd7 : (a: std.u64, b: std.u64, c: std.u64, d: std.u64, e: std.u64, f: std.u64, g: std.u64) -> std.u64 = {\n"
+		~ "\tab : std.u64 = std.integer.add(a, b)\n\tcd : std.u64 = std.integer.add(c, d)\n"
+		~ "\tef : std.u64 = std.integer.add(e, f)\n\tabcd : std.u64 = std.integer.add(ab, cd)\n"
+		~ "\tefg : std.u64 = std.integer.add(ef, g)\n\ts : std.u64 = std.integer.add(abcd, efg)\n"
 		~ "\t_ : _ = std.return(s)\n}\n"
-		~ "c1 : std.numbers.u64 = 1\nc2 : std.numbers.u64 = 2\nc3 : std.numbers.u64 = 3\nc4 : std.numbers.u64 = 4\nc5 : std.numbers.u64 = 5\nc6 : std.numbers.u64 = 6\nc7 : std.numbers.u64 = 7\nc8 : std.numbers.u64 = 8\n"
-		~ "v1 : std.numbers.u64 = std.comptime_to_runtime(c1)\nv2 : std.numbers.u64 = std.comptime_to_runtime(c2)\nv3 : std.numbers.u64 = std.comptime_to_runtime(c3)\nv4 : std.numbers.u64 = std.comptime_to_runtime(c4)\n"
-		~ "v5 : std.numbers.u64 = std.comptime_to_runtime(c5)\nv6 : std.numbers.u64 = std.comptime_to_runtime(c6)\nv7 : std.numbers.u64 = std.comptime_to_runtime(c7)\nv8 : std.numbers.u64 = std.comptime_to_runtime(c8)\n"
-		~ "r_fact : std.numbers.u64 = fact(v5)\n"
-		~ "r_w8 : std.numbers.u64 = weighted8(v1, v2, v3, v4, v5, v6, v7, v8)\n"
-		~ "r_o7 : std.numbers.u64 = odd7(v1, v2, v3, v4, v5, v6, v7)\n"
-		~ "neg15 : std.numbers.i64 = -15\nfour_i : std.numbers.i64 = 4\none_i : std.numbers.i64 = 1\n"
-		~ "rn15 : std.numbers.i64 = std.comptime_to_runtime(neg15)\nr4i : std.numbers.i64 = std.comptime_to_runtime(four_i)\nr1i : std.numbers.i64 = std.comptime_to_runtime(one_i)\n"
-		~ "q : std.numbers.i64 = std.integer.divide(rn15, r4i)\nrem : std.numbers.i64 = std.integer.remainder(rn15, r4i)\n"
-		~ "sh : std.numbers.i64 = std.shift_right(rn15, r1i)\n"
-		~ "qr : std.numbers.i64 = std.integer.add(q, rem)\nqrs : std.numbers.i64 = std.integer.add(qr, sh)\n"
-		~ "s_neg : std.numbers.i64 = std.integer.negate(qrs)\n"
-		~ "s_u : std.numbers.u64 = std.reinterpret_bits(s_neg)\n"
-		~ "t1 : std.numbers.u64 = std.integer.add(r_fact, r_w8)\nt2 : std.numbers.u64 = std.integer.add(r_o7, s_u)\n"
-		~ "total : std.numbers.u64 = std.integer.add(t1, t2)\n"
-		~ "_ : std.numbers.u64 = std.return(total)\n";
+		~ "c1 : std.u64 = 1\nc2 : std.u64 = 2\nc3 : std.u64 = 3\nc4 : std.u64 = 4\nc5 : std.u64 = 5\nc6 : std.u64 = 6\nc7 : std.u64 = 7\nc8 : std.u64 = 8\n"
+		~ "v1 : std.u64 = std.comptime_to_runtime(c1)\nv2 : std.u64 = std.comptime_to_runtime(c2)\nv3 : std.u64 = std.comptime_to_runtime(c3)\nv4 : std.u64 = std.comptime_to_runtime(c4)\n"
+		~ "v5 : std.u64 = std.comptime_to_runtime(c5)\nv6 : std.u64 = std.comptime_to_runtime(c6)\nv7 : std.u64 = std.comptime_to_runtime(c7)\nv8 : std.u64 = std.comptime_to_runtime(c8)\n"
+		~ "r_fact : std.u64 = fact(v5)\n"
+		~ "r_w8 : std.u64 = weighted8(v1, v2, v3, v4, v5, v6, v7, v8)\n"
+		~ "r_o7 : std.u64 = odd7(v1, v2, v3, v4, v5, v6, v7)\n"
+		~ "neg15 : std.i64 = -15\nfour_i : std.i64 = 4\none_i : std.i64 = 1\n"
+		~ "rn15 : std.i64 = std.comptime_to_runtime(neg15)\nr4i : std.i64 = std.comptime_to_runtime(four_i)\nr1i : std.i64 = std.comptime_to_runtime(one_i)\n"
+		~ "q : std.i64 = std.integer.divide(rn15, r4i)\nrem : std.i64 = std.integer.remainder(rn15, r4i)\n"
+		~ "sh : std.i64 = std.shift_right(rn15, r1i)\n"
+		~ "qr : std.i64 = std.integer.add(q, rem)\nqrs : std.i64 = std.integer.add(qr, sh)\n"
+		~ "s_neg : std.i64 = std.integer.negate(qrs)\n"
+		~ "s_u : std.u64 = std.reinterpret_bits(s_neg)\n"
+		~ "t1 : std.u64 = std.integer.add(r_fact, r_w8)\nt2 : std.u64 = std.integer.add(r_o7, s_u)\n"
+		~ "total : std.u64 = std.integer.add(t1, t2)\n"
+		~ "_ : std.u64 = std.return(total)\n";
 	immutable result = buildAndRunX64(sourceText);
 	version(Posix) version(X86_64) {
 		static if (fp.pointer.executableMemorySupported) {
@@ -4979,50 +5464,50 @@ version(unittest) {
 }
 
 @system unittest { // Slice 7b: x86_64.doir executes spills, SSE2 floats/conversions/NaN, static read_only lea, while loops, stack.allocate, and pointers natively
-	enum sourceText = "id : (x: std.numbers.u64) -> std.numbers.u64 = {\n\t_ : _ = std.return(x)\n}\n"
-		~ "spill_sum : (seed: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tc1 : std.numbers.u64 = 1\nc2 : std.numbers.u64 = 2\nc3 : std.numbers.u64 = 3\nc4 : std.numbers.u64 = 4\nc5 : std.numbers.u64 = 5\nc6 : std.numbers.u64 = 6\nc7 : std.numbers.u64 = 7\n"
-		~ "\tc8 : std.numbers.u64 = 8\nc9 : std.numbers.u64 = 9\nc10 : std.numbers.u64 = 10\nc11 : std.numbers.u64 = 11\nc12 : std.numbers.u64 = 12\nc13 : std.numbers.u64 = 13\nc14 : std.numbers.u64 = 14\n"
-		~ "\tv1 : std.numbers.u64 = std.comptime_to_runtime(c1)\nv2 : std.numbers.u64 = std.comptime_to_runtime(c2)\nv3 : std.numbers.u64 = std.comptime_to_runtime(c3)\nv4 : std.numbers.u64 = std.comptime_to_runtime(c4)\n"
-		~ "\tv5 : std.numbers.u64 = std.comptime_to_runtime(c5)\nv6 : std.numbers.u64 = std.comptime_to_runtime(c6)\nv7 : std.numbers.u64 = std.comptime_to_runtime(c7)\nv8 : std.numbers.u64 = std.comptime_to_runtime(c8)\n"
-		~ "\tv9 : std.numbers.u64 = std.comptime_to_runtime(c9)\nv10 : std.numbers.u64 = std.comptime_to_runtime(c10)\nv11 : std.numbers.u64 = std.comptime_to_runtime(c11)\nv12 : std.numbers.u64 = std.comptime_to_runtime(c12)\n"
-		~ "\tv13 : std.numbers.u64 = std.comptime_to_runtime(c13)\nv14 : std.numbers.u64 = std.comptime_to_runtime(c14)\n"
-		~ "\tv1s : std.numbers.u64 = std.integer.add(v1, seed)\n"
-		~ "\tping : std.numbers.u64 = id(v1s)\n"
-		~ "\ta1 : std.numbers.u64 = std.integer.add(ping, v2)\n\ta2 : std.numbers.u64 = std.integer.add(v3, v4)\n\ta : std.numbers.u64 = std.integer.add(a1, a2)\n"
-		~ "\tb1 : std.numbers.u64 = std.integer.add(v5, v6)\n\tb2 : std.numbers.u64 = std.integer.add(v7, v8)\n\tb : std.numbers.u64 = std.integer.add(b1, b2)\n"
-		~ "\tc1s : std.numbers.u64 = std.integer.add(v9, v10)\n\tc2s : std.numbers.u64 = std.integer.add(v11, v12)\n\tc : std.numbers.u64 = std.integer.add(c1s, c2s)\n"
-		~ "\td : std.numbers.u64 = std.integer.add(v13, v14)\n"
-		~ "\tab : std.numbers.u64 = std.integer.add(a, b)\n\tcd : std.numbers.u64 = std.integer.add(c, d)\n\tout : std.numbers.u64 = std.integer.add(ab, cd)\n\t_ : _ = std.return(out)\n}\n"
-		~ "float_check : (bias: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\ta : std.numbers.f64 = 3.5\nb : std.numbers.f64 = 2.5\nc : std.numbers.f64 = 4.0\nd : std.numbers.f64 = 2.0\ne : std.numbers.f64 = 16.0\n"
-		~ "\tra : std.numbers.f64 = std.comptime_to_runtime(a)\nrb : std.numbers.f64 = std.comptime_to_runtime(b)\n"
-		~ "\trc : std.numbers.f64 = std.comptime_to_runtime(c)\nrd : std.numbers.f64 = std.comptime_to_runtime(d)\nre : std.numbers.f64 = std.comptime_to_runtime(e)\n"
-		~ "\tsum : std.numbers.f64 = std.float.add(ra, rb)\n\tprod : std.numbers.f64 = std.float.multiply(sum, rc)\n"
-		~ "\tquo : std.numbers.f64 = std.float.divide(prod, rd)\n\trt : std.numbers.f64 = std.square_root(re)\n"
-		~ "\tcalc : std.numbers.f64 = std.float.add(quo, rt)\n"
-		~ "\ts_flt : std.numbers.f32 = std.numbers.float_convert(calc)\n\tw_flt : std.numbers.f64 = std.numbers.float_convert(s_flt)\n"
-		~ "\tas_u64 : std.numbers.u64 = std.numbers.float_convert(w_flt)\n\tout : std.numbers.u64 = std.integer.add(as_u64, bias)\n\t_ : _ = std.return(out)\n}\n"
-		~ "msg : std.c_string = \"Hello\"\n"
-		~ "ro_msg : std.c_string = std.static.allocate_read_only(msg)\n"
-		~ "ptr : std.c_string = std.comptime_to_runtime(ro_msg)\n"
-		~ "u64_ptr : type = std.types.pointer(std.numbers.u64)\n"
-		~ "acc : u64_ptr = std.stack.allocate(std.numbers.u64)\nidx : u64_ptr = std.stack.allocate(std.numbers.u64)\n"
-		~ "z : std.numbers.u64 = 0\none : std.numbers.u64 = 1\nfive : std.numbers.u64 = 5\n"
-		~ "rz : std.numbers.u64 = std.comptime_to_runtime(z)\nr1 : std.numbers.u64 = std.comptime_to_runtime(one)\nr5 : std.numbers.u64 = std.comptime_to_runtime(five)\n"
-		~ "_ : std.numbers.u64 = std.pointers.store(acc, rz)\n_ : std.numbers.u64 = std.pointers.store(idx, rz)\n"
-		~ "more : block = {\n\ti : std.numbers.u64 = std.pointers.load(idx)\n\tg : std.u1 = std.integer.is_less(i, r5)\n\t_ : _ = std.block_result(g)\n}\n"
-		~ "step : block = {\n\ti : std.numbers.u64 = std.pointers.load(idx)\n\tp : std.c_string = std.pointers.element_pointer(ptr, i)\n"
-		~ "\tch : std.numbers.u8 = std.pointers.load(p)\n\tchw : std.numbers.u64 = std.numbers.widen(ch)\n"
-		~ "\ts : std.numbers.u64 = std.pointers.load(acc)\n\tns : std.numbers.u64 = std.integer.add(s, chw)\n\t_ : std.numbers.u64 = std.pointers.store(acc, ns)\n"
-		~ "\tni : std.numbers.u64 = std.integer.add(i, r1)\n\t_ : std.numbers.u64 = std.pointers.store(idx, ni)\n\t_ : _ = std.block_result(std.nothing)\n}\n"
+	enum sourceText = "id : (x: std.u64) -> std.u64 = {\n\t_ : _ = std.return(x)\n}\n"
+		~ "spill_sum : (seed: std.u64) -> std.u64 = {\n"
+		~ "\tc1 : std.u64 = 1\nc2 : std.u64 = 2\nc3 : std.u64 = 3\nc4 : std.u64 = 4\nc5 : std.u64 = 5\nc6 : std.u64 = 6\nc7 : std.u64 = 7\n"
+		~ "\tc8 : std.u64 = 8\nc9 : std.u64 = 9\nc10 : std.u64 = 10\nc11 : std.u64 = 11\nc12 : std.u64 = 12\nc13 : std.u64 = 13\nc14 : std.u64 = 14\n"
+		~ "\tv1 : std.u64 = std.comptime_to_runtime(c1)\nv2 : std.u64 = std.comptime_to_runtime(c2)\nv3 : std.u64 = std.comptime_to_runtime(c3)\nv4 : std.u64 = std.comptime_to_runtime(c4)\n"
+		~ "\tv5 : std.u64 = std.comptime_to_runtime(c5)\nv6 : std.u64 = std.comptime_to_runtime(c6)\nv7 : std.u64 = std.comptime_to_runtime(c7)\nv8 : std.u64 = std.comptime_to_runtime(c8)\n"
+		~ "\tv9 : std.u64 = std.comptime_to_runtime(c9)\nv10 : std.u64 = std.comptime_to_runtime(c10)\nv11 : std.u64 = std.comptime_to_runtime(c11)\nv12 : std.u64 = std.comptime_to_runtime(c12)\n"
+		~ "\tv13 : std.u64 = std.comptime_to_runtime(c13)\nv14 : std.u64 = std.comptime_to_runtime(c14)\n"
+		~ "\tv1s : std.u64 = std.integer.add(v1, seed)\n"
+		~ "\tping : std.u64 = id(v1s)\n"
+		~ "\ta1 : std.u64 = std.integer.add(ping, v2)\n\ta2 : std.u64 = std.integer.add(v3, v4)\n\ta : std.u64 = std.integer.add(a1, a2)\n"
+		~ "\tb1 : std.u64 = std.integer.add(v5, v6)\n\tb2 : std.u64 = std.integer.add(v7, v8)\n\tb : std.u64 = std.integer.add(b1, b2)\n"
+		~ "\tc1s : std.u64 = std.integer.add(v9, v10)\n\tc2s : std.u64 = std.integer.add(v11, v12)\n\tc : std.u64 = std.integer.add(c1s, c2s)\n"
+		~ "\td : std.u64 = std.integer.add(v13, v14)\n"
+		~ "\tab : std.u64 = std.integer.add(a, b)\n\tcd : std.u64 = std.integer.add(c, d)\n\tout : std.u64 = std.integer.add(ab, cd)\n\t_ : _ = std.return(out)\n}\n"
+		~ "float_check : (bias: std.u64) -> std.u64 = {\n"
+		~ "\ta : std.f64 = 3.5\nb : std.f64 = 2.5\nc : std.f64 = 4.0\nd : std.f64 = 2.0\ne : std.f64 = 16.0\n"
+		~ "\tra : std.f64 = std.comptime_to_runtime(a)\nrb : std.f64 = std.comptime_to_runtime(b)\n"
+		~ "\trc : std.f64 = std.comptime_to_runtime(c)\nrd : std.f64 = std.comptime_to_runtime(d)\nre : std.f64 = std.comptime_to_runtime(e)\n"
+		~ "\tsum : std.f64 = std.float.add(ra, rb)\n\tprod : std.f64 = std.float.multiply(sum, rc)\n"
+		~ "\tquo : std.f64 = std.float.divide(prod, rd)\n\trt : std.f64 = std.square_root(re)\n"
+		~ "\tcalc : std.f64 = std.float.add(quo, rt)\n"
+		~ "\ts_flt : std.f32 = std.numbers.float_convert(calc)\n\tw_flt : std.f64 = std.numbers.float_convert(s_flt)\n"
+		~ "\tas_u64 : std.u64 = std.numbers.float_convert(w_flt)\n\tout : std.u64 = std.integer.add(as_u64, bias)\n\t_ : _ = std.return(out)\n}\n"
+		~ "msg : std.null_terminated_string = \"Hello\"\n"
+		~ "ro_msg : std.null_terminated_string = std.static.allocate_read_only(msg)\n"
+		~ "ptr : std.null_terminated_string = std.comptime_to_runtime(ro_msg)\n"
+		~ "u64_ptr : type = std.types.pointer(std.u64)\n"
+		~ "acc : u64_ptr = std.stack.allocate(std.u64)\nidx : u64_ptr = std.stack.allocate(std.u64)\n"
+		~ "z : std.u64 = 0\none : std.u64 = 1\nfive : std.u64 = 5\n"
+		~ "rz : std.u64 = std.comptime_to_runtime(z)\nr1 : std.u64 = std.comptime_to_runtime(one)\nr5 : std.u64 = std.comptime_to_runtime(five)\n"
+		~ "_ : std.u64 = std.pointers.store(acc, rz)\n_ : std.u64 = std.pointers.store(idx, rz)\n"
+		~ "more : block = {\n\ti : std.u64 = std.pointers.load(idx)\n\tg : std.u1 = std.integer.is_less(i, r5)\n\t_ : _ = std.block_result(g)\n}\n"
+		~ "step : block = {\n\ti : std.u64 = std.pointers.load(idx)\n\tp : std.null_terminated_string = std.pointers.element_pointer(ptr, i)\n"
+		~ "\tch : std.u8 = std.pointers.load(p)\n\tchw : std.u64 = std.numbers.widen(ch)\n"
+		~ "\ts : std.u64 = std.pointers.load(acc)\n\tns : std.u64 = std.integer.add(s, chw)\n\t_ : std.u64 = std.pointers.store(acc, ns)\n"
+		~ "\tni : std.u64 = std.integer.add(i, r1)\n\t_ : std.u64 = std.pointers.store(idx, ni)\n\t_ : _ = std.block_result(std.nothing)\n}\n"
 		~ "_ : void = std.while(more, step)\n"
-		~ "str_sum : std.numbers.u64 = std.pointers.load(acc)\n"
-		~ "r_spill : std.numbers.u64 = spill_sum(rz)\n"
-		~ "r_flt : std.numbers.u64 = float_check(rz)\n"
-		~ "t1 : std.numbers.u64 = std.integer.add(str_sum, r_spill)\n"
-		~ "total : std.numbers.u64 = std.integer.add(t1, r_flt)\n"
-		~ "_ : std.numbers.u64 = std.return(total)\n";
+		~ "str_sum : std.u64 = std.pointers.load(acc)\n"
+		~ "r_spill : std.u64 = spill_sum(rz)\n"
+		~ "r_flt : std.u64 = float_check(rz)\n"
+		~ "t1 : std.u64 = std.integer.add(str_sum, r_spill)\n"
+		~ "total : std.u64 = std.integer.add(t1, r_flt)\n"
+		~ "_ : std.u64 = std.return(total)\n";
 	immutable result = buildAndRunX64(sourceText);
 	version(Posix) version(X86_64) {
 		static if (fp.pointer.executableMemorySupported) {
@@ -5050,10 +5535,10 @@ version(unittest) {
 	Build build;
 	scope(exit) free(build);
 	assert(open(build, Prelude.init, "slice8_hex.doir", "// backends: bin/slice8_hex_backends.doir\n"
-		~ "msg : std.c_string = \"Hi\"\nro : std.c_string = std.static.allocate_read_only(msg)\n"
-		~ "bss_t : type = std.types.pointer(std.numbers.u64)\nbss : bss_t = std.static.allocate(std.numbers.u64)\n"
-		~ "ptr : std.c_string = std.comptime_to_runtime(ro)\nch : std.numbers.u8 = std.pointers.load(ptr)\n"
-		~ "wide : std.numbers.u64 = std.numbers.widen(ch)\n_ : std.numbers.u64 = std.return(wide)\n"), "opens hex test program");
+		~ "msg : std.null_terminated_string = \"Hi\"\nro : std.null_terminated_string = std.static.allocate_read_only(msg)\n"
+		~ "bss_t : type = std.types.pointer(std.u64)\nbss : bss_t = std.static.allocate(std.u64)\n"
+		~ "ptr : std.null_terminated_string = std.comptime_to_runtime(ro)\nch : std.u8 = std.pointers.load(ptr)\n"
+		~ "wide : std.u64 = std.numbers.widen(ch)\n_ : std.u64 = std.return(wide)\n"), "opens hex test program");
 	assert(evaluate(build) == Outcome.built, "builds hex image cleanly");
 	assert(artifactsOf(build).length == 1, "emits one hex artifact");
 	const text = cast(const(char)[]) doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
@@ -5105,6 +5590,19 @@ version(unittest) {
 	const refBackendMeta = fp.string.joined(fp.string.slice(refBackendCache), ".meta").get;
 	scope(exit) fp.string.free(refBackendMeta);
 	cast(void) fp.io.removeFile(cacheDir ~ "/_std/standard.bin.doir");
+	auto openedStd = fp.io.directory.openDirectory(cacheDir ~ "/_std");
+	if (openedStd.error == fp.os.OsError.none) {
+		scope(exit) cast(void) fp.io.directory.closeDirectory(openedStd.directory);
+		char[256] nameBuf;
+		for (;;) {
+			immutable nameLen = fp.io.directory.nextEntry(openedStd.directory, nameBuf[]);
+			if (nameLen <= 0 || cast(size_t) nameLen > nameBuf.length) break;
+			if (auto stale = fp.string.joined(cacheDir, "/_std/", nameBuf[0 .. cast(size_t) nameLen])) {
+				scope(exit) fp.string.free(stale.get);
+				cast(void) fp.io.removeFile(fp.string.slice(stale.get));
+			}
+		}
+	}
 	cast(void) fp.io.removeFile(fp.string.slice(refBackendCache));
 	cast(void) fp.io.removeFile(fp.string.slice(refBackendMeta));
 	cast(void) fp.io.removeFile(cacheDir ~ "/leaf.bin.doir");
@@ -5114,40 +5612,53 @@ version(unittest) {
 		cast(void) fp.io.removeFile(midPath);
 		cast(void) fp.io.removeFile(appPath);
 		cast(void) fp.io.removeFile(cacheDir ~ "/_std/standard.bin.doir");
+		auto cleanupStd = fp.io.directory.openDirectory(cacheDir ~ "/_std");
+		if (cleanupStd.error == fp.os.OsError.none) {
+			scope(exit) cast(void) fp.io.directory.closeDirectory(cleanupStd.directory);
+			char[256] nameBuf;
+			for (;;) {
+				immutable nameLen = fp.io.directory.nextEntry(cleanupStd.directory, nameBuf[]);
+				if (nameLen <= 0 || cast(size_t) nameLen > nameBuf.length) break;
+				if (auto stale = fp.string.joined(cacheDir, "/_std/", nameBuf[0 .. cast(size_t) nameLen])) {
+					scope(exit) fp.string.free(stale.get);
+					cast(void) fp.io.removeFile(fp.string.slice(stale.get));
+				}
+			}
+		}
 		cast(void) fp.io.removeFile(fp.string.slice(refBackendCache));
 		cast(void) fp.io.removeFile(fp.string.slice(refBackendMeta));
 		cast(void) fp.io.removeFile(cacheDir ~ "/leaf.bin.doir");
 		cast(void) fp.io.removeFile(cacheDir ~ "/mid.bin.doir");
 	}
 
-	enum leafV1 = "export tag : std.numbers.u64 = 7\n"
-		~ "export compute : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tc : std.numbers.u64 = 10\n"
-		~ "\tr : std.numbers.u64 = std.integer.add(x, c)\n"
+	enum leafV1 = "export tag : std.u64 = 7\n"
+		~ "export compute : (x: std.u64) -> std.u64 = {\n"
+		~ "\tc : std.u64 = 10\n"
+		~ "\tr : std.u64 = std.integer.add(x, c)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n";
-	enum leafV2BodyOnly = "export tag : std.numbers.u64 = 7\n"
-		~ "export compute : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+	enum leafV2BodyOnly = "export tag : std.u64 = 7\n"
+		~ "export compute : (x: std.u64) -> std.u64 = {\n"
 		~ "\t// body edit only: exported interface stays identical\n"
-		~ "\tc : std.numbers.u64 = 25\n"
-		~ "\tr : std.numbers.u64 = std.integer.add(x, c)\n"
+		~ "\tc : std.u64 = 25\n"
+		~ "\tr : std.u64 = std.integer.add(x, c)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n";
-	enum leafV3Interface = "export tag : std.numbers.u64 = 9\n"
-		~ "export compute : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tc : std.numbers.u64 = 25\n"
-		~ "\tr : std.numbers.u64 = std.integer.add(x, c)\n"
+	enum leafV3Interface = "export tag : std.u64 = 9\n"
+		~ "export compute : (x: std.u64) -> std.u64 = {\n"
+		~ "\tc : std.u64 = 25\n"
+		~ "\tr : std.u64 = std.integer.add(x, c)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n";
-	enum midSrc = "leaf : namespace = {\n\tp : std.c_string = \"leaf.doir\"\n\t_ : _ = std.import(p)\n}\n"
-		~ "export combine : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\ta : std.numbers.u64 = leaf.compute(x)\n"
-		~ "\tr : std.numbers.u64 = std.integer.add(a, leaf.tag)\n"
+	enum midSrc = "leaf : namespace = {\n\tp : std.null_terminated_string = \"leaf.doir\"\n\t_ : _ = std.import(p)\n}\n"
+		~ "export combine : (x: std.u64) -> std.u64 = {\n"
+		~ "\ta : std.u64 = leaf.compute(x)\n"
+		~ "\tr : std.u64 = std.integer.add(a, leaf.tag)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n";
-	enum appSrc = "mid : namespace = {\n\tp : std.c_string = \"mid.doir\"\n\t_ : _ = std.import(p)\n}\n"
-		~ "in_val : std.numbers.u64 = 3\n"
-		~ "export answer : std.numbers.u64 = mid.combine(in_val)\n";
+	enum appSrc = "mid : namespace = {\n\tp : std.null_terminated_string = \"mid.doir\"\n\t_ : _ = std.import(p)\n}\n"
+		~ "in_val : std.u64 = 3\n"
+		~ "export answer : std.u64 = mid.combine(in_val)\n";
 
 	assert(fp.io.writeFile(leafPath, leafV1), "writes leaf v1");
 	assert(fp.io.writeFile(midPath, midSrc), "writes mid");
@@ -5227,17 +5738,17 @@ version(unittest) {
 
 @system unittest { // Phase 12 Slice 3: user bind_pass L-Sema checks, read-only M-Freeze enforcement, L-Bind visibility, and incremental CheckEntity memoization
 	enum rulesPrefix = "rules : namespace = {\n"
-		~ "\tsecret : () -> std.numbers.u64 = {\n\t\tv : std.numbers.u64 = 1\n\t\t_ : _ = std.return(v)\n\t}\n"
+		~ "\tsecret : () -> std.u64 = {\n\t\tv : std.u64 = 1\n\t\t_ : _ = std.return(v)\n\t}\n"
 		~ "\tforbid_secret : (entity: std.meta.entity) -> void = {\n"
-		~ "\t\tis_c : std.u1 = std.meta.ir.is_call(entity)\n"
+		~ "\t\tis_c : std.u1 = std.meta.builder.is_call(entity)\n"
 		~ "\t\tcheck_target : block = {\n"
-		~ "\t\t\tcallee : std.meta.entity = std.meta.ir.callee(entity)\n"
+		~ "\t\t\tcallee : std.meta.entity = std.meta.builder.callee(entity)\n"
 		~ "\t\t\tbanned : std.meta.entity = std.meta.entity_of(secret)\n"
 		~ "\t\t\tmatched : std.u1 = std.integer.is_equal(callee, banned)\n"
 		~ "\t\t\tfail_branch : block = {\n"
 		~ "\t\t\t\tloc : std.meta.source_location.location = std.meta.source_location.get(entity)\n"
-		~ "\t\t\t\tmsg : std.c_string = \"L-Sema: calls to rules.secret are forbidden\"\n"
-		~ "\t\t\t\thelp : std.c_string = \"remove the call to rules.secret\"\n"
+		~ "\t\t\t\tmsg : std.null_terminated_string = \"L-Sema: calls to rules.secret are forbidden\"\n"
+		~ "\t\t\t\thelp : std.null_terminated_string = \"remove the call to rules.secret\"\n"
 		~ "\t\t\t\t_ : void = std.diagnostics.error(msg, help, loc)\n"
 		~ "\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
 		~ "\t\t\t}\n"
@@ -5264,7 +5775,7 @@ version(unittest) {
 		Build bad;
 		scope(exit) free(bad);
 		assert(open(bad, Prelude.init, "bad_check.doir", rulesPrefix
-			~ "caller : () -> std.numbers.u64 = {\n\tx : std.numbers.u64 = rules.secret()\n\t_ : _ = std.return(x)\n}\n"), "opens failing L-Sema test");
+			~ "caller : () -> std.u64 = {\n\tx : std.u64 = rules.secret()\n\t_ : _ = std.return(x)\n}\n"), "opens failing L-Sema test");
 		assert(evaluate(bad) == Outcome.failed, "user bind_pass check rejects forbidden call");
 		bool foundDiagnostic = false;
 		foreach (ref diagnostic; fp.dynarray.slice(bad.semantics.evaluation.diagnostics))
@@ -5277,19 +5788,19 @@ version(unittest) {
 		Build good;
 		scope(exit) free(good);
 		assert(open(good, Prelude.init, "good_check.doir", rulesPrefix
-			~ "foo : () -> std.numbers.u64 = {\n\tx : std.numbers.u64 = 7\n\t_ : _ = std.return(x)\n}\n"), "opens passing L-Sema test");
+			~ "foo : () -> std.u64 = {\n\tx : std.u64 = 7\n\t_ : _ = std.return(x)\n}\n"), "opens passing L-Sema test");
 		assert(evaluate(good) == Outcome.built, "clean program passes user bind_pass check");
 	}
 
 	// 3. Attempting IR mutation inside an L-Sema check fails with M-Freeze.
 	{
 		enum mutatingCheck = "mut_rules : namespace = {\n"
-			~ "\ttarget_fn : () -> std.numbers.u64 = {\n\t\tv : std.numbers.u64 = 1\n\t\t_ : _ = std.return(v)\n\t}\n"
+			~ "\ttarget_fn : () -> std.u64 = {\n\t\tv : std.u64 = 1\n\t\t_ : _ = std.return(v)\n\t}\n"
 			~ "\tbad_mut : (entity: std.meta.entity) -> void = {\n"
-			~ "\t\tis_c : std.u1 = std.meta.ir.is_call(entity)\n"
+			~ "\t\tis_c : std.u1 = std.meta.builder.is_call(entity)\n"
 			~ "\t\ttry_mut : block = {\n"
 			~ "\t\t\trepl : std.meta.entity = std.meta.entity_of(target_fn)\n"
-			~ "\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, repl)\n"
+			~ "\t\t\t_ : std.meta.entity = std.meta.builder.replace_callee(entity, repl)\n"
 			~ "\t\t\t_ : _ = std.block_result(std.nothing)\n"
 			~ "\t\t}\n"
 			~ "\t\tskip : block = { _ : _ = std.block_result(std.nothing) ; }\n"
@@ -5305,7 +5816,7 @@ version(unittest) {
 			~ "_ : compiler.level = compiler.levels.lower_to(p_level, mut_level, es)\n"
 			~ "_ : compiler.level = compiler.levels.lower_to(mut_level, std.level, es)\n"
 			~ "_ : compiler.level = compiler.levels.check(p_level, mut_rules.name)\n"
-			~ "caller : () -> std.numbers.u64 = {\n\tx : std.numbers.u64 = mut_rules.target_fn()\n\t_ : _ = std.return(x)\n}\n";
+			~ "caller : () -> std.u64 = {\n\tx : std.u64 = mut_rules.target_fn()\n\t_ : _ = std.return(x)\n}\n";
 		Build frozen;
 		scope(exit) free(frozen);
 		assert(open(frozen, Prelude.init, "frozen_check.doir", mutatingCheck), "opens M-Freeze check test");
@@ -5327,11 +5838,11 @@ version(unittest) {
 		engine.strings = &strings;
 		immutable file = doir.source.addFile(engine, strings, "inc_check.doir");
 		enum v1 = rulesPrefix
-			~ "foo : () -> std.numbers.u64 = {\n\tx : std.numbers.u64 = 1\n\t_ : _ = std.return(x)\n}\n"
-			~ "bar : () -> std.numbers.u64 = {\n\ty : std.numbers.u64 = 2\n\t_ : _ = std.return(y)\n}\n";
+			~ "foo : () -> std.u64 = {\n\tx : std.u64 = 1\n\t_ : _ = std.return(x)\n}\n"
+			~ "bar : () -> std.u64 = {\n\ty : std.u64 = 2\n\t_ : _ = std.return(y)\n}\n";
 		enum v2 = rulesPrefix
-			~ "foo : () -> std.numbers.u64 = {\n\tx : std.numbers.u64 = 9\n\t_ : _ = std.return(x)\n}\n"
-			~ "bar : () -> std.numbers.u64 = {\n\ty : std.numbers.u64 = 2\n\t_ : _ = std.return(y)\n}\n";
+			~ "foo : () -> std.u64 = {\n\tx : std.u64 = 9\n\t_ : _ = std.return(x)\n}\n"
+			~ "bar : () -> std.u64 = {\n\ty : std.u64 = 2\n\t_ : _ = std.return(y)\n}\n";
 		assert(doir.source.commit(engine, strings, file, v1) == 0, "commits check v1");
 		Build inc;
 		scope(exit) free(inc);
@@ -5363,44 +5874,44 @@ version(unittest) {
 	}
 }
 
-@system unittest { // Phase 12 Slice 4: custom DSL level lowered via bind_pass + std.meta.ir.* onto Mizu and x86-64 native, until_stable convergence, and zero implicit write_object
+@system unittest { // Phase 12 Slice 4: custom DSL level lowered via bind_pass + std.meta.builder.* onto Mizu and x86-64 native, until_stable convergence, and zero implicit write_object
 	static import mizu.opcode;
 	static import mizu.portable_format;
 	enum dslHeader = "dsl : namespace = {\n"
-		~ "\tadd_ten : (x: std.numbers.u64) -> std.numbers.u64\n"
-		~ "\tadd_twenty : (x: std.numbers.u64) -> std.numbers.u64\n"
+		~ "\tadd_ten : (x: std.u64) -> std.u64\n"
+		~ "\tadd_twenty : (x: std.u64) -> std.u64\n"
 		~ "\tlower_step : (entity: std.meta.entity) -> void = {\n"
-		~ "\t\tis_c : std.u1 = std.meta.ir.is_call(entity)\n"
+		~ "\t\tis_c : std.u1 = std.meta.builder.is_call(entity)\n"
 		~ "\t\tcheck_call : block = {\n"
-		~ "\t\t\tcallee : std.meta.entity = std.meta.ir.callee(entity)\n"
+		~ "\t\t\tcallee : std.meta.entity = std.meta.builder.callee(entity)\n"
 		~ "\t\t\ttarget20 : std.meta.entity = std.meta.entity_of(add_twenty)\n"
 		~ "\t\t\tis20 : std.u1 = std.integer.is_equal(callee, target20)\n"
 		~ "\t\t\tstep20 : block = {\n"
-		~ "\t\t\t\tblk : std.meta.entity = std.meta.ir.parent(entity)\n"
-		~ "\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
+		~ "\t\t\t\tblk : std.meta.entity = std.meta.builder.parent(entity)\n"
+		~ "\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.u64)\n"
 		~ "\t\t\t\ta10 : std.meta.entity = std.meta.entity_of(add_ten)\n"
-		~ "\t\t\t\tzero_idx : std.numbers.u64 = 0\n"
+		~ "\t\t\t\tzero_idx : std.u64 = 0\n"
 		~ "\t\t\t\torig_arg : std.meta.entity = std.meta.argument(entity, zero_idx)\n"
-		~ "\t\t\t\tinner : std.meta.entity = std.meta.ir.create_call(blk, entity, u64_t, a10)\n"
-		~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(inner, orig_arg)\n"
-		~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, a10)\n"
-		~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_argument(entity, zero_idx, inner)\n"
+		~ "\t\t\t\tinner : std.meta.entity = std.meta.builder.create_call(blk, entity, u64_t, a10)\n"
+		~ "\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(inner, orig_arg)\n"
+		~ "\t\t\t\t_ : std.meta.entity = std.meta.builder.replace_callee(entity, a10)\n"
+		~ "\t\t\t\t_ : std.meta.entity = std.meta.builder.replace_argument(entity, zero_idx, inner)\n"
 		~ "\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
 		~ "\t\t\t}\n"
 		~ "\t\t\tcheck10 : block = {\n"
 		~ "\t\t\t\ttarget10 : std.meta.entity = std.meta.entity_of(add_ten)\n"
 		~ "\t\t\t\tis10 : std.u1 = std.integer.is_equal(callee, target10)\n"
 		~ "\t\t\t\tstep10 : block = {\n"
-		~ "\t\t\t\t\tblk : std.meta.entity = std.meta.ir.parent(entity)\n"
-		~ "\t\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
-		~ "\t\t\t\t\tten_val : std.numbers.u64 = 10\n"
-		~ "\t\t\t\t\tten_c : std.meta.entity = std.meta.ir.create_constant(blk, entity, u64_t, ten_val)\n"
+		~ "\t\t\t\t\tblk : std.meta.entity = std.meta.builder.parent(entity)\n"
+		~ "\t\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.u64)\n"
+		~ "\t\t\t\t\tten_val : std.u64 = 10\n"
+		~ "\t\t\t\t\tten_c : std.meta.entity = std.meta.builder.create_integer_constant(blk, entity, u64_t, ten_val)\n"
 		~ "\t\t\t\t\tc2r : std.meta.entity = std.meta.entity_of(std.comptime_to_runtime)\n"
-		~ "\t\t\t\t\tten_rt : std.meta.entity = std.meta.ir.create_call(blk, entity, u64_t, c2r)\n"
-		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(ten_rt, ten_c)\n"
+		~ "\t\t\t\t\tten_rt : std.meta.entity = std.meta.builder.create_call(blk, entity, u64_t, c2r)\n"
+		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(ten_rt, ten_c)\n"
 		~ "\t\t\t\t\tstd_add : std.meta.entity = std.meta.entity_of(std.integer.add)\n"
-		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, std_add)\n"
-		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(entity, ten_rt)\n"
+		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.builder.replace_callee(entity, std_add)\n"
+		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(entity, ten_rt)\n"
 		~ "\t\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
 		~ "\t\t\t\t}\n"
 		~ "\t\t\t\tskip10 : block = { _ : _ = std.block_result(std.nothing) ; }\n"
@@ -5430,9 +5941,9 @@ version(unittest) {
 		scope(exit) free(mizuBuild);
 		assert(open(mizuBuild, Prelude.init, "dsl_mizu.doir", dslHeader
 			~ "_ : compiler.level = compiler.levels.set_host(targets.mizu)\n"
-			~ "seed_c : std.numbers.u64 = 22\nseed : std.numbers.u64 = std.comptime_to_runtime(seed_c)\n"
-			~ "ans : std.numbers.u64 = dsl.add_twenty(seed)\n"
-			~ "r1 : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, ans, r1)\n"
+			~ "seed_c : std.u64 = 22\nseed : std.u64 = std.comptime_to_runtime(seed_c)\n"
+			~ "ans : std.u64 = dsl.add_twenty(seed)\n"
+			~ "r1 : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, ans, r1)\n"
 			~ "_ : _ = std.halt()\n"), "opens Mizu DSL program");
 		assert(evaluate(mizuBuild) == Outcome.built, "lowers and builds DSL program on Mizu");
 		assert(artifactsOf(mizuBuild).length == 1, "emits one Mizu artifact");
@@ -5449,9 +5960,9 @@ version(unittest) {
 	// 2. Same DSL lowers and executes natively on x86-64 (22 + 20 = 42).
 	{
 		immutable nativeResult = buildAndRunX64(dslHeader
-			~ "seed_c : std.numbers.u64 = 22\nseed : std.numbers.u64 = std.comptime_to_runtime(seed_c)\n"
-			~ "ans : std.numbers.u64 = dsl.add_twenty(seed)\n"
-			~ "_ : std.numbers.u64 = std.return(ans)\n");
+			~ "seed_c : std.u64 = 22\nseed : std.u64 = std.comptime_to_runtime(seed_c)\n"
+			~ "ans : std.u64 = dsl.add_twenty(seed)\n"
+			~ "_ : std.u64 = std.return(ans)\n");
 		version(Posix) version(X86_64) {
 			static if (fp.pointer.executableMemorySupported)
 				assert(nativeResult == 42, "native x86-64 executes lowered dsl.add_twenty(22) == 42");
@@ -5479,7 +5990,7 @@ version(unittest) {
 		Build noWrite;
 		scope(exit) free(noWrite);
 		assert(open(noWrite, Prelude.init, "slice4_nowrite.doir", "// backends: bin/slice4_nowrite_backends.doir\n"
-			~ "a : std.numbers.u64 = 1\nb : std.numbers.u64 = std.comptime_to_runtime(a)\n_ : _ = std.halt()\n"), "opens no-write program");
+			~ "a : std.u64 = 1\nb : std.u64 = std.comptime_to_runtime(a)\n_ : _ = std.halt()\n"), "opens no-write program");
 		assert(evaluate(noWrite) == Outcome.built, "schedule omitting write_object builds cleanly");
 		assert(artifactsOf(noWrite).length == 0, "omitting write_object emits zero artifacts");
 	}
@@ -5507,11 +6018,27 @@ version(unittest) {
 		scope(exit) fp.string.free(backendCache);
 		const backendMeta = fp.string.joined(fp.string.slice(backendCache), ".meta").get;
 		scope(exit) fp.string.free(backendMeta);
+		static void clearStdDir(const(char)[] dirPath) @nogc nothrow {
+			auto opened = fp.io.directory.openDirectory(dirPath);
+			if (opened.error != fp.os.OsError.none) return;
+			scope(exit) cast(void) fp.io.directory.closeDirectory(opened.directory);
+			char[256] nameBuf;
+			for (;;) {
+				immutable nameLen = fp.io.directory.nextEntry(opened.directory, nameBuf[]);
+				if (nameLen <= 0 || cast(size_t) nameLen > nameBuf.length) break;
+				if (auto stale = fp.string.joined(dirPath, "/", nameBuf[0 .. cast(size_t) nameLen])) {
+					scope(exit) fp.string.free(stale.get);
+					cast(void) fp.io.removeFile(fp.string.slice(stale.get));
+				}
+			}
+		}
 		cast(void) fp.io.removeFile(fp.string.slice(stdCache));
+		clearStdDir(cacheRoot ~ "/_std");
 		cast(void) fp.io.removeFile(fp.string.slice(backendCache));
 		cast(void) fp.io.removeFile(fp.string.slice(backendMeta));
 		scope(exit) {
 			cast(void) fp.io.removeFile(fp.string.slice(stdCache));
+			clearStdDir(cacheRoot ~ "/_std");
 			cast(void) fp.io.removeFile(fp.string.slice(backendCache));
 			cast(void) fp.io.removeFile(fp.string.slice(backendMeta));
 		}
@@ -5577,24 +6104,24 @@ version(unittest) {
 
 			enum jitProgram = "// backends: bin/slice5_jit_backends.doir\n"
 				~ "dsl : namespace = {\n"
-				~ "\tadd_five : (x: std.numbers.u64) -> std.numbers.u64\n"
+				~ "\tadd_five : (x: std.u64) -> std.u64\n"
 				~ "\tlower_five : (entity: std.meta.entity) -> void = {\n"
-				~ "\t\tis_c : std.u1 = std.meta.ir.is_call(entity)\n"
+				~ "\t\tis_c : std.u1 = std.meta.builder.is_call(entity)\n"
 				~ "\t\tdo_call : block = {\n"
-				~ "\t\t\tcallee : std.meta.entity = std.meta.ir.callee(entity)\n"
+				~ "\t\t\tcallee : std.meta.entity = std.meta.builder.callee(entity)\n"
 				~ "\t\t\ttarget : std.meta.entity = std.meta.entity_of(add_five)\n"
 				~ "\t\t\tmatched : std.u1 = std.integer.is_equal(callee, target)\n"
 				~ "\t\t\trewrite : block = {\n"
-				~ "\t\t\t\tblk : std.meta.entity = std.meta.ir.parent(entity)\n"
-				~ "\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
-				~ "\t\t\t\tfive_val : std.numbers.u64 = 5\n"
-				~ "\t\t\t\tfive_c : std.meta.entity = std.meta.ir.create_constant(blk, entity, u64_t, five_val)\n"
+				~ "\t\t\t\tblk : std.meta.entity = std.meta.builder.parent(entity)\n"
+				~ "\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.u64)\n"
+				~ "\t\t\t\tfive_val : std.u64 = 5\n"
+				~ "\t\t\t\tfive_c : std.meta.entity = std.meta.builder.create_integer_constant(blk, entity, u64_t, five_val)\n"
 				~ "\t\t\t\tc2r : std.meta.entity = std.meta.entity_of(std.comptime_to_runtime)\n"
-				~ "\t\t\t\tfive_rt : std.meta.entity = std.meta.ir.create_call(blk, entity, u64_t, c2r)\n"
-				~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(five_rt, five_c)\n"
+				~ "\t\t\t\tfive_rt : std.meta.entity = std.meta.builder.create_call(blk, entity, u64_t, c2r)\n"
+				~ "\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(five_rt, five_c)\n"
 				~ "\t\t\t\tstd_add : std.meta.entity = std.meta.entity_of(std.integer.add)\n"
-				~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, std_add)\n"
-				~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(entity, five_rt)\n"
+				~ "\t\t\t\t_ : std.meta.entity = std.meta.builder.replace_callee(entity, std_add)\n"
+				~ "\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(entity, five_rt)\n"
 				~ "\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
 				~ "\t\t\t}\n"
 				~ "\t\t\tskip_r : block = { _ : _ = std.block_result(std.nothing) ; }\n"
@@ -5614,39 +6141,39 @@ version(unittest) {
 				~ "empty_sched : compiler.byte_pointer = \"\"\n"
 				~ "_ : compiler.level = compiler.levels.lower_to(prog_level, dsl_level, dsl.sched)\n"
 				~ "_ : compiler.level = compiler.levels.lower_to(dsl_level, std.level, empty_sched)\n"
-				~ "fact : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-				~ "\tc1 : std.numbers.u64 = 1\n\tr1 : std.numbers.u64 = std.comptime_to_runtime(c1)\n"
+				~ "fact : (n: std.u64) -> std.u64 = {\n"
+				~ "\tc1 : std.u64 = 1\n\tr1 : std.u64 = std.comptime_to_runtime(c1)\n"
 				~ "\tcond : std.u1 = std.integer.is_less_equal(n, r1)\n"
 				~ "\tbase : block = { _ : _ = std.block_result(r1) ; }\n"
 				~ "\trec : block = {\n"
-				~ "\t\tprev : std.numbers.u64 = std.integer.subtract(n, r1)\n"
-				~ "\t\tsub : std.numbers.u64 = fact(prev)\n"
-				~ "\t\tprod : std.numbers.u64 = std.integer.multiply(n, sub)\n"
+				~ "\t\tprev : std.u64 = std.integer.subtract(n, r1)\n"
+				~ "\t\tsub : std.u64 = fact(prev)\n"
+				~ "\t\tprod : std.u64 = std.integer.multiply(n, sub)\n"
 				~ "\t\t_ : _ = std.block_result(prod)\n"
 				~ "\t}\n"
-				~ "\tout : std.numbers.u64 = std.if(cond, base, rec)\n"
+				~ "\tout : std.u64 = std.if(cond, base, rec)\n"
 				~ "\t_ : _ = std.return(out)\n"
 				~ "}\n"
-				~ "msg : std.c_string = \"A\"\n"
-				~ "ro_msg : std.c_string = std.static.allocate_read_only(msg)\n"
-				~ "u64_ptr : type = std.types.pointer(std.numbers.u64)\n"
-				~ "bss_slot : u64_ptr = std.static.allocate(std.numbers.u64)\n"
-				~ "five_c : std.numbers.u64 = 5\nfive : std.numbers.u64 = std.comptime_to_runtime(five_c)\n"
-				~ "f5 : std.numbers.u64 = fact(five)\n"
-				~ "f5_plus : std.numbers.u64 = dsl.add_five(f5)\n"
-				~ "ro_p : std.c_string = std.comptime_to_runtime(ro_msg)\n"
-				~ "ch : std.numbers.u8 = std.pointers.load(ro_p)\n"
-				~ "ch64 : std.numbers.u64 = std.numbers.widen(ch)\n"
+				~ "msg : std.null_terminated_string = \"A\"\n"
+				~ "ro_msg : std.null_terminated_string = std.static.allocate_read_only(msg)\n"
+				~ "u64_ptr : type = std.types.pointer(std.u64)\n"
+				~ "bss_slot : u64_ptr = std.static.allocate(std.u64)\n"
+				~ "five_c : std.u64 = 5\nfive : std.u64 = std.comptime_to_runtime(five_c)\n"
+				~ "f5 : std.u64 = fact(five)\n"
+				~ "f5_plus : std.u64 = dsl.add_five(f5)\n"
+				~ "ro_p : std.null_terminated_string = std.comptime_to_runtime(ro_msg)\n"
+				~ "ch : std.u8 = std.pointers.load(ro_p)\n"
+				~ "ch64 : std.u64 = std.numbers.widen(ch)\n"
 				~ "bss_p : u64_ptr = std.comptime_to_runtime(bss_slot)\n"
-				~ "_ : std.numbers.u64 = std.pointers.store(bss_p, ch64)\n"
-				~ "stored : std.numbers.u64 = std.pointers.load(bss_p)\n"
-				~ "sum1 : std.numbers.u64 = std.integer.add(f5_plus, stored)\n"
-				~ "f1_c : std.numbers.f64 = 9.0\nf1 : std.numbers.f64 = std.comptime_to_runtime(f1_c)\n"
-				~ "root_f : std.numbers.f64 = std.square_root(f1)\n"
-				~ "root_u : std.numbers.u64 = std.numbers.float_convert(root_f)\n"
-				~ "sum2 : std.numbers.u64 = std.integer.add(sum1, root_u)\n"
-				~ "final_val : std.numbers.u64 = host_api.host_bonus(sum2)\n"
-				~ "_ : std.numbers.u64 = std.return(final_val)\n";
+				~ "_ : std.u64 = std.pointers.store(bss_p, ch64)\n"
+				~ "stored : std.u64 = std.pointers.load(bss_p)\n"
+				~ "sum1 : std.u64 = std.integer.add(f5_plus, stored)\n"
+				~ "f1_c : std.f64 = 9.0\nf1 : std.f64 = std.comptime_to_runtime(f1_c)\n"
+				~ "root_f : std.f64 = std.square_root(f1)\n"
+				~ "root_u : std.u64 = std.numbers.float_convert(root_f)\n"
+				~ "sum2 : std.u64 = std.integer.add(sum1, root_u)\n"
+				~ "final_val : std.u64 = host_api.host_bonus(sum2)\n"
+				~ "_ : std.u64 = std.return(final_val)\n";
 
 			Build jitBuild;
 			scope(exit) free(jitBuild);
@@ -5665,24 +6192,24 @@ version(unittest) {
 }
 
 @system unittest { // Phase 12 Option B: compiler.jit_backend(level) overrides (Mizu + custom native x86-64 comptime level) and fib(20) == 6765 parity across jit and mizu
-	enum fibProgram = "fib : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tc2 : std.numbers.u64 = 2\n\tr2 : std.numbers.u64 = std.comptime_to_runtime(c2)\n"
-		~ "\tc1 : std.numbers.u64 = 1\n\tr1 : std.numbers.u64 = std.comptime_to_runtime(c1)\n"
+	enum fibProgram = "fib : (n: std.u64) -> std.u64 = {\n"
+		~ "\tc2 : std.u64 = 2\n\tr2 : std.u64 = std.comptime_to_runtime(c2)\n"
+		~ "\tc1 : std.u64 = 1\n\tr1 : std.u64 = std.comptime_to_runtime(c1)\n"
 		~ "\tbase_cond : std.u1 = std.integer.is_less(n, r2)\n"
 		~ "\tbase_blk : block = { _ : _ = std.block_result(n) ; }\n"
 		~ "\trec_blk : block = {\n"
-		~ "\t\ta : std.numbers.u64 = std.integer.subtract(n, r1)\n"
-		~ "\t\tb : std.numbers.u64 = std.integer.subtract(n, r2)\n"
-		~ "\t\tfa : std.numbers.u64 = fib(a)\n"
-		~ "\t\tfb : std.numbers.u64 = fib(b)\n"
-		~ "\t\ts : std.numbers.u64 = std.integer.add(fa, fb)\n"
+		~ "\t\ta : std.u64 = std.integer.subtract(n, r1)\n"
+		~ "\t\tb : std.u64 = std.integer.subtract(n, r2)\n"
+		~ "\t\tfa : std.u64 = fib(a)\n"
+		~ "\t\tfb : std.u64 = fib(b)\n"
+		~ "\t\ts : std.u64 = std.integer.add(fa, fb)\n"
 		~ "\t\t_ : _ = std.block_result(s)\n"
 		~ "\t}\n"
-		~ "\tans : std.numbers.u64 = std.if(base_cond, base_blk, rec_blk)\n"
+		~ "\tans : std.u64 = std.if(base_cond, base_blk, rec_blk)\n"
 		~ "\t_ : _ = std.return(ans)\n"
 		~ "}\n"
-		~ "n20 : std.numbers.u64 = 20\n"
-		~ "fib20 : std.numbers.u64 = fib(n20)\n";
+		~ "n20 : std.u64 = 20\n"
+		~ "fib20 : std.u64 = fib(n20)\n";
 
 	// 1. Parity between ComptimeHost.jit (full-path DOIR-backend native JIT) and ComptimeHost.mizu (baked-in Mizu).
 	static immutable doir.comptime.ComptimeHost[2] hostModes = [doir.comptime.ComptimeHost.jit, doir.comptime.ComptimeHost.mizu];
@@ -5706,7 +6233,7 @@ version(unittest) {
 		scope(exit) free(build);
 		assert(open(build, Prelude.init, "jit_backend_mizu.doir", mizuOverride), "opens compiler.jit_backend(mizu) program");
 		assert(evaluate(build) == Outcome.built, "evaluates with compiler.jit_backend(mizu)");
-		assert(build.comptime.runner.nativeEngine is null, "compiler.jit_backend(mizu) forces baked-in Mizu without native engine");
+		assert(build.comptime.nativeRunner.nativeEngine is null, "compiler.jit_backend(mizu) forces baked-in Mizu without native engine");
 		const folded = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 3));
 		assert(!folded.isNull, "fib20 folds under compiler.jit_backend(mizu)");
 		assert(folded.get.bits == 6765, "fib(20) == 6765 under compiler.jit_backend(mizu)");
@@ -5720,7 +6247,7 @@ version(unittest) {
 			scope(exit) free(build);
 			assert(open(build, Prelude.init, "jit_backend_x64.doir", x64Override), "opens compiler.jit_backend(comptime_x64) program");
 			assert(evaluate(build) == Outcome.built, "evaluates with explicit compiler.jit_backend(comptime_x64)");
-			assert(build.comptime.runner.nativeEngine !is null, "compiler.jit_backend(comptime_x64) engages full-path native engine");
+			assert(build.comptime.nativeRunner.nativeEngine !is null, "compiler.jit_backend(comptime_x64) engages full-path native engine");
 			assert(build.comptime.jitBackendRoot != ecrs.registry.invalidEntity, "tower recorded jitBackendRoot");
 			const folded = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 2));
 			assert(!folded.isNull, "fib20 folds under explicit compiler.jit_backend(comptime_x64)");
@@ -5773,20 +6300,20 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 			~ "_ : count_calls_t = compiler.levels.bind_query(count_calls, q_name)\n";
 
 		enum v1 = queryHeader
-			~ "target_fn : () -> std.numbers.u64 = {\n\ta : std.numbers.u64 = 1\n\t_ : _ = std.return(a)\n}\n"
-			~ "unrelated_fn : () -> std.numbers.u64 = {\n\tb : std.numbers.u64 = 2\n\t_ : _ = std.return(b)\n}\n"
+			~ "target_fn : () -> std.u64 = {\n\ta : std.u64 = 1\n\t_ : _ = std.return(a)\n}\n"
+			~ "unrelated_fn : () -> std.u64 = {\n\tb : std.u64 = 2\n\t_ : _ = std.return(b)\n}\n"
 			~ "t_ent : compiler.entity = compiler.entity_of(target_fn)\n"
 			~ "c_first : compiler.pointer_sized = count_calls(t_ent)\n"
 			~ "c_second : compiler.pointer_sized = count_calls(t_ent)\n";
 		enum v2Unrelated = queryHeader
-			~ "target_fn : () -> std.numbers.u64 = {\n\ta : std.numbers.u64 = 1\n\t_ : _ = std.return(a)\n}\n"
-			~ "unrelated_fn : () -> std.numbers.u64 = {\n\tb : std.numbers.u64 = 99\n\t_ : _ = std.return(b)\n}\n"
+			~ "target_fn : () -> std.u64 = {\n\ta : std.u64 = 1\n\t_ : _ = std.return(a)\n}\n"
+			~ "unrelated_fn : () -> std.u64 = {\n\tb : std.u64 = 99\n\t_ : _ = std.return(b)\n}\n"
 			~ "t_ent : compiler.entity = compiler.entity_of(target_fn)\n"
 			~ "c_first : compiler.pointer_sized = count_calls(t_ent)\n"
 			~ "c_second : compiler.pointer_sized = count_calls(t_ent)\n";
 		enum v3Cutoff = queryHeader
-			~ "target_fn : () -> std.numbers.u64 = {\n\ta : std.numbers.u64 = 77\n\t_ : _ = std.return(a)\n}\n"
-			~ "unrelated_fn : () -> std.numbers.u64 = {\n\tb : std.numbers.u64 = 99\n\t_ : _ = std.return(b)\n}\n"
+			~ "target_fn : () -> std.u64 = {\n\ta : std.u64 = 77\n\t_ : _ = std.return(a)\n}\n"
+			~ "unrelated_fn : () -> std.u64 = {\n\tb : std.u64 = 99\n\t_ : _ = std.return(b)\n}\n"
 			~ "t_ent : compiler.entity = compiler.entity_of(target_fn)\n"
 			~ "c_first : compiler.pointer_sized = count_calls(t_ent)\n"
 			~ "c_second : compiler.pointer_sized = count_calls(t_ent)\n";
@@ -5853,17 +6380,17 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 			~ "\t}\n"
 			~ "\tq_name : compiler.byte_pointer = \"dsl.size_of_block\"\n"
 			~ "\t_ : size_of_block_t = compiler.levels.bind_query(size_of_block, q_name)\n"
-			~ "\tmarker_t : type = (x: std.numbers.u64) -> std.numbers.u64\n"
+			~ "\tmarker_t : type = (x: std.u64) -> std.u64\n"
 			~ "\t_ : type = std.types.never_comptime(marker_t)\n"
 			~ "\tmarker : marker_t\n"
 			~ "\tlower_marker : (root: compiler.entity) -> void = {\n"
 			~ "\t\tcnt : compiler.pointer_sized = size_of_block(root)\n"
-			~ "\t\tcnt64 : std.numbers.u64 = std.numbers.widen(cnt)\n"
+			~ "\t\tcnt64 : std.u64 = std.numbers.widen(cnt)\n"
 			~ "\t\tz_c : compiler.pointer_sized = 0\n\t\to_c : compiler.pointer_sized = 1\n"
 			~ "\t\tz : compiler.pointer_sized = std.comptime_to_runtime(z_c)\n"
 			~ "\t\to : compiler.pointer_sized = std.comptime_to_runtime(o_c)\n"
 			~ "\t\tm_ent : compiler.entity = compiler.entity_of(marker)\n"
-			~ "\t\tu64_t : compiler.entity = compiler.entity_of(std.numbers.u64)\n"
+			~ "\t\tu64_t : compiler.entity = compiler.entity_of(std.u64)\n"
 			~ "\t\tctr_ent : compiler.entity = compiler.entity_of(std.comptime_to_runtime)\n"
 			~ "\t\tps_ptr : type = std.types.pointer(compiler.pointer_sized)\n"
 			~ "\t\ti_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)\n"
@@ -5908,9 +6435,9 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 			~ "empty_s : compiler.byte_pointer = \"\"\n"
 			~ "_ : compiler.level = compiler.levels.lower_to(prog_lvl, dsl_lvl, dsl.sched)\n"
 			~ "_ : compiler.level = compiler.levels.lower_to(dsl_lvl, std.level, empty_s)\n"
-			~ "arg_c : std.numbers.u64 = 1\n"
-			~ "arg_rt : std.numbers.u64 = std.comptime_to_runtime(arg_c)\n"
-			~ "v : std.numbers.u64 = dsl.marker(arg_rt)\n"
+			~ "arg_c : std.u64 = 1\n"
+			~ "arg_rt : std.u64 = std.comptime_to_runtime(arg_c)\n"
+			~ "v : std.u64 = dsl.marker(arg_rt)\n"
 			~ "_ : compiler.level = compiler.levels.set_host(targets.mizu)\n"
 			~ "_ : _ = mizu.debug_print(v)\n"
 			~ "_ : _ = std.halt()\n";
@@ -5939,7 +6466,7 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 			~ "}\n"
 			~ "qn : compiler.byte_pointer = \"test.bad_q\"\n"
 			~ "_ : bad_q_t = compiler.levels.bind_query(bad_q, qn)\n"
-			~ "victim : block = {\n\tx : std.numbers.u64 = 1\n\t_ : _ = std.block_result(x)\n}\n"
+			~ "victim : block = {\n\tx : std.u64 = 1\n\t_ : _ = std.block_result(x)\n}\n"
 			~ "ve : compiler.entity = compiler.entity_of(victim)\n"
 			~ "res : std.u1 = bad_q(ve)\n";
 		Build mutBuild;
@@ -5954,30 +6481,30 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 	static import doir.core.components.lowering;
 	// 1. Per-block OPT-Block (`optimize.basic`) reduces `hot_blk` statements strictly below identical unannotated `cold_blk`, while preserving `EffectEdge` and `ExtraSuccessor`.
 	{
-		enum optProg = "opt_path : std.c_string = \"std/optimize.doir\"\n"
+		enum optProg = "opt_path : std.null_terminated_string = \"std/optimize.doir\"\n"
 			~ "_ : _ = std.import(opt_path)\n"
-			~ "probe : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "probe : (x: std.u64) -> std.u64 = {\n"
 			~ "\thot_blk : block = {\n"
-			~ "\t\tc10 : std.numbers.u64 = 10\n\t\tc32 : std.numbers.u64 = 32\n\t\tc2 : std.numbers.u64 = 2\n"
-			~ "\t\tr10 : std.numbers.u64 = std.comptime_to_runtime(c10)\n"
-			~ "\t\tr32 : std.numbers.u64 = std.comptime_to_runtime(c32)\n"
-			~ "\t\tr2 : std.numbers.u64 = std.comptime_to_runtime(c2)\n"
-			~ "\t\ts42 : std.numbers.u64 = std.integer.add(r10, r32)\n"
-			~ "\t\tp84 : std.numbers.u64 = std.integer.multiply(s42, r2)\n"
-			~ "\t\tcp1 : std.numbers.u64 = std.copy(std.numbers.u64, x)\n"
-			~ "\t\tcp2 : std.numbers.u64 = std.copy(std.numbers.u64, cp1)\n"
-			~ "\t\tdead1 : std.numbers.u64 = std.integer.add(cp2, r10)\n"
-			~ "\t\tdead2 : std.numbers.u64 = std.integer.multiply(dead1, r2)\n"
-			~ "\t\teff_keep : std.numbers.u64 = std.integer.add(cp2, r32)\n"
+			~ "\t\tc10 : std.u64 = 10\n\t\tc32 : std.u64 = 32\n\t\tc2 : std.u64 = 2\n"
+			~ "\t\tr10 : std.u64 = std.comptime_to_runtime(c10)\n"
+			~ "\t\tr32 : std.u64 = std.comptime_to_runtime(c32)\n"
+			~ "\t\tr2 : std.u64 = std.comptime_to_runtime(c2)\n"
+			~ "\t\ts42 : std.u64 = std.integer.add(r10, r32)\n"
+			~ "\t\tp84 : std.u64 = std.integer.multiply(s42, r2)\n"
+			~ "\t\tcp1 : std.u64 = std.copy(x)\n"
+			~ "\t\tcp2 : std.u64 = std.copy(cp1)\n"
+			~ "\t\tdead1 : std.u64 = std.integer.add(cp2, r10)\n"
+			~ "\t\tdead2 : std.u64 = std.integer.multiply(dead1, r2)\n"
+			~ "\t\teff_keep : std.u64 = std.integer.add(cp2, r32)\n"
 			~ "\t\tcond_t : std.u1 = std.integer.is_less(r10, r32)\n"
 			~ "\t\tcond_f : std.u1 = std.logical_not(cond_t)\n"
-			~ "\t\t_ : std.byte_pointer = std.jump_to_if(cond_f, drop_lbl)\n"
+			~ "\t\t_ : void = std.jump_to_if(cond_f, drop_lbl)\n"
 			~ "\t\tdrop_lbl : std.label = std.place_label()\n"
-			~ "\t\t_ : std.byte_pointer = std.jump_to_if(cond_t, live_lbl)\n"
-			~ "\t\tdead_after : std.numbers.u64 = std.integer.add(cp2, r2)\n"
+			~ "\t\t_ : void = std.jump_to_if(cond_t, live_lbl)\n"
+			~ "\t\tdead_after : std.u64 = std.integer.add(cp2, r2)\n"
 			~ "\t\tlive_lbl : std.label = std.place_label()\n"
 			~ "\t\tcatch_lbl : std.label = std.place_label()\n"
-			~ "\t\tcall_with_eh : std.numbers.u64 = std.integer.add(p84, cp2)\n"
+			~ "\t\tcall_with_eh : std.u64 = std.integer.add(p84, cp2)\n"
 			~ "\t\tce : compiler.entity = compiler.entity_of(call_with_eh)\n"
 			~ "\t\tle : compiler.entity = compiler.entity_of(catch_lbl)\n"
 			~ "\t\t_ : compiler.entity = compiler.builder.add_extra_successor(ce, le)\n"
@@ -5985,34 +6512,34 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 			~ "\t}\n"
 			~ "\t_ : block = optimize.basic(hot_blk)\n"
 			~ "\tcold_blk : block = {\n"
-			~ "\t\tc10 : std.numbers.u64 = 10\n\t\tc32 : std.numbers.u64 = 32\n\t\tc2 : std.numbers.u64 = 2\n"
-			~ "\t\tr10 : std.numbers.u64 = std.comptime_to_runtime(c10)\n"
-			~ "\t\tr32 : std.numbers.u64 = std.comptime_to_runtime(c32)\n"
-			~ "\t\tr2 : std.numbers.u64 = std.comptime_to_runtime(c2)\n"
-			~ "\t\ts42 : std.numbers.u64 = std.integer.add(r10, r32)\n"
-			~ "\t\tp84 : std.numbers.u64 = std.integer.multiply(s42, r2)\n"
-			~ "\t\tcp1 : std.numbers.u64 = std.copy(std.numbers.u64, x)\n"
-			~ "\t\tcp2 : std.numbers.u64 = std.copy(std.numbers.u64, cp1)\n"
-			~ "\t\tdead1 : std.numbers.u64 = std.integer.add(cp2, r10)\n"
-			~ "\t\tdead2 : std.numbers.u64 = std.integer.multiply(dead1, r2)\n"
+			~ "\t\tc10 : std.u64 = 10\n\t\tc32 : std.u64 = 32\n\t\tc2 : std.u64 = 2\n"
+			~ "\t\tr10 : std.u64 = std.comptime_to_runtime(c10)\n"
+			~ "\t\tr32 : std.u64 = std.comptime_to_runtime(c32)\n"
+			~ "\t\tr2 : std.u64 = std.comptime_to_runtime(c2)\n"
+			~ "\t\ts42 : std.u64 = std.integer.add(r10, r32)\n"
+			~ "\t\tp84 : std.u64 = std.integer.multiply(s42, r2)\n"
+			~ "\t\tcp1 : std.u64 = std.copy(x)\n"
+			~ "\t\tcp2 : std.u64 = std.copy(cp1)\n"
+			~ "\t\tdead1 : std.u64 = std.integer.add(cp2, r10)\n"
+			~ "\t\tdead2 : std.u64 = std.integer.multiply(dead1, r2)\n"
 			~ "\t\tcond_t : std.u1 = std.integer.is_less(r10, r32)\n"
 			~ "\t\tcond_f : std.u1 = std.logical_not(cond_t)\n"
-			~ "\t\t_ : std.byte_pointer = std.jump_to_if(cond_f, drop_lbl)\n"
+			~ "\t\t_ : void = std.jump_to_if(cond_f, drop_lbl)\n"
 			~ "\t\tdrop_lbl : std.label = std.place_label()\n"
-			~ "\t\t_ : std.byte_pointer = std.jump_to_if(cond_t, live_lbl)\n"
-			~ "\t\tdead_after : std.numbers.u64 = std.integer.add(cp2, r2)\n"
+			~ "\t\t_ : void = std.jump_to_if(cond_t, live_lbl)\n"
+			~ "\t\tdead_after : std.u64 = std.integer.add(cp2, r2)\n"
 			~ "\t\tlive_lbl : std.label = std.place_label()\n"
-			~ "\t\tout : std.numbers.u64 = std.integer.add(p84, cp2)\n"
+			~ "\t\tout : std.u64 = std.integer.add(p84, cp2)\n"
 			~ "\t\t_ : _ = std.block_result(out)\n"
 			~ "\t}\n"
-			~ "\ta : std.numbers.u64 = std.run_block(hot_blk)\n"
-			~ "\tb : std.numbers.u64 = std.run_block(cold_blk)\n"
-			~ "\ts : std.numbers.u64 = std.integer.add(a, b)\n"
+			~ "\ta : std.u64 = std.run_block(hot_blk)\n"
+			~ "\tb : std.u64 = std.run_block(cold_blk)\n"
+			~ "\ts : std.u64 = std.integer.add(a, b)\n"
 			~ "\t_ : _ = std.return(s)\n"
 			~ "}\n"
-			~ "in_c : std.numbers.u64 = 16\n"
-			~ "in_v : std.numbers.u64 = std.comptime_to_runtime(in_c)\n"
-			~ "res : std.numbers.u64 = probe(in_v)\n"
+			~ "in_c : std.u64 = 16\n"
+			~ "in_v : std.u64 = std.comptime_to_runtime(in_c)\n"
+			~ "res : std.u64 = probe(in_v)\n"
 			~ "_ : compiler.level = compiler.levels.set_host(targets.mizu)\n"
 			~ "_ : _ = mizu.debug_print(res)\n"
 			~ "_ : _ = std.halt()\n";
@@ -6067,19 +6594,19 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 			~ "}\n"
 			~ "p_name : compiler.byte_pointer = \"test.evil_escape\"\n"
 			~ "_ : (root: compiler.entity) -> void = compiler.levels.bind_pass(evil_pass, p_name)\n"
-			~ "fn : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tsibling : std.numbers.u64 = 1\n"
-			~ "\tsib_rt : std.numbers.u64 = std.comptime_to_runtime(sibling)\n"
-			~ "\ttarget : block = {\n\t\ts : std.numbers.u64 = std.integer.add(x, sib_rt)\n\t\t_ : _ = std.block_result(s)\n\t}\n"
+			~ "fn : (x: std.u64) -> std.u64 = {\n"
+			~ "\tsibling : std.u64 = 1\n"
+			~ "\tsib_rt : std.u64 = std.comptime_to_runtime(sibling)\n"
+			~ "\ttarget : block = {\n\t\ts : std.u64 = std.integer.add(x, sib_rt)\n\t\t_ : _ = std.block_result(s)\n\t}\n"
 			~ "\tte : compiler.entity = compiler.entity_of(target)\n"
 			~ "\tbp : compiler.attributes.core.block_passes = compiler.attributes.core.block_passes(p_name)\n"
 			~ "\t_ : compiler.attributes.core.block_passes = compiler.attributes.set(te, compiler.attributes.core.id_block_passes, bp)\n"
-			~ "\tv : std.numbers.u64 = std.run_block(target)\n"
+			~ "\tv : std.u64 = std.run_block(target)\n"
 			~ "\t_ : _ = std.return(v)\n"
 			~ "}\n"
-			~ "in_c : std.numbers.u64 = 5\n"
-			~ "in_v : std.numbers.u64 = std.comptime_to_runtime(in_c)\n"
-			~ "out : std.numbers.u64 = fn(in_v)\n"
+			~ "in_c : std.u64 = 5\n"
+			~ "in_v : std.u64 = std.comptime_to_runtime(in_c)\n"
+			~ "out : std.u64 = fn(in_v)\n"
 			~ "_ : compiler.level = compiler.levels.set_host(targets.mizu)\n"
 			~ "_ : _ = mizu.debug_print(out)\n"
 			~ "_ : _ = std.halt()\n";
@@ -6106,9 +6633,9 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 		cast(void) fp.io.removeFile(entryPath);
 		cast(void) fp.io.removeFile(nonportPath);
 	}
-	assert(fp.io.writeFile(peerPath, "export seven : std.numbers.u64 = 7\n"), "writes out-of-subtree peer module");
-	assert(fp.io.writeFile(entryPath, "export peer : namespace = {\n\tp : std.c_string = \"../peer/util.doir\"\n\t_ : _ = std.import(p)\n}\n"
-		~ "export answer : std.numbers.u64 = peer.seven\n"), "writes entry module importing peer");
+	assert(fp.io.writeFile(peerPath, "export seven : std.u64 = 7\n"), "writes out-of-subtree peer module");
+	assert(fp.io.writeFile(entryPath, "export peer : namespace = {\n\tp : std.null_terminated_string = \"../peer/util.doir\"\n\t_ : _ = std.import(p)\n}\n"
+		~ "export answer : std.u64 = peer.seven\n"), "writes entry module importing peer");
 	assert(fp.io.writeFile(nonportPath, "ptr_t : type = std.types.pointer(std.u8)\n"
 		~ "export bits : std.pointer_sized = std.types.size_bits(ptr_t)\n"), "writes non-portable module");
 
@@ -6296,9 +6823,9 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 				~ "\t\t\t\tdest : compiler.u64 = std.integer.add(target_addr, addend_u)\n"
 				~ "\t\t\t\tdisp : compiler.u64 = std.integer.subtract(dest, place_addr)\n"
 				~ "\t\t\t\tb0 : compiler.byte = std.numbers.truncate(disp)\n"
-				~ "\t\t\t\tw1 : compiler.u64 = std.shift_right(disp, s8)\n\t\t\t\tb1 : compiler.byte = std.numbers.truncate(w1)\n"
-				~ "\t\t\t\tw2 : compiler.u64 = std.shift_right(disp, s16)\n\t\t\t\tb2 : compiler.byte = std.numbers.truncate(w2)\n"
-				~ "\t\t\t\tw3 : compiler.u64 = std.shift_right(disp, s24)\n\t\t\t\tb3 : compiler.byte = std.numbers.truncate(w3)\n"
+				~ "\t\t\t\tw1 : compiler.u64 = std.integer.shift_right(disp, s8)\n\t\t\t\tb1 : compiler.byte = std.numbers.truncate(w1)\n"
+				~ "\t\t\t\tw2 : compiler.u64 = std.integer.shift_right(disp, s16)\n\t\t\t\tb2 : compiler.byte = std.numbers.truncate(w2)\n"
+				~ "\t\t\t\tw3 : compiler.u64 = std.integer.shift_right(disp, s24)\n\t\t\t\tb3 : compiler.byte = std.numbers.truncate(w3)\n"
 				~ "\t\t\t\t_ : compiler.byte = compiler.patch(section, offset, b0)\n"
 				~ "\t\t\t\t_ : compiler.byte = compiler.patch(section, off1, b1)\n"
 				~ "\t\t\t\t_ : compiler.byte = compiler.patch(section, off2, b2)\n"
@@ -6318,12 +6845,12 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 				~ "\t_ : compiler.level = compiler.levels.set_host(jit_reloc)\n"
 				~ "}\n";
 			enum jitCustomProgram = "// backends: bin/wave_b_jit_reloc_backends.doir\n"
-				~ "c42 : std.numbers.u64 = 42\n"
-				~ "r42 : std.numbers.u64 = std.comptime_to_runtime(c42)\n"
+				~ "c42 : std.u64 = 42\n"
+				~ "r42 : std.u64 = std.comptime_to_runtime(c42)\n"
 				~ "fn_ent : compiler.entity = std.meta.entity_of(host_api.host_bonus)\n"
-				~ "dummy : std.numbers.u64 = host_api.host_bonus(r42)\n"
-				~ "custom : std.numbers.u64 = host_api.call_bonus_custom(fn_ent, dummy)\n"
-				~ "_ : std.numbers.u64 = std.return(custom)\n";
+				~ "dummy : std.u64 = host_api.host_bonus(r42)\n"
+				~ "custom : std.u64 = host_api.call_bonus_custom(fn_ent, dummy)\n"
+				~ "_ : std.u64 = std.return(custom)\n";
 			assert(fp.io.writeFile("bin/wave_b_jit_reloc_backends.doir", jitCustomBackends), "writes Wave B JIT custom-reloc backend");
 			scope(exit) cast(void) fp.io.removeFile("bin/wave_b_jit_reloc_backends.doir");
 			Build jitBuild;
@@ -6336,6 +6863,65 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 			auto entryFn = cast(EntryFn) jitBuild.jitImage.entryAddress;
 			// 42 + 100 (normal host_bonus) + 100 (custom kind=64 host_bonus patched in jit_load_memory) == 242
 			assert(entryFn() == 242, "JIT code patched by pure-DOIR compiler_impl.apply_relocation returns 242");
+		}
+
+		// Live in-store evaluateScratch and probeScratch reuse one openSharedBase build across calls and roll back all writes and diagnostics.
+		{
+			auto store = ecrs.context.create();
+			scope(exit) ecrs.context.free(store);
+			auto engine = doir.query.create(store);
+			scope(exit) doir.query.free(engine);
+			doir.core.strings.Strings strings;
+			scope(exit) doir.core.strings.free(strings);
+			engine.strings = &strings;
+			Build base;
+			scope(exit) free(base);
+			assert(openSharedBase(base, engine, strings, Prelude.init), "openSharedBase succeeds for scratch evaluation");
+
+			immutable entityCountBefore = ecrs.context.entityCount(store);
+			immutable file1 = doir.source.addFile(engine, strings, "scratch_a.doir");
+			enum src1 = "sq_t : type = (n : std.i64) -> std.i64\n"
+				~ "_ : type = std.types.always_comptime(sq_t)\n"
+				~ "sq : sq_t = {\n"
+				~ "\tr : std.i64 = std.integer.multiply(n, n)\n"
+				~ "\t_ : _ = std.return(r)\n"
+				~ "}\n"
+				~ "seven : std.i64 = 7\n"
+				~ "ans : std.i64 = sq(seven)\n";
+			assert(doir.source.commit(engine, strings, file1, src1) == 0, "scratch_a parses");
+			immutable root1 = doir.source.rootOf(engine, file1);
+			immutable ans1 = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root1).related[4];
+
+			auto res1 = evaluateScratch(base, root1, ans1);
+			scope(exit) free(res1);
+			assert(res1.status == ScratchStatus.evaluated, "evaluateScratch folds comptime function call");
+			assert(res1.value.kind == doir.core.components.semantics.ComptimeKind.integer, "sq(7) yields integer");
+			assert(res1.value.bits == 49, "sq(7) == 49");
+			assert(!ecrs.context.hasComponent!(doir.core.components.semantics.Comptime)(store, ans1), "Comptime component rolled back after evaluateScratch");
+			assert(!ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(store, root1), "NameIndex rolled back after evaluateScratch");
+			assert(fp.dynarray.size(base.semantics.evaluation.diagnostics) == 0, "no diagnostics leaked by evaluateScratch");
+
+			// After one-time native comptime target prewarm, subsequent evaluateScratch calls leak zero entities.
+			immutable afterWarmCount = ecrs.context.entityCount(store);
+			auto res2 = evaluateScratch(base, root1, ans1);
+			scope(exit) free(res2);
+			assert(res2.status == ScratchStatus.evaluated, "second evaluateScratch reuses shared base");
+			assert(res2.value.bits == 49, "second evaluateScratch produces 49");
+			assert(ecrs.context.entityCount(store) == afterWarmCount, "no temporary entities leaked by evaluateScratch");
+			assert(fp.dynarray.size(base.semantics.evaluation.diagnostics) == 0, "no diagnostics leaked by second evaluateScratch");
+
+			immutable file2 = doir.source.addFile(engine, strings, "scratch_probe.doir");
+			enum src2 = "ok_p : block = { v : std.u64 = 5 ; }\n"
+				~ "bad_p : block = { v : std.u64 = missing_name ; }\n";
+			assert(doir.source.commit(engine, strings, file2, src2) == 0, "scratch_probe parses");
+			immutable root2 = doir.source.rootOf(engine, file2);
+			const probeItems = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root2).related);
+			immutable afterProbeCommitCount = ecrs.context.entityCount(store);
+			assert(probeScratch(base, root2, probeItems[0]) == doir.core.compiles.ProbeResult.compiles, "valid probeScratch compiles");
+			assert(probeScratch(base, root2, probeItems[1]) == doir.core.compiles.ProbeResult.fails, "invalid probeScratch fails cleanly");
+			assert(ecrs.context.entityCount(store) == afterProbeCommitCount, "no temporary entities leaked by probeScratch");
+			assert(fp.dynarray.size(base.semantics.evaluation.diagnostics) == 0, "no diagnostics leaked by failed probeScratch");
+			assert(entityCountBefore > 0, "shared base populated store");
 		}
 	}
 }

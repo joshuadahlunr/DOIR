@@ -77,7 +77,7 @@ compiler : namespace = {
 	// Projects `field` directly out of a comptime aggregate value without storing it in memory, preserving `MEM-Escape` for `AlwaysComptime` fields and enabling Level-1 ECRS reads (`L-Mono`, `AT-Core`).
 	field_of_t : type = (T: deduced type, value: T, field: entity) -> _	// Comptime
 	field_of : field_of_t
-	// Converts a comptime pointer to UTF-8 bytes between host `compiler.byte_pointer` and target `std.c_string` without losing comptime provenance across 32/64-bit host/target boundaries (`H-Target`).
+	// Converts a comptime pointer to UTF-8 bytes between host `compiler.byte_pointer` and target `std.null_terminated_string` without losing comptime provenance across 32/64-bit host/target boundaries (`H-Target`).
 	retype_string_t : type = (Toutput: deduced type, Tinput: deduced type, text: Tinput) -> Toutput	// Comptime
 	retype_string : retype_string_t
 	// Identity equality for Level-0 always-comptime handles (`entity`, `section`, `label`, `level`, `library`, `atomic_ordering`, `assembler.register`) without requiring `Flags.Integer` (`AT-Core`, `N-Kind`, `L-Mono`).
@@ -93,14 +93,18 @@ compiler : namespace = {
 		id_of_name : id_of_name_t
 		set_attribute_id_t : type = (attribute_type: entity, attribute_id: pointer_sized) -> entity	// Comptime
 		set_attribute_id : set_attribute_id_t
+		set_inheritable_t : type = (attribute_type: entity) -> entity	// Comptime
+		set_inheritable : set_inheritable_t
 		has_t : type = (target: entity, attribute_id: pointer_sized) -> bit	// Comptime
 		has : has_t
+		has_effective : has_t
 		mark_t : type = (target: entity, attribute_id: pointer_sized) -> entity	// Comptime
 		mark : mark_t
 		set_t : type = (T: deduced type, target: entity, attribute_id: pointer_sized, value: T) -> T	// Comptime
 		set : set_t
 		get_t : type = (target: entity, attribute_id: pointer_sized) -> _	// Comptime
 		get : get_t
+		get_effective : get_t
 		query_count_t : type = (scope: entity, attribute_id: pointer_sized) -> pointer_sized	// Comptime
 		query_count : query_count_t
 		query_at_t : type = (scope: entity, attribute_id: pointer_sized, index: pointer_sized) -> entity	// Comptime
@@ -134,6 +138,16 @@ compiler : namespace = {
 			runtime_variadic : u64 = 2097152
 			extended_float_flag : u64 = 4194304
 			complex_flag : u64 = 8388608
+			cxx_user_ctor_flag : u64 = 16777216
+			cxx_non_trivial_flag : u64 = 33554432
+			no_unwind_flag : u64 = 67108864
+			cxx_member_function_flag : u64 = 134217728
+			internal_flag : u64 = 268435456
+			naked_flag : u64 = 536870912
+			no_red_zone_flag : u64 = 1073741824
+			abi_lowered_flag : u64 = 2147483648
+			move_only_flag : u64 = 4294967296
+			tagged_union_flag : u64 = 8589934592
 		}
 
 		// Discriminants for `core.pointer_information.kind` keeping pointers, zero-length arrays, function pointers, and SIMD vectors distinct (`AT-Core`, `B-Loop`, `SIMD-Vector`).
@@ -179,17 +193,25 @@ compiler : namespace = {
 			spill_slot : byte = 1
 		}
 
-		// Symbol bindings for `core.linker_metadata.binding` (`O-Visibility`, `O-Linker`).
+		// Symbol bindings for `core.linker_metadata.binding` (`O-Visibility`, `O-Linker`, `AT-Inherit`).
 		linker_binding : namespace = {
 			default_binding : byte = 0
 			weak : byte = 1
+			strong : byte = 2
 		}
 
-		// Symbol visibilities for `core.linker_metadata.visibility` (`O-Visibility`, `O-Linker`).
+		// Symbol visibilities for `core.linker_metadata.visibility` (`O-Visibility`, `O-Linker`, `AT-Inherit`).
 		linker_visibility : namespace = {
 			default_visibility : byte = 0
 			hidden : byte = 1
 			protected : byte = 2
+			explicit_default : byte = 3
+		}
+
+		// Dispatch modes for `core.mangler.mode` (`SYM-Mangle`, `AT-Core` ID 37).
+		mangler_mode : namespace = {
+			unmangled : byte = 0
+			hook : byte = 1
 		}
 
 		// CST node categories for `core.syntax_node.kind`, mirrored 1-to-1 with `libparse` (`AT-Core` ID 24).
@@ -234,7 +256,7 @@ compiler : namespace = {
 			derived_pointer : byte = 2
 		}
 
-		// Reserved pinned-ID core ECRS component schemas (`AT-Core`, IDs 1..35; IDs 36..63 reserved; user attributes start at 64).
+		// Reserved pinned-ID core ECRS component schemas (`AT-Core`, IDs 1..37; IDs 38..63 reserved; user attributes start at 64).
 		// Defined at Level 0 so Level-1 formats (`format.elf_dwarf.doir`), backends, `std`, and user libraries all share one schema (`L-Mono`).
 		core : namespace = {
 			id_location : pointer_sized = 1
@@ -272,6 +294,8 @@ compiler : namespace = {
 			id_gc_root : pointer_sized = 33
 			id_gc_safepoint : pointer_sized = 34
 			id_unwind_lsda : pointer_sized = 35
+			id_abi : pointer_sized = 36
+			id_mangler : pointer_sized = 37
 
 			location : type = {
 				file : byte_pointer
@@ -408,6 +432,9 @@ compiler : namespace = {
 				section_group : byte_pointer
 				symbol_version : byte_pointer
 				initialization_priority : i32
+				section_name : byte_pointer
+				alias_target : byte_pointer
+				is_used : byte
 			}
 			linker_metadata_entity : entity = entity_of(linker_metadata)
 			_ : entity = set_attribute_id(linker_metadata_entity, id_linker_metadata)
@@ -550,6 +577,21 @@ compiler : namespace = {
 			}
 			unwind_lsda_entity : entity = entity_of(unwind_lsda)
 			_ : entity = set_attribute_id(unwind_lsda_entity, id_unwind_lsda)
+
+			// Calling-convention ABI namespace override attached to a namespace, function, or function type (`ABI-Override`, `ABI-Ptr`, `AT-Inherit`, `AT-Core` ID 36).
+			abi : type = {
+				abi_namespace : entity
+			}
+			abi_entity : entity = entity_of(abi)
+			_ : entity = set_attribute_id(abi_entity, id_abi)
+
+			// Pure-DOIR symbol mangler override attached to a namespace or declaration (`SYM-Mangle`, `AT-Inherit`, `AT-Core` ID 37).
+			mangler : type = {
+				mangler_entity : entity
+				mode : byte
+			}
+			mangler_entity_t : entity = entity_of(mangler)
+			_ : entity = set_attribute_id(mangler_entity_t, id_mangler)
 		}
 	}
 
@@ -652,6 +694,15 @@ compiler : namespace = {
 		// Parses `input` with PEG grammar `peg_source` into ECRS CST (`AT-Core` IDs 24..28, `P-Full` only).
 		parse_peg_cst_t : type = (peg_source: byte_pointer, input: byte_pointer) -> entity	// Comptime
 		parse_peg_cst : parse_peg_cst_t
+		// Signature and call-argument mutation primitives for pure-DOIR ABI and IR lowering passes (`IR-Build`).
+		unary_entity_t : type = (target: entity) -> entity	// Comptime
+		clear_arguments : unary_entity_t
+		clear_parameters : unary_entity_t
+		append_parameter : append_argument_t
+		set_return_type : set_type_entity_t
+		create_entity_constant : create_call_t
+		set_lowered_from : append_argument_t
+		array_type : indexed_t
 	}
 
 	// Call introspection primitives for compiler_impl hooks (L-Mono, T-Bridge).
@@ -665,7 +716,7 @@ compiler : namespace = {
 	paste_file : paste_file_t
 
 	// Dynamic libraries (FP-Library, FP-Load): floor names (H-Boot), because the operating system pasted into a backend loads its C library below `std` (OS-Target).
-	// They are the same host entries as `std.load_library`, `std.functions.load_from_library` and `std.functions.set_symbol_name`, and `std.library` aliases `library`.
+	// They are the same host entries as `std.load_library`, `std.functions.load_from_library` and `std.symbols.set_symbol_name`, and `std.library` aliases `library`.
 	library : type = comptime_base_type(%64, %64)	// AlwaysComptime, like `entity`
 	load_library_t : type = (paths: pack) -> library	// Comptime
 	load_library : load_library_t
@@ -886,6 +937,11 @@ compiler : namespace = {
 	return : return_value_t
 	block_result : return_value_t
 
+	// Compile-time validity probe (`C-Compiles`): evaluates `probe` speculatively with full rollback, returning 1 if it compiles and 0 otherwise.
+	compiles_t : type = (probe: block) -> bit
+	_ : type = always_comptime(compiles_t)
+	compiles : compiles_t
+
 	// Constructors and modifiers both return a type rather than a value of their argument (M-Ctor, M-Flag).
 	pointer_t : type = (T: type) -> type	// Comptime
 	pointer : pointer_t
@@ -919,6 +975,14 @@ compiler : namespace = {
 		pin_register_t : type = (T: type, value: T, register: register) -> register	// SharedBody
 		pin_register : pin_register_t
 
+		// Declares physical registers clobbered at this statement or inside the enclosing machine emitter body (`REG-Phys`).
+		clobber_registers_t : type = (registers: pack) -> void	// Comptime
+		clobber_registers : clobber_registers_t
+
+		// Declares hardware register aliases that overlap physically (e.g. `rax`/`eax` or `xmm0`/`ymm0`/`zmm0`) (`REG-Phys`).
+		alias_registers_t : type = (registers: pack) -> register	// Comptime
+		alias_registers : alias_registers_t
+
 		// Labels for a machine that marks them in its code and finds them by number (B-Label): the number of the label the line being lowered places, and of a named label.
 		// Each placement has its own number, so a body inlined twice places two labels.
 		placed_label_t : type = () -> pointer_sized	// Comptime
@@ -931,25 +995,39 @@ compiler : namespace = {
 		share_register_t : type = (T: deduced type, a: T, b: T) -> T	// Comptime
 		share_register : share_register_t
 
-		// The machine's register classes, declared by the backend.
-		// Repeated calls add ranges in order rather than replacing them.
+		// The machine's register classes, declared by the backend as explicit register lists or inclusive contiguous ranges (`REG-Phys`).
+		// Repeated calls add registers in order rather than replacing them.
+		register_list_t : type = (registers: pack) -> register	// Comptime
 		register_range_t : type = (first: register, last: register) -> register	// Comptime
-		caller_saved_registers : register_range_t
-		callee_saved_registers : register_range_t
-		argument_registers : register_range_t
+		caller_saved_registers : register_list_t
+		callee_saved_registers : register_list_t
+		argument_registers : register_list_t
 		// Reserved backend scratch registers excluded from allocation, used to materialize spilled operands (`REG-Phys`).
-		scratch_registers : register_range_t
+		scratch_registers : register_list_t
 		// Optional separate floating-point register classes; omitting them shares the general bank.
-		float_caller_saved_registers : register_range_t
-		float_callee_saved_registers : register_range_t
-		float_argument_registers : register_range_t
-		float_scratch_registers : register_range_t
+		float_caller_saved_registers : register_list_t
+		float_callee_saved_registers : register_list_t
+		float_argument_registers : register_list_t
+		float_scratch_registers : register_list_t
 		// Optional SIMD vector register classes (`SIMD-Vector`, `REG-Phys`): e.g. Mizu `v0..v31` or x86-64 `xmm0..xmm15`.
-		vector_caller_saved_registers : register_range_t
-		vector_callee_saved_registers : register_range_t
-		vector_argument_registers : register_range_t
-		vector_scratch_registers : register_range_t
-		// Marks an ABI whose integer and floating-point arguments share positional slots (e.g. Win64: rcx/xmm0 .. r9/xmm3).
+		vector_caller_saved_registers : register_list_t
+		vector_callee_saved_registers : register_list_t
+		vector_argument_registers : register_list_t
+		vector_scratch_registers : register_list_t
+		// Contiguous inclusive range forms `[first .. last]` for wide register files.
+		caller_saved_register_range : register_range_t
+		callee_saved_register_range : register_range_t
+		argument_register_range : register_range_t
+		scratch_register_range : register_range_t
+		float_caller_saved_register_range : register_range_t
+		float_callee_saved_register_range : register_range_t
+		float_argument_register_range : register_range_t
+		float_scratch_register_range : register_range_t
+		vector_caller_saved_register_range : register_range_t
+		vector_callee_saved_register_range : register_range_t
+		vector_argument_register_range : register_range_t
+		vector_scratch_register_range : register_range_t
+		// Marks an ABI whose integer and floating-point arguments share positional slots (e.g. `rcx/xmm0 .. r9/xmm3`).
 		unified_argument_slots_t : type = () -> pointer_sized	// Comptime
 		unified_argument_slots : unified_argument_slots_t
 

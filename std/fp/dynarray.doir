@@ -1,0 +1,288 @@
+// Opt-in growable contiguous dynamic array (`fp.dynarray`) built on `std.fat_pointers`.
+// Allocator-parameterized (defaulting to `std.fat_pointers.default_allocator`) so it works in hosted and freestanding environments.
+
+lc_path : std.null_terminated_string = "lifecycle.doir"
+_ : std.pointer_sized = std.import(lc_path)
+lc_mod : alias = fp.lifecycle
+
+export fp : namespace = {
+	export dynarray : namespace = {
+		// Memoized growable array struct holding a fat `pointer(T)` buffer, length, capacity, and pluggable allocator.
+		dynamic_array_t : type = (T: type) -> type
+		_ : type = std.types.always_comptime(dynamic_array_t)
+		export dynamic_array : dynamic_array_t = {
+			Tptr : type = std.types.pointer(T)
+			res : type = {
+				data : Tptr
+				length : std.pointer_sized
+				capacity : std.pointer_sized
+				allocator : std.fat_pointers.allocator_fn
+			}
+			_ : _ = std.return(res)
+		}
+
+		// Creates an empty `dynamic_array(T)` backed by pluggable allocator `alloc` (type deduced from destination).
+		export create_with : (Tret: deduced type, alloc: std.fat_pointers.allocator_fn) -> Tret = {
+			i0 : std.pointer_sized = 0
+			Tptr : type = std.types.field_type(Tret, i0)
+			nil_c : Tptr = std.pointers.null()
+			nil : Tptr = std.comptime_to_runtime_if_needed(nil_c)
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			out : Tret = Tret(nil, zero, zero, alloc)
+			_ : _ = std.return(out)
+		}
+
+		// Creates an empty `dynamic_array(T)` using `std.fat_pointers.default_allocator` (type deduced from destination).
+		export create : (Tret: deduced type) -> Tret = {
+			def_c : std.fat_pointers.allocator_fn = std.functions.address(std.fat_pointers.default_allocator)
+			def : std.fat_pointers.allocator_fn = std.comptime_to_runtime_if_needed(def_c)
+			out : Tret = create_with(def)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the number of live elements in `*arr`.
+		export size : (Tarr_ptr: deduced type, arr: Tarr_ptr) -> std.pointer_sized = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i1 : std.pointer_sized = 1
+			f_len : std.meta.entity = std.types.field(Arr, i1)
+			out : std.pointer_sized = std.pointers.load_field(arr, f_len)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the allocated element capacity of `*arr`.
+		export capacity : (Tarr_ptr: deduced type, arr: Tarr_ptr) -> std.pointer_sized = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i2 : std.pointer_sized = 2
+			f_cap : std.meta.entity = std.types.field(Arr, i2)
+			out : std.pointer_sized = std.pointers.load_field(arr, f_cap)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` when `*arr` holds zero elements.
+		export empty : (Tarr_ptr: deduced type, arr: Tarr_ptr) -> std.u1 = {
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			n : std.pointer_sized = size(arr)
+			out : std.u1 = std.integer.is_equal(n, zero)
+			_ : _ = std.return(out)
+		}
+
+		// Returns a pointer to element `index` of `*arr`.
+		export at : (Tret: deduced type, Tarr_ptr: deduced type, arr: Tarr_ptr, index: std.pointer_sized) -> Tret = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			f_data : std.meta.entity = std.types.field(Arr, i0)
+			f_len : std.meta.entity = std.types.field(Arr, i1)
+			n : std.pointer_sized = std.pointers.load_field(arr, f_len)
+			in_b : std.u1 = std.integer.is_less(index, n)
+			ok_b : block = { _ : _ = std.block_result(std.nothing) }
+			bad_b : block = {
+				is_ct : std.u1 = std.is_comptime_evaluation()
+				ct_b : block = {
+					msg : std.null_terminated_string = "fp.dynarray.at: index out of bounds"
+					_ : _ = std.diagnostics.assert(in_b, msg)
+					_ : _ = std.block_result(std.nothing)
+				}
+				rt_b : block = {
+					_ : void = std.halt()
+				}
+				_ : void = std.if(is_ct, ct_b, rt_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(in_b, ok_b, bad_b)
+			base : Tret = std.pointers.load_field(arr, f_data)
+			out : Tret = std.pointers.element_pointer(base, index)
+			_ : _ = std.return(out)
+		}
+
+		// Loads element `index` of `*arr` by value.
+		export get : (Tret: deduced type, Tarr_ptr: deduced type, arr: Tarr_ptr, index: std.pointer_sized) -> Tret = {
+			Tptr : type = std.types.pointer(Tret)
+			p : Tptr = at(arr, index)
+			out : Tret = std.pointers.load(p)
+			_ : _ = std.return(out)
+		}
+
+		// Overwrites element `index` of `*arr` with `value`.
+		export set : (Tarr_ptr: deduced type, Tval: deduced type, arr: Tarr_ptr, index: std.pointer_sized, value: Tval) -> void = {
+			Tptr : type = std.types.pointer(Tval)
+			p : Tptr = at(arr, index)
+			_ : Tval = std.pointers.store(p, value)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Ensures `*arr` can hold at least `min_cap` elements without reallocating; returns `1` on success, `0` on refusal.
+		export reserve : (Tarr_ptr: deduced type, arr: Tarr_ptr, min_cap: std.pointer_sized) -> std.u1 = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			i2 : std.pointer_sized = 2
+			i3 : std.pointer_sized = 3
+			f_data : std.meta.entity = std.types.field(Arr, i0)
+			f_len : std.meta.entity = std.types.field(Arr, i1)
+			f_cap : std.meta.entity = std.types.field(Arr, i2)
+			f_alloc : std.meta.entity = std.types.field(Arr, i3)
+			Tptr : type = std.types.field_type(Arr, i0)
+
+			cur_cap : std.pointer_sized = std.pointers.load_field(arr, f_cap)
+			enough : std.u1 = std.integer.is_greater_equal(cur_cap, min_cap)
+			ok_b : block = {
+				t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+				_ : _ = std.block_result(t_rt)
+			}
+			grow_b : block = {
+				c8_c : std.pointer_sized = 8
+				c2_c : std.pointer_sized = 2
+				c8 : std.pointer_sized = std.comptime_to_runtime_if_needed(c8_c)
+				c2 : std.pointer_sized = std.comptime_to_runtime_if_needed(c2_c)
+				ov_dbl : std.u1 = std.would_overflow.multiply(cur_cap, c2)
+				dbl_raw : std.pointer_sized = std.integer.multiply(cur_cap, c2)
+				dbl : std.pointer_sized = std.integer.maximum(dbl_raw, c8)
+				cand : std.pointer_sized = std.integer.maximum(dbl, min_cap)
+				cap_min_b : block = { _ : _ = std.block_result(min_cap) }
+				cap_cand_b : block = { _ : _ = std.block_result(cand) }
+				new_cap : std.pointer_sized = std.if(ov_dbl, cap_min_b, cap_cand_b)
+				old_ptr : Tptr = std.pointers.load_field(arr, f_data)
+				alloc : std.fat_pointers.allocator_fn = std.pointers.load_field(arr, f_alloc)
+				new_ptr : Tptr = std.fat_pointers.resize_with(old_ptr, new_cap, alloc)
+				failed : std.u1 = std.pointers.is_null(new_ptr)
+				fail_b : block = {
+					f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+					_ : _ = std.block_result(f_rt)
+				}
+				save_b : block = {
+					cur_len : std.pointer_sized = std.pointers.load_field(arr, f_len)
+					_ : void = std.fat_pointers.set_count(new_ptr, cur_len)
+					tag : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.pointer_type.dynarray)
+					_ : void = std.fat_pointers.set_kind(new_ptr, tag)
+					_ : Tptr = std.pointers.store_field(arr, f_data, new_ptr)
+					_ : std.pointer_sized = std.pointers.store_field(arr, f_cap, new_cap)
+					t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+					_ : _ = std.block_result(t_rt)
+				}
+				r : std.u1 = std.if(failed, fail_b, save_b)
+				_ : _ = std.block_result(r)
+			}
+			out : std.u1 = std.if(enough, ok_b, grow_b)
+			_ : _ = std.return(out)
+		}
+
+		// Appends `value` to the end of `*arr`, growing geometrically if full; returns `1` on success, `0` on refusal.
+		export push_back : (Tarr_ptr: deduced type, Tval: deduced type, arr: Tarr_ptr, value: Tval) -> std.u1 = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			f_data : std.meta.entity = std.types.field(Arr, i0)
+			f_len : std.meta.entity = std.types.field(Arr, i1)
+			Tptr : type = std.types.field_type(Arr, i0)
+
+			one_c : std.pointer_sized = 1
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			cur_len : std.pointer_sized = std.pointers.load_field(arr, f_len)
+			ov : std.u1 = std.would_overflow.add(cur_len, one)
+			next_len : std.pointer_sized = std.integer.add(cur_len, one)
+			fail_b : block = {
+				f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+				_ : _ = std.block_result(f_rt)
+			}
+			try_b : block = {
+				ok_res : std.u1 = reserve(arr, next_len)
+				write_b : block = {
+					base : Tptr = std.pointers.load_field(arr, f_data)
+					slot : Tptr = std.pointers.element_pointer(base, cur_len)
+					_ : Tval = std.pointers.store(slot, value)
+					_ : std.pointer_sized = std.pointers.store_field(arr, f_len, next_len)
+					_ : void = std.fat_pointers.set_count(base, next_len)
+					t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+					_ : _ = std.block_result(t_rt)
+				}
+				r : std.u1 = std.if(ok_res, write_b, fail_b)
+				_ : _ = std.block_result(r)
+			}
+			out : std.u1 = std.if(ov, fail_b, try_b)
+			_ : _ = std.return(out)
+		}
+
+		// Removes and returns the last element of non-empty `*arr`.
+		export pop_back : (Tret: deduced type, Tarr_ptr: deduced type, arr: Tarr_ptr) -> Tret = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			f_data : std.meta.entity = std.types.field(Arr, i0)
+			f_len : std.meta.entity = std.types.field(Arr, i1)
+			Tptr : type = std.types.field_type(Arr, i0)
+
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			cur_len : std.pointer_sized = std.pointers.load_field(arr, f_len)
+			non_empty : std.u1 = std.integer.is_greater(cur_len, zero)
+			ok_b : block = { _ : _ = std.block_result(std.nothing) }
+			bad_b : block = {
+				is_ct : std.u1 = std.is_comptime_evaluation()
+				ct_b : block = {
+					msg : std.null_terminated_string = "fp.dynarray.pop_back: array is empty"
+					_ : _ = std.diagnostics.assert(non_empty, msg)
+					_ : _ = std.block_result(std.nothing)
+				}
+				rt_b : block = {
+					_ : void = std.halt()
+				}
+				_ : void = std.if(is_ct, ct_b, rt_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(non_empty, ok_b, bad_b)
+			new_len : std.pointer_sized = std.integer.subtract(cur_len, one)
+			base : Tptr = std.pointers.load_field(arr, f_data)
+			slot : Tptr = std.pointers.element_pointer(base, new_len)
+			val : Tret = std.pointers.load(slot)
+			_ : std.pointer_sized = std.pointers.store_field(arr, f_len, new_len)
+			_ : void = std.fat_pointers.set_count(base, new_len)
+			_ : _ = std.return(val)
+		}
+
+		// Clears all elements while keeping the allocated buffer.
+		export clear : (Tarr_ptr: deduced type, arr: Tarr_ptr) -> void = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			f_data : std.meta.entity = std.types.field(Arr, i0)
+			f_len : std.meta.entity = std.types.field(Arr, i1)
+			Tptr : type = std.types.field_type(Arr, i0)
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			_ : std.pointer_sized = std.pointers.store_field(arr, f_len, zero)
+			base : Tptr = std.pointers.load_field(arr, f_data)
+			_ : void = std.fat_pointers.set_count(base, zero)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Releases `*arr`'s backing storage via its allocator and resets `*arr` to empty.
+		export free : (Tarr_ptr: deduced type, arr: Tarr_ptr) -> void = {
+			Arr : type = std.types.element_type(Tarr_ptr)
+			i0 : std.pointer_sized = 0
+			i1 : std.pointer_sized = 1
+			i2 : std.pointer_sized = 2
+			i3 : std.pointer_sized = 3
+			f_data : std.meta.entity = std.types.field(Arr, i0)
+			f_len : std.meta.entity = std.types.field(Arr, i1)
+			f_cap : std.meta.entity = std.types.field(Arr, i2)
+			f_alloc : std.meta.entity = std.types.field(Arr, i3)
+			Tptr : type = std.types.field_type(Arr, i0)
+			base : Tptr = std.pointers.load_field(arr, f_data)
+			alloc : std.fat_pointers.allocator_fn = std.pointers.load_field(arr, f_alloc)
+			_ : void = std.fat_pointers.free_with(base, alloc)
+			nil_c : Tptr = std.pointers.null()
+			nil : Tptr = std.comptime_to_runtime_if_needed(nil_c)
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			_ : Tptr = std.pointers.store_field(arr, f_data, nil)
+			_ : std.pointer_sized = std.pointers.store_field(arr, f_len, zero)
+			_ : std.pointer_sized = std.pointers.store_field(arr, f_cap, zero)
+			_ : _ = std.return(std.nothing)
+		}
+	}
+}

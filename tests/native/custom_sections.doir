@@ -1,0 +1,106 @@
+// backends: backends.linux_elf.doir
+// End-to-end test for custom output sections (`3.3d`, `std.symbols.set_section`, `AT-Inherit`).
+
+f_exec : compiler.pointer_sized = 1
+f_ro : compiler.pointer_sized = 0
+f_rw : compiler.pointer_sized = 2
+al16 : compiler.pointer_sized = 16
+
+s_hot_nm : compiler.byte_pointer = ".text.custom_hot"
+s_ro_nm : compiler.byte_pointer = ".rodata.custom_tbl"
+s_rw_nm : compiler.byte_pointer = ".data.custom_rw"
+s_ns_nm : compiler.byte_pointer = ".text.custom_ns"
+
+sec_hot : compiler.section = compiler.sections.make(s_hot_nm, f_exec, al16)
+sec_ro : compiler.section = compiler.sections.make(s_ro_nm, f_ro, al16)
+sec_rw : compiler.section = compiler.sections.make(s_rw_nm, f_rw, al16)
+sec_ns : compiler.section = compiler.sections.make(s_ns_nm, f_exec, al16)
+
+// Custom executable section on a function.
+hot_add_t : type = (a: std.u32, b: std.u32) -> std.u32
+hot_add : hot_add_t = {
+	s : std.u32 = std.integer.add(a, b)
+	_ : _ = std.return(s)
+}
+_ : _ = std.symbols.set_section(hot_add, sec_hot)
+
+// Custom read-only and writable static data sections.
+u32_ptr : type = std.types.pointer(std.u32)
+ro_init : std.u32 = 100
+ro_magic : u32_ptr = std.static.allocate_read_only(ro_init)
+_ : _ = std.symbols.set_section(ro_magic, sec_ro)
+
+rw_init : std.u32 = 20
+rw_counter : u32_ptr = std.static.allocate(std.u32)
+init_rw_t : type = (p: u32_ptr, v: std.u32) -> std.u32
+_ : type = std.types.always_comptime(init_rw_t)
+init_rw : init_rw_t = {
+	r : std.u32 = std.pointers.store(p, v)
+	_ : _ = std.return(r)
+}
+_ : std.u32 = init_rw(rw_counter, rw_init)
+_ : _ = std.symbols.set_section(rw_counter, sec_rw)
+
+// Namespace-inherited custom executable section (including an unreferenced function kept alive).
+ns_custom : namespace = {
+	helper_t : type = (x: std.u32) -> std.u32
+	helper : helper_t = {
+		three : std.u32 = 3
+		three_rt : std.u32 = std.comptime_to_runtime(three)
+		r : std.u32 = std.integer.multiply(x, three_rt)
+		_ : _ = std.return(r)
+	}
+
+	unreferenced : helper_t = {
+		seven : std.u32 = 7
+		seven_rt : std.u32 = std.comptime_to_runtime(seven)
+		r : std.u32 = std.integer.add(x, seven_rt)
+		_ : _ = std.return(r)
+	}
+}
+_ : _ = std.symbols.set_section(ns_custom, sec_ns)
+
+// Runtime verification.
+c5 : std.u32 = 5
+c6 : std.u32 = 6
+a_rt : std.u32 = std.comptime_to_runtime(c5)
+b_rt : std.u32 = std.comptime_to_runtime(c6)
+sum_hot : std.u32 = hot_add(a_rt, b_rt)
+
+ro_ptr_rt : u32_ptr = std.comptime_to_runtime(ro_magic)
+rw_ptr_rt : u32_ptr = std.comptime_to_runtime(rw_counter)
+ro_val : std.u32 = std.pointers.load(ro_ptr_rt)
+rw_old : std.u32 = std.pointers.load(rw_ptr_rt)
+rw_new : std.u32 = std.integer.add(rw_old, sum_hot)
+_ : std.u32 = std.pointers.store(rw_ptr_rt, rw_new)
+rw_check : std.u32 = std.pointers.load(rw_ptr_rt)
+ns_val : std.u32 = ns_custom.helper(a_rt)
+
+// Expected: ro_val(100) + rw_check(31) + ns_val(15) == 146.
+t0 : std.u32 = std.integer.add(ro_val, rw_check)
+total : std.u32 = std.integer.add(t0, ns_val)
+exp_total_c : std.u32 = 146
+exp_total : std.u32 = std.comptime_to_runtime(exp_total_c)
+ok : std.u1 = std.integer.is_equal(total, exp_total)
+
+pass_blk : block = {
+	out_fd : std.i64 = std.os.files.standard_output()
+	msg : std.null_terminated_string = "custom_sections ok\n"
+	msg_slot : std.byte_pointer = std.static.allocate_read_only(msg)
+	msg_ptr : std.byte_pointer = std.comptime_to_runtime(msg_slot)
+	msg_len_c : std.u64 = 19
+	msg_len : std.u64 = std.comptime_to_runtime(msg_len_c)
+	_ : std.i64 = std.os.files.write(out_fd, msg_ptr, msg_len)
+	zero_exit_c : std.u8 = 0
+	zero_exit : std.u8 = std.comptime_to_runtime(zero_exit_c)
+	_ : _ = std.os.process.exit(zero_exit)
+}
+fail_blk : block = {
+	bad_exit_c : std.u8 = 1
+	bad_exit : std.u8 = std.comptime_to_runtime(bad_exit_c)
+	_ : _ = std.os.process.exit(bad_exit)
+}
+_ : void = std.if(ok, pass_blk, fail_blk)
+zero_end_c : std.u8 = 0
+zero_end : std.u8 = std.comptime_to_runtime(zero_end_c)
+_ : _ = std.os.process.exit(zero_end)

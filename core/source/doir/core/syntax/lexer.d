@@ -52,8 +52,9 @@ enum TokenKind : ubyte {
 	rightBrace, /// `}`.
 	arrow, /// `->`.
 	semicolon, /// `;`, a `Terminator`.
+	dot, /// `.`, path segment separator.
 	sourceInfo, /// A whole `SourceInfo`, `<"file":1-2:3-4>`.
-	languageBody, /// The `matching_braces` of a `language` block, braces included.
+	languageBody, /// The `matching_braces` or `RawString` of a `language` block, delimiters included.
 	invalid, /// A character no token starts with; parsing fails at its start.
 	unterminated, /// A token that started but did not finish, `attempted` saying which; lexing failed at its end.
 	end, /// The end of the text, a `Terminator`; always the last token.
@@ -130,7 +131,7 @@ bool isIdentifierStart(uint codepoint) {
 	return fp.string.utf.inRanges(doir.core.syntax.tables.identifierStart[], codepoint);
 }
 
-/// Whether code point `c` may continue an identifier (`UnicodeIdentifierContinue`); `.` may too, but is not in this class.
+/// Whether code point `c` may continue an identifier (`UnicodeIdentifierContinue`).
 ///
 /// Params:
 ///   codepoint = The Unicode code point.
@@ -184,15 +185,56 @@ private uint decode(const(char)[] inputText, ref size_t i) {
 
 private bool digitAt(const(char)[] inputText, size_t i) { return i < inputText.length && fp.string.ascii.isDigit(inputText[i]); }
 private bool hexDigitAt(const(char)[] inputText, size_t i) { return i < inputText.length && fp.string.ascii.isHexDigit(inputText[i]); }
+private bool octDigitAt(const(char)[] inputText, size_t i) { return i < inputText.length && inputText[i] >= '0' && inputText[i] <= '7'; }
+private bool binDigitAt(const(char)[] inputText, size_t i) { return i < inputText.length && (inputText[i] == '0' || inputText[i] == '1'); }
 private bool charAt(const(char)[] inputText, size_t i, char codepoint) { return i < inputText.length && inputText[i] == codepoint; }
 
-private size_t skipDigits(const(char)[] inputText, size_t i) { while (digitAt(inputText, i)) ++i; return i; }
 private size_t skipHex(const(char)[] inputText, size_t i) { while (hexDigitAt(inputText, i)) ++i; return i; }
+
+private size_t skipDecDigits(const(char)[] inputText, size_t i) {
+	if (!digitAt(inputText, i)) return i;
+	++i;
+	for (;;) {
+		if (digitAt(inputText, i)) ++i;
+		else if (charAt(inputText, i, '_') && digitAt(inputText, i + 1)) i += 2;
+		else return i;
+	}
+}
+
+private size_t skipHexDigits(const(char)[] inputText, size_t i) {
+	if (!hexDigitAt(inputText, i)) return i;
+	++i;
+	for (;;) {
+		if (hexDigitAt(inputText, i)) ++i;
+		else if (charAt(inputText, i, '_') && hexDigitAt(inputText, i + 1)) i += 2;
+		else return i;
+	}
+}
+
+private size_t skipOctDigits(const(char)[] inputText, size_t i) {
+	if (!octDigitAt(inputText, i)) return i;
+	++i;
+	for (;;) {
+		if (octDigitAt(inputText, i)) ++i;
+		else if (charAt(inputText, i, '_') && octDigitAt(inputText, i + 1)) i += 2;
+		else return i;
+	}
+}
+
+private size_t skipBinDigits(const(char)[] inputText, size_t i) {
+	if (!binDigitAt(inputText, i)) return i;
+	++i;
+	for (;;) {
+		if (binDigitAt(inputText, i)) ++i;
+		else if (charAt(inputText, i, '_') && binDigitAt(inputText, i + 1)) i += 2;
+		else return i;
+	}
+}
 
 
 // --- lexical rules -----------------------------------------------------------
 
-/// `IntegerConstant <- ('0x' HexDigit+) / ('0b' [01]+) / ('0' [0-7]*) / ([1-9][0-9]*)`: the index after the integer at `i`, or `size_t.max`.
+/// `IntegerConstant <- ('0x' HexDigits) / ('0b' BinDigits) / ('0o' OctDigits) / ('0' ![0-9_]) / ([1-9] ('_'? [0-9])*)`: the index after the integer at `i`, or `size_t.max`.
 ///
 /// Params:
 ///   inputText = The input source text.
@@ -201,33 +243,27 @@ private size_t skipHex(const(char)[] inputText, size_t i) { while (hexDigitAt(in
 /// Returns: The computed numeric result.
 /// Examples:
 /// ---
-/// assert(integerEnd("0x1F;", 0) == 4);
-/// assert(integerEnd("09", 0) == 1);
+/// assert(integerEnd("0x1_F;", 0) == 5);
+/// assert(integerEnd("0o17", 0) == 4);
+/// assert(integerEnd("09", 0) == size_t.max);
 /// assert(integerEnd("x", 0) == size_t.max);
 /// ---
 size_t integerEnd(const(char)[] inputText, size_t i) {
-	if (fp.string.startsWith(inputText, "0x", i) && hexDigitAt(inputText, i + 2)) return skipHex(inputText, i + 2);
-	if (fp.string.startsWith(inputText, "0b", i) && (charAt(inputText, i + 2, '0') || charAt(inputText, i + 2, '1'))) {
-		i += 2;
-		while (charAt(inputText, i, '0') || charAt(inputText, i, '1')) ++i;
-		return i;
-	}
-	if (charAt(inputText, i, '0')) {
-		++i;
-		while (i < inputText.length && inputText[i] >= '0' && inputText[i] <= '7') ++i;
-		return i;
-	}
-	if (i < inputText.length && inputText[i] >= '1' && inputText[i] <= '9') return skipDigits(inputText, i + 1);
+	if (fp.string.startsWith(inputText, "0x", i) && hexDigitAt(inputText, i + 2)) return skipHexDigits(inputText, i + 2);
+	if (fp.string.startsWith(inputText, "0b", i) && binDigitAt(inputText, i + 2)) return skipBinDigits(inputText, i + 2);
+	if (fp.string.startsWith(inputText, "0o", i) && octDigitAt(inputText, i + 2)) return skipOctDigits(inputText, i + 2);
+	if (charAt(inputText, i, '0')) return (digitAt(inputText, i + 1) || charAt(inputText, i + 1, '_')) ? failed : i + 1;
+	if (i < inputText.length && inputText[i] >= '1' && inputText[i] <= '9') return skipDecDigits(inputText, i);
 	return failed;
 }
 
-// `[pP][-+]? [0-9]+` or `[eE][-+]? [0-9]+`, or `i` itself when it is absent, as `?` makes it.
+// `[pP][-+]? DecDigits` or `[eE][-+]? DecDigits`, or `i` itself when it is absent, as `?` makes it.
 private size_t exponentEnd(const(char)[] inputText, size_t i, char lower, char upper) {
 	assert(i <= inputText.length, "an exponent past the source");
 	if (!charAt(inputText, i, lower) && !charAt(inputText, i, upper)) return i;
 	size_t j = i + 1;
 	if (charAt(inputText, j, '+') || charAt(inputText, j, '-')) ++j;
-	immutable end = digitAt(inputText, j) ? skipDigits(inputText, j) : i;
+	immutable end = digitAt(inputText, j) ? skipDecDigits(inputText, j) : i;
 	assert(end == i || (end > j && end <= inputText.length), "an exponent with no digits");
 	return end;
 }
@@ -241,7 +277,7 @@ private size_t exponentEnd(const(char)[] inputText, size_t i, char lower, char u
 /// Returns: The computed numeric result.
 /// Examples:
 /// ---
-/// assert(floatEnd("1.5e3 ", 0) == 5);
+/// assert(floatEnd("1_0.5e3 ", 0) == 7);
 /// assert(floatEnd(".5", 0) == 2);
 /// assert(floatEnd("0x1p4", 0) == 5);
 /// assert(floatEnd("12", 0) == size_t.max);
@@ -249,19 +285,19 @@ private size_t exponentEnd(const(char)[] inputText, size_t i, char lower, char u
 size_t floatEnd(const(char)[] inputText, size_t i) {
 	if (fp.string.startsWith(inputText, "0x", i)) {
 		immutable matchedEnd = i + 2;
-		// `HexDigit* '.' HexDigit+ / HexDigit+ '.' HexDigit*`
-		immutable lead = skipHex(inputText, matchedEnd);
+		// `HexDigits? '.' HexDigits / HexDigits '.' HexDigits?`
+		immutable lead = skipHexDigits(inputText, matchedEnd);
 		if (charAt(inputText, lead, '.') && (hexDigitAt(inputText, lead + 1) || lead > matchedEnd))
-			return exponentEnd(inputText, skipHex(inputText, lead + 1), 'p', 'P');
-		// '0x' HexDigit+ HexExponent
+			return exponentEnd(inputText, skipHexDigits(inputText, lead + 1), 'p', 'P');
+		// '0x' HexDigits HexExponent
 		if (lead > matchedEnd) {
 			immutable endOffset = exponentEnd(inputText, lead, 'p', 'P');
 			if (endOffset > lead) return endOffset;
 		}
 	}
-	immutable lead = skipDigits(inputText, i);
+	immutable lead = skipDecDigits(inputText, i);
 	if (charAt(inputText, lead, '.') && (digitAt(inputText, lead + 1) || lead > i))
-		return exponentEnd(inputText, skipDigits(inputText, lead + 1), 'e', 'E');
+		return exponentEnd(inputText, skipDecDigits(inputText, lead + 1), 'e', 'E');
 	if (lead > i) {
 		immutable endOffset = exponentEnd(inputText, lead, 'e', 'E');
 		if (endOffset > lead) return endOffset;
@@ -395,7 +431,7 @@ private size_t matchingBracesEnd(const(char)[] inputText, size_t i) {
 	return failed;
 }
 
-// The end of the identifier characters from `i`, whose first qualifies: `.` is not one, so `tail.x` starts with the keyword `tail`.
+// The end of the identifier characters from `i`, whose first qualifies.
 private size_t wordEnd(const(char)[] inputText, size_t i) {
 	immutable start = i;
 	cast(void) decode(inputText, i);
@@ -404,23 +440,6 @@ private size_t wordEnd(const(char)[] inputText, size_t i) {
 		immutable braceDepth = inputText[i];
 		if (braceDepth < 0x80) {
 			if (!(ascii[braceDepth] & continueBit)) break;
-			++i;
-			continue;
-		}
-		size_t j = i;
-		if (!isIdentifierContinue(decode(inputText, j))) break;
-		i = j;
-	}
-	return i;
-}
-
-// `([.] / UnicodeIdentifierContinue)*` from `i`.
-private size_t dottedEnd(const(char)[] inputText, size_t i) {
-	assert(i <= inputText.length, "a dotted name past the source");
-	while (i < inputText.length) {
-		immutable braceDepth = inputText[i];
-		if (braceDepth < 0x80) {
-			if (braceDepth != '.' && !(ascii[braceDepth] & continueBit)) break;
 			++i;
 			continue;
 		}
@@ -456,7 +475,7 @@ private enum size_t bytesPerToken = 6;
 struct Cursor {
 	const(char)[] source; /// The text.
 	size_t at; /// The byte offset of the next token.
-	int language; /// `language` _ string _ `{` state: 1 after keyword, 2 after name, so next `{` opens a body.
+	int language; /// `language` _ string _ (`{` / `"""`) state: 1 after keyword, 2 after name, so next `{` or `"""` opens a body.
 }
 
 // End of a float or integer starting at `digits` (token at `start`); returns `start + 1` as `invalid` otherwise.
@@ -518,7 +537,7 @@ private size_t wordOrSpaceEnd(const(char)[] source, size_t i, ref TokenKind kind
 		return end;
 	}
 	kind = TokenKind.identifier;
-	return dottedEnd(source, end);
+	return end;
 }
 
 private size_t slashTokenEnd(const(char)[] source, size_t i, ref TokenKind kind, ref bool unterminated) {
@@ -530,8 +549,13 @@ private size_t slashTokenEnd(const(char)[] source, size_t i, ref TokenKind kind,
 	if (charAt(source, i + 1, '*')) {
 		kind = TokenKind.longComment;
 		i += 2;
-		while (i < source.length && !fp.string.startsWith(source, "*/", i)) ++i;
-		if (i < source.length) return i + 2;
+		size_t depth = 1;
+		while (i < source.length && depth > 0) {
+			if (fp.string.startsWith(source, "/*", i)) { ++depth; i += 2; }
+			else if (fp.string.startsWith(source, "*/", i)) { --depth; i += 2; }
+			else ++i;
+		}
+		if (depth == 0) return i;
 		unterminated = true;
 		return i;
 	}
@@ -558,8 +582,16 @@ private size_t percentTokenEnd(const(char)[] source, size_t i, ref TokenKind kin
 	size_t at;
 	immutable quoted = charAt(source, i + 1, '"') ? quotedEnd(source, i + 1, at) : failed;
 	if (quoted != failed) return quoted;
-	cast(void) decode(source, i);
-	return dottedEnd(source, i);
+	return wordEnd(source, i);
+}
+
+pragma(inline, true)
+private size_t languageBodyEnd(const(char)[] source, size_t i, ref TokenKind kind, ref bool unterminated) {
+	kind = TokenKind.languageBody;
+	immutable endOffset = source[i] == '{' ? matchingBracesEnd(source, i) : rawStringEnd(source, i);
+	if (endOffset != failed) return endOffset;
+	unterminated = true;
+	return source.length;
 }
 
 pragma(inline, true)
@@ -616,11 +648,8 @@ Token next(ref Cursor cursor) @trusted {
 			i = slashTokenEnd(source, i, kind, unterminated);
 			break;
 		case '{':
-			if (language == 2) {
-				kind = TokenKind.languageBody;
-				immutable endOffset = matchingBracesEnd(source, i);
-				if (endOffset == failed) { i = source.length; unterminated = true; } else i = endOffset;
-			} else { kind = TokenKind.leftBrace; ++i; }
+			if (language == 2) i = languageBodyEnd(source, i, kind, unterminated);
+			else { kind = TokenKind.leftBrace; ++i; }
 			break;
 		case ':', '=', ',', '(', ')', '}', ';':
 			kind = singleCharKind(codepoint);
@@ -634,11 +663,16 @@ Token next(ref Cursor cursor) @trusted {
 		case '<':
 			i = sourceInfoTokenEnd(source, i, kind, unterminated);
 			break;
-		case '0': .. case '9': case '.':
+		case '.':
+			if (digitAt(source, i + 1)) i = numberEnd(source, i, i, kind);
+			else { kind = TokenKind.dot; ++i; }
+			break;
+		case '0': .. case '9':
 			i = numberEnd(source, i, i, kind);
 			break;
 		case '"', '\'':
-			i = quotedTokenEnd(source, i, kind, unterminated);
+			if (language == 2 && fp.string.startsWith(source, `"""`, i)) i = languageBodyEnd(source, i, kind, unterminated);
+			else i = quotedTokenEnd(source, i, kind, unterminated);
 			break;
 		case '%':
 			i = percentTokenEnd(source, i, kind);
@@ -728,28 +762,29 @@ version(unittest) {
 
 @system unittest { // tokens cover the text, and follow the grammar's ordered choices
 	with (TokenKind) {
-		assert(kindsAre("x : std.u8 = 5\n", identifier, colon, identifier, equals, integer, newline, end), "kindsAre(\"x : std.u8 = 5\\n\", identifier, colon, identifier...");
+		assert(kindsAre("x : std.u8 = 5\n", identifier, colon, identifier, dot, identifier, equals, integer, newline, end), "kindsAre(\"x : std.u8 = 5\\n\", identifier, colon, identifier, dot, identifier...)");
 
 		assert(kindsAre("a;b\r\nc\rd", identifier, semicolon, identifier, newline, identifier, newline, identifier, end), "kindsAre(\"a;b\\r\\nc\\rd\", identifier, semicolon, identifie...");
 
 
 		// Numbers: floats first, then integers, each rule possessive as PEG is.
-		assert(kindsAre("1.5 .5 1. 0x1.8p3 0x1p4 1e5", float_, float_, float_, float_, float_, float_, end), "kindsAre(\"1.5 .5 1. 0x1.8p3 0x1p4 1e5\", float_, float_, flo...");
+		assert(kindsAre("1.5 .5 1. 0x1.8p3 0x1p4 1e5 1_0.2_5e1_0", float_, float_, float_, float_, float_, float_, float_, end), "kindsAre(\"1.5 .5 1. 0x1.8p3 0x1p4 1e5 1_0.2_5e1_0\"...)");
 
-		assert(kindsAre("0x1F 0b101 017 42", integer, integer, integer, integer, end), "kindsAre(\"0x1F 0b101 017 42\", integer, integer, integer, in...");
+		assert(kindsAre("0x1_F 0b1_01 0o1_7 0 4_2", integer, integer, integer, integer, integer, end), "kindsAre(\"0x1_F 0b1_01 0o1_7 0 4_2\"...)");
 
 		assert(kindsAre("-1.5 -.5 -1. -0x1.8p3 -0x1p4 -1e5", float_, float_, float_, float_, float_, float_, end), "kindsAre(\"-1.5 -.5 -1. -0x1.8p3 -0x1p4 -1e5\", float_, float...");
 
-		assert(kindsAre("-0x1F -0b101 -017 -42", integer, integer, integer, integer, end), "kindsAre(\"-0x1F -0b101 -017 -42\", integer, integer, integer...");
+		assert(kindsAre("-0x1F -0b101 -0o17 -42", integer, integer, integer, integer, end), "kindsAre(\"-0x1F -0b101 -0o17 -42\", integer, integer, integer...");
 
-		assert(kindsAre("09", integer, integer, end), "kindsAre(\"09\", integer, integer, end)"); // '0' [0-7]* stops before 9
+		assert(kindsAre("09", invalid, integer, end), "kindsAre(\"09\", invalid, integer, end)"); // C-style leading zero rejected
+		assert(kindsAre("010", invalid, integer, end), "kindsAre(\"010\", invalid, integer, end)");
 		assert(kindsAre("1e", integer, identifier, end), "kindsAre(\"1e\", integer, identifier, end)"); // an exponent needs digits
 		assert(kindsAre("0x", integer, identifier, end), "kindsAre(\"0x\", integer, identifier, end)");
 
-		assert(kindsAre(".", invalid, end), "kindsAre(\".\", invalid, end)");
+		assert(kindsAre(".", dot, end), "kindsAre(\".\", dot, end)");
 
 		assert(kindsAre("- 5", invalid, integer, end), "kindsAre(\"- 5\", invalid, integer, end)"); // the sign must touch its number
-		assert(kindsAre("-.", invalid, invalid, end), "kindsAre(\"-.\", invalid, invalid, end)");
+		assert(kindsAre("-.", invalid, dot, end), "kindsAre(\"-.\", invalid, dot, end)");
 
 		assert(kindsAre("->", arrow, end), "kindsAre(\"->\", arrow, end)");
 
@@ -769,21 +804,22 @@ version(unittest) {
 		assert(kindsAre(`'ab'`, unterminated, identifier, unterminated, end), "kindsAre(`'ab'`, unterminated, identifier, unterminated, end)");
 
 
-		// Identifiers: dots continue one, keywords are whole words, `%` starts one or quotes it.
-		assert(kindsAre("std.types.pointer a. %1 %\"any text\" %", identifier, identifier, identifier, identifier, identifier, end), "kindsAre(\"std.types.pointer a. %1 %\\\"any text\\\" %\", ide...");
+		// Identifiers: single segments separated by `.`, keywords are whole words, `%` starts one or quotes it.
+		assert(kindsAre("std.types.pointer a. %1 %\"any text\" %", identifier, dot, identifier, dot, identifier, identifier, dot, identifier, identifier, identifier, end), "kindsAre(\"std.types.pointer a. %1 %\\\"any text\\\" %\"...)");
 
-		assert(kindsAre("export exported tail.x deduced type", keyword, identifier, keyword, invalid, identifier, keyword, identifier, end), "kindsAre(\"export exported tail.x deduced type\", keyword, id...");
+		assert(kindsAre("export internal exported tail.x deduced type", keyword, keyword, identifier, keyword, dot, identifier, keyword, identifier, end), "kindsAre(\"export internal exported tail.x deduced type\"...)");
 
-		assert(kindsAre("αβ _x a.β", identifier, identifier, identifier, end), "kindsAre(\"αβ _x a.β\", identifier, identifier, identifier, end)");
+		assert(kindsAre("αβ _x a.β", identifier, identifier, identifier, dot, identifier, end), "kindsAre(\"αβ _x a.β\"...)");
 
 		assert(kindsAre("\xFF", invalid, end), "kindsAre(\"\\xFF\", invalid, end)"); // invalid UTF-8 is one code point no class contains
 
-		// Comments: a long one swallows its newlines; a line comment stops at `\n` or `\r`.
-		assert(kindsAre("a /* \n */ b // c\r\nd # e", identifier, identifier, newline, identifier, end), "kindsAre(\"a /* \\n */ b // c\\r\\nd # e\", identifier, ident...");
+		// Comments: long comments nest and swallow their newlines; line comments stop at `\n` or `\r`.
+		assert(kindsAre("a /* outer /* inner */ \n */ b // c\r\nd # e", identifier, identifier, newline, identifier, end), "nested long comments and line comments");
 
 		assert(kindsAre("a // c\rd", identifier, newline, identifier, end), "kindsAre(\"a // c\\rd\", identifier, newline, identifier, end)");
 
 		assert(kindsAre("/* open", unterminated, end), "kindsAre(\"/* open\", unterminated, end)");
+		assert(kindsAre("/* outer /* inner */", unterminated, end), "unclosed nested comment");
 
 
 		// Opaque tokens.
@@ -801,6 +837,8 @@ version(unittest) {
 
 		assert(kindsAre("language \"c\" /* */ {int f() { \"}\" }\n}", keyword, string_, languageBody, newline, rightBrace, end), "kindsAre(\"language \\\"c\\\" /* */ {int f() { \\\"}\\\" }\\n..."); // a brace in foreign code counts even inside its strings
 		assert(kindsAre("language \"c\" { if (a) { b; } }\nx", keyword, string_, languageBody, newline, identifier, end), "kindsAre(\"language \\\"c\\\" { if (a) { b; } }\\nx\", keywor...");
+		assert(kindsAre("language \"c\" \"\"\"int f() { return '}'; }\"\"\"\nx", keyword, string_, languageBody, newline, identifier, end), "raw-delimited language block");
+		assert(kindsAre("language \"c\" \"\"\"unclosed", keyword, string_, unterminated, end), "unterminated raw language block");
 
 		assert(kindsAre("{ }", leftBrace, rightBrace, end), "kindsAre(\"{ }\", leftBrace, rightBrace, end)");
 

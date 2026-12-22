@@ -2,5 +2,5 @@
 d : std.pointer_sized = std.numbers.bits_excluding_sign(std.pointer_difference)
 sixty_four : std.pointer_sized = 64
 same : std.u1 = std.is_equal(d, sixty_four)
-message : std.c_string = "N-Limits: a signed type's value bits exclude the sign bit, so this assertion fails"
+message : std.null_terminated_string = "N-Limits: a signed type's value bits exclude the sign bit, so this assertion fails"
 _ : void = std.diagnostics.assert(same, message)

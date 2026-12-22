@@ -39,7 +39,7 @@ version(unittest) static import fp.testing;
 @nogc nothrow:
 
 /// How to fix a paste whose path is not a name bound to a string literal.
-enum pathHint = "name a declaration in this block bound to a string literal, as in `path : std.c_string = \"file.doir\"`; a paste is done before evaluation, so its path cannot be computed";
+enum pathHint = "name a declaration in this block bound to a string literal, as in `path : std.null_terminated_string = \"file.doir\"`; a paste is done before evaluation, so its path cannot be computed";
 
 /// How to fix a paste of a file that cannot be read.
 enum readHint = "check that the path, relative to the file the paste is in, names a readable DOIR file";

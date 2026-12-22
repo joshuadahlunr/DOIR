@@ -1,5 +1,5 @@
 /// Embedder waterfall JIT with baked-in portable Mizu VM and optional native DOIR-backend engine hook (`L-Embed`, `T-Intrinsic`, `H-Det`, `roadmap.md` Phase 8 & Phase 12).
-/// Runs immediately out of the box on baked-in `doir.core.mizu_jit` across every architecture (x86-64, ARM64, Windows, macOS, Linux, and `wasm32-wasi`), while allowing full `DOIR` (`doir.jit_native`) to attach a native DOIR-backend `NativeEngine` override via `setNativeEngine`.
+/// Runs immediately out of the box on baked-in `doir.core.mizu_jit` across every architecture (x86-64, ARM64, macOS, Linux, and `wasm32-wasi`), while allowing full `DOIR` (`doir.jit_native`) to attach a native DOIR-backend `NativeEngine` override via `setNativeEngine`.
 /// Compiled functions receive a `JitCompiled` component directly in the `libECRS` store; when `compiler.disable_lowering_provenance()` is active, detached lowered entities are released immediately after encoding.
 ///
 /// Examples:
@@ -157,6 +157,7 @@ struct NativeEngine {
 	TrapCode function(const(void)* runtime) @nogc nothrow lastTrapCode = null; /// Optional: returns the structured `TrapCode` from the most recent `callSlot`.
 	void function(void* runtime) @nogc nothrow clearTrap = null; /// Optional: clears the most recent trap code and failure message.
 	void function(void* runtime, size_t slot) @nogc nothrow resetSlot = null; /// Optional: resets `slot` back to uncompiled/lazy state so the next call re-JITs it in place.
+	bool function(void* runtime, ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, ecrs.registry.EntityId statement, ref ulong[doir.core.regalloc.maskWordCount] outMask) @nogc nothrow statementClobbers = null; /// Optional: resolves fixed physical register clobbers declared on target emitters (`REG-Phys`).
 }
 
 /// Checks whether `engine` supplies all required callbacks.
@@ -336,7 +337,7 @@ bool signatureOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.E
 			const paramDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
 			if (paramDecl is null) return false;
 			immutable paramType = doir.core.types.demandThrough(evaluation, paramDecl.type);
-			if ((doir.core.types.flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
+			if (doir.core.types.isComptimeParameter(evaluation, parameter, paramType))
 				continue;
 			if (output.paramCount >= doir.core.lowering.maxArguments) return false;
 			immutable kind = valueKindOf(evaluation, paramType);
@@ -488,6 +489,7 @@ void free(ref Jit jit) @trusted {
 		}
 	} else {
 		foreach (ref record; fp.dynarray.slice(jit.slots)) {
+			doir.core.lowering.freeArrays(record.lowered);
 			doir.core.regalloc.free(record.allocation);
 			fp.dynarray.free(record.key);
 		}
@@ -947,6 +949,69 @@ bool callSpecialized(
 	return jit.activeEngine.callSlot(jit.runtime, jit.slots[slot].slot, arguments, argumentClasses, returnClass, result);
 }
 
+/// Compiles `routine` and all of its transitive direct callees without specialization, returning its stable backend slot index (`fp.pointer.notFound` on failure) for O(1) direct dispatch in `doir.core.emit`.
+package(doir.core) size_t compileSlotIndex(ref Jit jit, ecrs.registry.EntityId routine) {
+	if (!ensureRuntime(jit)) return fp.pointer.notFound;
+	immutable rootIndex = getOrCreateSlot(jit, routine, null, false, false);
+	if (rootIndex == fp.pointer.notFound) return fp.pointer.notFound;
+	if (jit.slots[rootIndex].compiled) return jit.slots[rootIndex].slot;
+	fp.dynarray.DynamicArray!size_t queue, compiledNow;
+	scope(exit) {
+		fp.dynarray.free(queue);
+		fp.dynarray.free(compiledNow);
+	}
+	bool succeeded = false;
+	scope(exit) if (!succeeded) {
+		foreach (slotIndex; fp.dynarray.slice(compiledNow)) invalidateSlotRecord(jit, slotIndex);
+	}
+	if (!fp.dynarray.pushBack(queue, rootIndex)) {
+		jit.evaluation.refused = true;
+		return fp.pointer.notFound;
+	}
+	for (size_t head = 0; head < fp.dynarray.size(queue); ++head) {
+		immutable current = queue[head];
+		if (jit.slots[current].compiled) continue;
+		immutable prevSlots = fp.dynarray.size(jit.slots);
+		if (!compileSlotNow(jit, current)) return fp.pointer.notFound;
+		if (!fp.dynarray.pushBack(compiledNow, current)) {
+			jit.evaluation.refused = true;
+			return fp.pointer.notFound;
+		}
+		immutable newSlots = fp.dynarray.size(jit.slots);
+		foreach (added; prevSlots .. newSlots)
+			if (!fp.dynarray.pushBack(queue, added)) {
+				jit.evaluation.refused = true;
+				return fp.pointer.notFound;
+			}
+		foreach (ref calleeRef; fp.dynarray.slice(jit.slots[current].lowered.callees)) {
+			const keys = calleeRef.keyCount == 0 ? null : fp.dynarray.slice(jit.slots[current].lowered.calleeKeys)[calleeRef.keyStart .. calleeRef.keyStart + calleeRef.keyCount];
+			immutable found = findSlotRecord(jit, calleeRef.routine, keys);
+			if (found != fp.pointer.notFound && !jit.slots[found].compiled && !fp.dynarray.pushBack(queue, found)) {
+				jit.evaluation.refused = true;
+				return fp.pointer.notFound;
+			}
+		}
+	}
+	succeeded = true;
+	return jit.slots[rootIndex].slot;
+}
+
+/// Executes an already-compiled backend slot index directly without re-scanning `jit.slots`.
+package(doir.core) bool callSlotIndex(
+	ref Jit jit,
+	size_t backendSlot,
+	const(ulong)[] arguments,
+	const(doir.core.regalloc.RegisterClass)[] argumentClasses,
+	doir.core.regalloc.RegisterClass returnClass,
+	ref ulong result,
+) {
+	result = 0;
+	if (jit.runtime is null || jit.activeEngine is null || arguments.length > doir.core.lowering.maxArguments || arguments.length != argumentClasses.length)
+		return false;
+	refreshHostBox(jit);
+	return jit.activeEngine.callSlot(jit.runtime, backendSlot, arguments, argumentClasses, returnClass, result);
+}
+
 /// Returns the directly `extern(C)`-callable entry point (or lazy stub) for compiled function entity `routine` on native plugins, or null otherwise.
 ///
 /// Params:
@@ -1152,7 +1217,6 @@ private size_t getOrCreateSlot(ref Jit jit, ecrs.registry.EntityId routine, cons
 	if (createStub && jit.activeEngine.createLazyStub !is null)
 		record.entry = jit.activeEngine.createLazyStub(jit.runtime, backendSlot);
 	if (!fp.dynarray.pushBack(jit.slots, record)) {
-		fp.dynarray.free(record.key);
 		jit.evaluation.refused = true;
 		return fp.pointer.notFound;
 	}
@@ -1196,7 +1260,21 @@ private bool lowerAndAllocateSlot(
 		jit.lastCompilePending = loweredOutcome == doir.core.lowering.Lowered.pending;
 		return false;
 	}
-	return !jit.usesRegalloc || doir.core.regalloc.allocate(*evaluation, lowered, jit.activeProfile, allocation);
+	if (!jit.usesRegalloc) return true;
+	if (jit.activeEngine !is null && jit.activeEngine.statementClobbers !is null) {
+		struct EngineClobberCtx {
+			const(NativeEngine)* engine;
+			void* runtime;
+			const(doir.core.lowering.LoweredFunction)* lowered;
+		}
+		static bool resolveEngineClobbers(void* rawCtx, ref doir.core.evaluation.Evaluation eval, ecrs.registry.EntityId stmt, ref ulong[doir.core.regalloc.maskWordCount] outMask) @trusted {
+			auto context = cast(EngineClobberCtx*) rawCtx;
+			return context.engine.statementClobbers(context.runtime, eval, *context.lowered, stmt, outMask);
+		}
+		auto clobberCtx = EngineClobberCtx(jit.activeEngine, jit.runtime, &lowered);
+		return doir.core.regalloc.allocate(*evaluation, lowered, jit.activeProfile, allocation, doir.core.regalloc.ComponentWrite.writeStore, null, null, &resolveEngineClobbers, &clobberCtx);
+	}
+	return doir.core.regalloc.allocate(*evaluation, lowered, jit.activeProfile, allocation);
 }
 
 private bool compileSlotNow(ref Jit jit, size_t recordIndex) {
@@ -1240,7 +1318,7 @@ private bool compileSlotNow(ref Jit jit, size_t recordIndex) {
 	record.compiled = true;
 	record.entry = compiledSlot.entry;
 	record.codeSize = compiledSlot.codeSize;
-	if (!jit.evaluation.disableLoweringProvenance) {
+	if (!jit.evaluation.disableLoweringProvenance || jit.comptimeConfig.statementCallback !is null) {
 		record.lowered = lowered;
 		ownLowered = false;
 	}
@@ -1282,7 +1360,6 @@ private bool upsertExternal(ref Jit jit, const(char)[] name, HostExternalCallbac
 	entry.nativeEntry = nativeEntry;
 	entry.isNative = isNative;
 	if (!fp.dynarray.pushBack(jit.externals, entry)) {
-		fp.string.free(entry.name);
 		if (jit.evaluation !is null) jit.evaluation.refused = true;
 		return false;
 	}
@@ -1323,7 +1400,7 @@ private void collectSignatureClasses(
 			const paramDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
 			if (paramDecl is null) continue;
 			immutable paramType = doir.core.types.demandThrough(evaluation, paramDecl.type);
-			if ((doir.core.types.flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
+			if (doir.core.types.isComptimeParameter(evaluation, parameter, paramType))
 				continue;
 			if (runtimeIndex < argCount)
 				argClasses[runtimeIndex] = doir.core.regalloc.registerClassOf(evaluation, paramType);

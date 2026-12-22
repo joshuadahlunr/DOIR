@@ -1,0 +1,6 @@
+// T-Live: `kernels.width` is live on b inside a namespace live only on a, so it is live for no target and is reported. backends: support/two-targets.doir
+kernels : namespace = {
+	width : std.u8 = 8
+}
+_ : _ = std.targets.compile_for(kernels, targets.a)
+_ : _ = std.targets.compile_for(kernels.width, targets.b)

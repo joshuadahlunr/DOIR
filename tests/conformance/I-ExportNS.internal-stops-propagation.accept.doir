@@ -1,0 +1,5 @@
+// I-ExportNS: `internal` stops export propagation inside an `export` namespace, while inner `export` re-enables it.
+path : std.null_terminated_string = "support/internal-in-exported-ns.doir"
+_ : std.pointer_sized = std.import(path)
+a : std.u8 = std.copy(pkg.public_val)
+b : std.u8 = std.copy(pkg.nested.reexported)

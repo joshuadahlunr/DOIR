@@ -1,0 +1,385 @@
+// Opt-in freestanding zero-allocation sorting algorithms (`fp.algorithms.sort`): `is_sorted`, `reverse`, `insertion_sort`, and iterative `quick_sort`.
+// Comparator callbacks have signature `(left: pointer(T), right: pointer(T)) -> std.i32`, returning `< 0`, `0`, or `> 0`.
+
+export fp : namespace = {
+	export algorithms : namespace = {
+		export sort : namespace = {
+			// Returns the function-pointer comparator type for elements of type `T`.
+			comparator_pointer_t : type = (T: type) -> type
+			_ : type = std.types.always_comptime(comparator_pointer_t)
+			_ : type = std.functions.always_inline(comparator_pointer_t)
+			export comparator_pointer : comparator_pointer_t = {
+				Tptr : type = std.types.pointer(T)
+				fn_t : type = (left: Tptr, right: Tptr) -> std.i32
+				out : type = std.types.function_pointer(fn_t)
+				_ : _ = std.return(out)
+			}
+
+			internal ps_ptr : type = std.types.pointer(std.pointer_sized)
+			internal u1_ptr : type = std.types.pointer(std.u1)
+
+			// Reverses `count` elements in place at `data`.
+			export reverse : (Tptr: deduced type, data: Tptr, count: std.pointer_sized) -> void = {
+				Element : type = std.types.element_type(Tptr)
+				one_c : std.pointer_sized = 1
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				has_work : std.u1 = std.integer.is_greater(count, one)
+				skip_b : block = { _ : _ = std.block_result(std.nothing) }
+				run_b : block = {
+					lo_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+					hi_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+					z_c : std.pointer_sized = 0
+					zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+					last : std.pointer_sized = std.integer.subtract(count, one)
+					_ : std.pointer_sized = std.pointers.store(lo_cell, zero)
+					_ : std.pointer_sized = std.pointers.store(hi_cell, last)
+					cond : block = {
+						lo : std.pointer_sized = std.pointers.load(lo_cell)
+						hi : std.pointer_sized = std.pointers.load(hi_cell)
+						more : std.u1 = std.integer.is_less(lo, hi)
+						_ : _ = std.block_result(more)
+					}
+					body : block = {
+						lo : std.pointer_sized = std.pointers.load(lo_cell)
+						hi : std.pointer_sized = std.pointers.load(hi_cell)
+						plo : Tptr = std.pointers.element_pointer(data, lo)
+						phi : Tptr = std.pointers.element_pointer(data, hi)
+						vlo : Element = std.pointers.load(plo)
+						vhi : Element = std.pointers.load(phi)
+						_ : Element = std.pointers.store(plo, vhi)
+						_ : Element = std.pointers.store(phi, vlo)
+						nlo : std.pointer_sized = std.integer.add(lo, one)
+						nhi : std.pointer_sized = std.integer.subtract(hi, one)
+						_ : std.pointer_sized = std.pointers.store(lo_cell, nlo)
+						_ : std.pointer_sized = std.pointers.store(hi_cell, nhi)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(cond, body)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(has_work, run_b, skip_b)
+				_ : _ = std.return(std.nothing)
+			}
+
+			// Returns `1` when `data[0..count]` is non-decreasing under `cmp`.
+			export is_sorted : (Tptr: deduced type, Tcmp: deduced type, data: Tptr, count: std.pointer_sized, cmp: Tcmp) -> std.u1 = {
+				one_c : std.pointer_sized = 1
+				z32_c : std.i32 = 0
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				z32 : std.i32 = std.comptime_to_runtime_if_needed(z32_c)
+				ok_cell : u1_ptr = std.stack.allocate(std.u1)
+				i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+				f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+				_ : std.u1 = std.pointers.store(ok_cell, t_rt)
+				_ : std.pointer_sized = std.pointers.store(i_cell, one)
+				cond : block = {
+					ok : std.u1 = std.pointers.load(ok_cell)
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					in_b : std.u1 = std.integer.is_less(idx, count)
+					go : std.u1 = std.logical_and(ok, in_b)
+					_ : _ = std.block_result(go)
+				}
+				body : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					prev : std.pointer_sized = std.integer.subtract(idx, one)
+					pa : Tptr = std.pointers.element_pointer(data, prev)
+					pb : Tptr = std.pointers.element_pointer(data, idx)
+					ord : std.i32 = cmp(pa, pb)
+					bad : std.u1 = std.integer.is_greater(ord, z32)
+					mark_bad : block = {
+						_ : std.u1 = std.pointers.store(ok_cell, f_rt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					keep_ok : block = { _ : _ = std.block_result(std.nothing) }
+					_ : void = std.if(bad, mark_bad, keep_ok)
+					nxt : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				out : std.u1 = std.pointers.load(ok_cell)
+				_ : _ = std.return(out)
+			}
+
+			// Sorts `data[0..count]` in place with stable insertion sort under `cmp`.
+			export insertion_sort : (Tptr: deduced type, Tcmp: deduced type, data: Tptr, count: std.pointer_sized, cmp: Tcmp) -> void = {
+				Element : type = std.types.element_type(Tptr)
+				z_c : std.pointer_sized = 0
+				one_c : std.pointer_sized = 1
+				z32_c : std.i32 = 0
+				zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				z32 : std.i32 = std.comptime_to_runtime_if_needed(z32_c)
+				t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+				f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+
+				i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				j_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				go_cell : u1_ptr = std.stack.allocate(std.u1)
+				key_cell : Tptr = std.stack.allocate(Element)
+				_ : std.pointer_sized = std.pointers.store(i_cell, one)
+
+				outer_cond : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					more : std.u1 = std.integer.is_less(idx, count)
+					_ : _ = std.block_result(more)
+				}
+				outer_body : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					pi : Tptr = std.pointers.element_pointer(data, idx)
+					key_val : Element = std.pointers.load(pi)
+					_ : Element = std.pointers.store(key_cell, key_val)
+					_ : std.pointer_sized = std.pointers.store(j_cell, idx)
+					_ : std.u1 = std.pointers.store(go_cell, t_rt)
+
+					inner_cond : block = {
+						go : std.u1 = std.pointers.load(go_cell)
+						j : std.pointer_sized = std.pointers.load(j_cell)
+						gtz : std.u1 = std.integer.is_greater(j, zero)
+						more : std.u1 = std.logical_and(go, gtz)
+						_ : _ = std.block_result(more)
+					}
+					inner_body : block = {
+						j : std.pointer_sized = std.pointers.load(j_cell)
+						prev : std.pointer_sized = std.integer.subtract(j, one)
+						pp : Tptr = std.pointers.element_pointer(data, prev)
+						ord : std.i32 = cmp(pp, key_cell)
+						shift_it : std.u1 = std.integer.is_greater(ord, z32)
+						do_shift : block = {
+							pj : Tptr = std.pointers.element_pointer(data, j)
+							pv : Element = std.pointers.load(pp)
+							_ : Element = std.pointers.store(pj, pv)
+							_ : std.pointer_sized = std.pointers.store(j_cell, prev)
+							_ : _ = std.block_result(std.nothing)
+						}
+						stop_it : block = {
+							_ : std.u1 = std.pointers.store(go_cell, f_rt)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(shift_it, do_shift, stop_it)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(inner_cond, inner_body)
+
+					pos : std.pointer_sized = std.pointers.load(j_cell)
+					pdst : Tptr = std.pointers.element_pointer(data, pos)
+					final_key : Element = std.pointers.load(key_cell)
+					_ : Element = std.pointers.store(pdst, final_key)
+					nxt : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(outer_cond, outer_body)
+				_ : _ = std.return(std.nothing)
+			}
+
+			// Sorts `data[0..count]` in place via iterative O(log n)-stack quicksort with median-of-three pivot and insertion cutoff.
+			export quick_sort : (Tptr: deduced type, Tcmp: deduced type, data: Tptr, count: std.pointer_sized, cmp: Tcmp) -> void = {
+				Element : type = std.types.element_type(Tptr)
+				z_c : std.pointer_sized = 0
+				one_c : std.pointer_sized = 1
+				two_c : std.pointer_sized = 2
+				cutoff_c : std.pointer_sized = 16
+				z32_c : std.i32 = 0
+				zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				two : std.pointer_sized = std.comptime_to_runtime_if_needed(two_c)
+				cutoff : std.pointer_sized = std.comptime_to_runtime_if_needed(cutoff_c)
+				z32 : std.i32 = std.comptime_to_runtime_if_needed(z32_c)
+
+				small : std.u1 = std.integer.is_less_equal(count, cutoff)
+				do_small : block = {
+					_ : void = insertion_sort(data, count, cmp)
+					_ : _ = std.block_result(std.nothing)
+				}
+				do_quick : block = {
+					// Explicit stack of `(lo, hi)` ranges; pushing larger partition first bounds depth to <= 64.
+					stack_len : std.pointer_sized = 128
+					stack_arr_t : type = std.types.array(std.pointer_sized, stack_len)
+					stack_arr_ptr : type = std.types.pointer(stack_arr_t)
+					lo_buf : stack_arr_ptr = std.stack.allocate(stack_arr_t)
+					hi_buf : stack_arr_ptr = std.stack.allocate(stack_arr_t)
+					lo_base : ps_ptr = std.reinterpret_bits(lo_buf)
+					hi_base : ps_ptr = std.reinterpret_bits(hi_buf)
+					sp_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+					piv_cell : Tptr = std.stack.allocate(Element)
+					i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+					j_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+					t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+					f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+					part_go : u1_ptr = std.stack.allocate(std.u1)
+
+					last_idx : std.pointer_sized = std.integer.subtract(count, one)
+					_ : std.pointer_sized = std.pointers.store(lo_base, zero)
+					_ : std.pointer_sized = std.pointers.store(hi_base, last_idx)
+					_ : std.pointer_sized = std.pointers.store(sp_cell, one)
+
+					loop_cond : block = {
+						sp : std.pointer_sized = std.pointers.load(sp_cell)
+						more : std.u1 = std.integer.is_greater(sp, zero)
+						_ : _ = std.block_result(more)
+					}
+					loop_body : block = {
+						sp0 : std.pointer_sized = std.pointers.load(sp_cell)
+						sp1 : std.pointer_sized = std.integer.subtract(sp0, one)
+						_ : std.pointer_sized = std.pointers.store(sp_cell, sp1)
+						plo_s : ps_ptr = std.pointers.element_pointer(lo_base, sp1)
+						phi_s : ps_ptr = std.pointers.element_pointer(hi_base, sp1)
+						lo : std.pointer_sized = std.pointers.load(plo_s)
+						hi : std.pointer_sized = std.pointers.load(phi_s)
+						span_m1 : std.pointer_sized = std.integer.subtract(hi, lo)
+						span : std.pointer_sized = std.integer.add(span_m1, one)
+						use_ins : std.u1 = std.integer.is_less_equal(span, cutoff)
+						run_ins : block = {
+							sub_p : Tptr = std.pointers.element_pointer(data, lo)
+							_ : void = insertion_sort(sub_p, span, cmp)
+							_ : _ = std.block_result(std.nothing)
+						}
+						run_part : block = {
+							// Hoare partition around middle element.
+							half : std.pointer_sized = std.integer.divide(span_m1, two)
+							mid : std.pointer_sized = std.integer.add(lo, half)
+							pmid : Tptr = std.pointers.element_pointer(data, mid)
+							piv_v : Element = std.pointers.load(pmid)
+							_ : Element = std.pointers.store(piv_cell, piv_v)
+							_ : std.pointer_sized = std.pointers.store(i_cell, lo)
+							_ : std.pointer_sized = std.pointers.store(j_cell, hi)
+							_ : std.u1 = std.pointers.store(part_go, t_rt)
+
+							p_cond : block = {
+								go : std.u1 = std.pointers.load(part_go)
+								_ : _ = std.block_result(go)
+							}
+							p_body : block = {
+								// Advance `i` while `data[i] < pivot`.
+								ic : block = {
+									iv : std.pointer_sized = std.pointers.load(i_cell)
+									pi : Tptr = std.pointers.element_pointer(data, iv)
+									ord : std.i32 = cmp(pi, piv_cell)
+									lt : std.u1 = std.integer.is_less(ord, z32)
+									_ : _ = std.block_result(lt)
+								}
+								ib : block = {
+									iv : std.pointer_sized = std.pointers.load(i_cell)
+									ni : std.pointer_sized = std.integer.add(iv, one)
+									_ : std.pointer_sized = std.pointers.store(i_cell, ni)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.while(ic, ib)
+
+								// Retreat `j` while `data[j] > pivot`.
+								jc : block = {
+									jv : std.pointer_sized = std.pointers.load(j_cell)
+									pj : Tptr = std.pointers.element_pointer(data, jv)
+									ord : std.i32 = cmp(pj, piv_cell)
+									gt : std.u1 = std.integer.is_greater(ord, z32)
+									_ : _ = std.block_result(gt)
+								}
+								jb : block = {
+									jv : std.pointer_sized = std.pointers.load(j_cell)
+									nj : std.pointer_sized = std.integer.subtract(jv, one)
+									_ : std.pointer_sized = std.pointers.store(j_cell, nj)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.while(jc, jb)
+
+								ci : std.pointer_sized = std.pointers.load(i_cell)
+								cj : std.pointer_sized = std.pointers.load(j_cell)
+								crossed : std.u1 = std.integer.is_greater_equal(ci, cj)
+								stop_p : block = {
+									_ : std.u1 = std.pointers.store(part_go, f_rt)
+									_ : _ = std.block_result(std.nothing)
+								}
+								swap_p : block = {
+									pi : Tptr = std.pointers.element_pointer(data, ci)
+									pj : Tptr = std.pointers.element_pointer(data, cj)
+									vi : Element = std.pointers.load(pi)
+									vj : Element = std.pointers.load(pj)
+									_ : Element = std.pointers.store(pi, vj)
+									_ : Element = std.pointers.store(pj, vi)
+									ni : std.pointer_sized = std.integer.add(ci, one)
+									nj : std.pointer_sized = std.integer.subtract(cj, one)
+									_ : std.pointer_sized = std.pointers.store(i_cell, ni)
+									_ : std.pointer_sized = std.pointers.store(j_cell, nj)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(crossed, stop_p, swap_p)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.while(p_cond, p_body)
+
+							split : std.pointer_sized = std.pointers.load(j_cell)
+							r_lo : std.pointer_sized = std.integer.add(split, one)
+							has_left : std.u1 = std.integer.is_less(lo, split)
+							has_right : std.u1 = std.integer.is_less(r_lo, hi)
+							l_len : std.pointer_sized = std.integer.subtract(split, lo)
+							r_len : std.pointer_sized = std.integer.subtract(hi, r_lo)
+							left_bigger : std.u1 = std.integer.is_greater(l_len, r_len)
+							skip_push : block = { _ : _ = std.block_result(std.nothing) }
+
+							push_l_first : block = {
+								do_l : block = {
+									sp : std.pointer_sized = std.pointers.load(sp_cell)
+									pl : ps_ptr = std.pointers.element_pointer(lo_base, sp)
+									ph : ps_ptr = std.pointers.element_pointer(hi_base, sp)
+									_ : std.pointer_sized = std.pointers.store(pl, lo)
+									_ : std.pointer_sized = std.pointers.store(ph, split)
+									nsp : std.pointer_sized = std.integer.add(sp, one)
+									_ : std.pointer_sized = std.pointers.store(sp_cell, nsp)
+									_ : _ = std.block_result(std.nothing)
+								}
+								do_r : block = {
+									sp : std.pointer_sized = std.pointers.load(sp_cell)
+									pl : ps_ptr = std.pointers.element_pointer(lo_base, sp)
+									ph : ps_ptr = std.pointers.element_pointer(hi_base, sp)
+									_ : std.pointer_sized = std.pointers.store(pl, r_lo)
+									_ : std.pointer_sized = std.pointers.store(ph, hi)
+									nsp : std.pointer_sized = std.integer.add(sp, one)
+									_ : std.pointer_sized = std.pointers.store(sp_cell, nsp)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(has_left, do_l, skip_push)
+								_ : void = std.if(has_right, do_r, skip_push)
+								_ : _ = std.block_result(std.nothing)
+							}
+							push_r_first : block = {
+								do_r : block = {
+									sp : std.pointer_sized = std.pointers.load(sp_cell)
+									pl : ps_ptr = std.pointers.element_pointer(lo_base, sp)
+									ph : ps_ptr = std.pointers.element_pointer(hi_base, sp)
+									_ : std.pointer_sized = std.pointers.store(pl, r_lo)
+									_ : std.pointer_sized = std.pointers.store(ph, hi)
+									nsp : std.pointer_sized = std.integer.add(sp, one)
+									_ : std.pointer_sized = std.pointers.store(sp_cell, nsp)
+									_ : _ = std.block_result(std.nothing)
+								}
+								do_l : block = {
+									sp : std.pointer_sized = std.pointers.load(sp_cell)
+									pl : ps_ptr = std.pointers.element_pointer(lo_base, sp)
+									ph : ps_ptr = std.pointers.element_pointer(hi_base, sp)
+									_ : std.pointer_sized = std.pointers.store(pl, lo)
+									_ : std.pointer_sized = std.pointers.store(ph, split)
+									nsp : std.pointer_sized = std.integer.add(sp, one)
+									_ : std.pointer_sized = std.pointers.store(sp_cell, nsp)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(has_right, do_r, skip_push)
+								_ : void = std.if(has_left, do_l, skip_push)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(left_bigger, push_l_first, push_r_first)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(use_ins, run_ins, run_part)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(loop_cond, loop_body)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(small, do_small, do_quick)
+				_ : _ = std.return(std.nothing)
+			}
+		}
+	}
+}

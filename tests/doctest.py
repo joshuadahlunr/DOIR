@@ -198,7 +198,7 @@ def main(argv):
 	includes += dub_describe('import-paths')
 	libs = ['-L-l' + lib for lib in dub_describe('libs')]
 	strings = ['-J' + path for path in dub_describe('string-import-paths')]  # what `import("…")` reads, such as doir.build's builtin block
-	command = [compiler, '-betterC', '-checkaction=C', '-unittest', '-i'] + libs + strings + ['-I' + inc for inc in includes] + [
+	command = [compiler, '-betterC', '-checkaction=C', '-unittest', '-O', '-i'] + libs + strings + ['-I' + inc for inc in includes] + [
 		'-I' + os.path.join(root, 'source'), '-of=' + exe] + compiled + sorted(
 		glob.glob(os.path.join(out, '*.d')))
 	if subprocess.run(command, cwd=root).returncode != 0:

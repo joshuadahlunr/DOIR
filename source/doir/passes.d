@@ -15,6 +15,7 @@ module doir.passes;
 static import diagnose;
 static import doir.components.lowering;
 static import doir.comptime;
+static import doir.core.attributes;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.components.types;
@@ -467,7 +468,7 @@ bool registerBoundPasses(ref PassRegistry registry, ref const doir.tower.Tower t
 	foreach (ref item; fp.dynarray.slice(tower.bound)) {
 		const text = doir.core.strings.text(strings, item.name);
 		const existing = find(registry, text);
-		if (existing !is null && (existing.kind != PassKind.compilerPass || text != "assign_registers")) continue;
+		if (existing !is null && (existing.kind != PassKind.compilerPass || (text != "assign_registers" && text != "lower_abi"))) continue;
 		auto owned = fp.string.clone(text);
 		if (owned.isNull && text.length > 0) return false;
 		auto entry = PassEntry([item.subject, item.site], owned.isNull ? fp.string.String.init : owned.get, PassKind.boundFunction, item.level, null, null, item.imported);
@@ -764,9 +765,11 @@ PassOutcome runSingleBlockPass(ref const PassRegistry registry, ref PassContext 
 	assert(context.evaluation !is null, "runSingleBlockPass requires a non-null evaluation");
 	if (block == ecrs.registry.invalidEntity || context.evaluation.strings is null) return PassOutcome.done;
 	auto store = context.evaluation.store;
-	const attached = ecrs.context.findComponent!(doir.core.components.types.BlockPasses)(*store, block);
-	if (attached is null) return PassOutcome.done;
-	const scheduleText = doir.core.strings.text(*context.evaluation.strings, attached.passNames);
+	if ((doir.core.types.flagsAt(*context.evaluation, block, doir.core.positions.end) & doir.core.components.ast.Flags.Namespace) != 0)
+		return PassOutcome.done;
+	const attached = resolveBlockPassesForEntity(*store, block);
+	if (attached.isNull) return PassOutcome.done;
+	const scheduleText = doir.core.strings.text(*context.evaluation.strings, attached.get.passNames);
 	if (scheduleText.length == 0) return PassOutcome.done;
 	immutable savedRoot = context.activeRoot;
 	immutable savedSite = context.edgeSite;
@@ -786,6 +789,17 @@ PassOutcome runSingleBlockPass(ref const PassRegistry registry, ref PassContext 
 		context.hasRuntimeCode = savedHasRuntime;
 	}
 	return runSchedule(registry, context, scheduleText, changed);
+}
+
+private auto resolveBlockPassesForEntity(ref const ecrs.context.Context store, ecrs.registry.EntityId block) {
+	if (const direct = ecrs.context.findComponent!(doir.core.components.types.BlockPasses)(store, block))
+		return doir.core.attributes.effectiveBlockPassesOf(store, block);
+	// Inherit an enclosing namespace's `BlockPasses` onto function bodies, not onto every inner sub-block inside a function.
+	if (const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(store, block)) {
+		if (doir.core.types.shapeOf(store, doir.core.types.through(store, typed.type)) == doir.core.types.Shape.function_)
+			return doir.core.attributes.effectiveBlockPassesOf(store, block);
+	}
+	return typeof(doir.core.attributes.effectiveBlockPassesOf(store, block)).init;
 }
 
 // bounded: `doir.core.limits.maxNesting`, the maximum block nesting depth
@@ -962,6 +976,15 @@ private const(PassEntry)* findPassForEdge(ref const PassRegistry registry, const
 }
 
 private PassOutcome executePass(ref const PassRegistry registry, ref PassContext context, const(char)[] name, WalkMode mode, ecrs.registry.EntityId targetEntity, ref bool changed) {
+	version(DoirPhaseProfile) {
+		static import bc.thread;
+		static import fp.io;
+		immutable tp0 = bc.thread.monotonicNanoseconds();
+		scope(exit) {
+			immutable tpMs = (bc.thread.monotonicNanoseconds() - tp0) / 1_000_000;
+			if (tpMs >= 1) cast(void) fp.io.print(fp.io.Console.error, "[PROF] pass ", name, ": ", tpMs, "ms\n");
+		}
+	}
 	const entry = findPassForEdge(registry, name, context);
 	if (entry is null) {
 		auto message = fp.string.joined("L-Lower: unknown pass `", name, "` in lowering schedule");

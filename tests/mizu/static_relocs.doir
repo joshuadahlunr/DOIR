@@ -3,8 +3,8 @@
 
 _ : compiler.level = compiler.levels.set_host(targets.mizu)
 
-u8 : alias = std.numbers.u8
-u64 : alias = std.numbers.u64
+u8 : alias = std.u8
+u64 : alias = std.u64
 ptr_sz : alias = std.pointer_sized
 u64_ptr : type = std.types.pointer(u64)
 u64_ptr_ptr : type = std.types.pointer(u64_ptr)
@@ -57,9 +57,9 @@ f_entry_label : std.meta.entity = std.meta.entity_of(Entry.label)
 f_entry_op : std.meta.entity = std.meta.entity_of(Entry.op)
 f_entry_weight : std.meta.entity = std.meta.entity_of(Entry.weight)
 
-s_alpha_lit : std.c_string = "alpha"
-s_beta_lit : std.c_string = "beta"
-s_gamma_lit : std.c_string = "gamma"
+s_alpha_lit : std.null_terminated_string = "alpha"
+s_beta_lit : std.null_terminated_string = "beta"
+s_gamma_lit : std.null_terminated_string = "gamma"
 s_alpha : byte_ptr = std.static.allocate_read_only(s_alpha_lit)
 s_beta : byte_ptr = std.static.allocate_read_only(s_beta_lit)
 s_gamma : byte_ptr = std.static.allocate_read_only(s_gamma_lit)

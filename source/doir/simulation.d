@@ -92,7 +92,7 @@ private enum string simulationStub = "type : type = {}\nvoid : type = {}\nblock 
 	~ "\tu8 : type = {}\n"
 	~ "\tnothing : void\n"
 	~ "\tlabel : alias = compiler.label\n"
-	~ "\tcopy : (T: type, v: T) -> T\n"
+	~ "\tcopy : (T: deduced type, v: T) -> T\n"
 	~ "\treturn : compiler.return_t\n"
 	~ "\tblock_result : compiler.return_t\n"
 	~ "\thalt_t : type = ()\n"
@@ -211,7 +211,7 @@ private void compare(ref Run run) {
 // Edit payloads: well-formed snippets, check-triggering declarations, and unbalanced delimiters.
 private static immutable string[] typed = [
 	"", "", "x", "\n", " ", "1", "v", "q : std.u8 = 1\n", "//c\n", "_ : T = 1\n",
-	"\tw : std.u8 = std.copy(std.u8, v)\n", "\t_ : _ = std.return(std.nothing)\n", "\t_ : _ = std.return(v)\n",
+	"\tw : std.u8 = std.copy(v)\n", "\t_ : _ = std.return(std.nothing)\n", "\t_ : _ = std.return(v)\n",
 	"n : namespace = {\n\ta : T = 1\n}\n", "g : () -> void = {\n\tv : std.u8 = 1\n\t_ : _ = std.return(std.nothing)\n}\n", "f : (p: T) -> T\n",
 ];
 private static immutable string[] breaking = ["}", "{", "/*", "*/", "\"", "\"\"\"", "= {\n"];
@@ -368,7 +368,7 @@ fp.string.String generate(ulong seed) {
 			immutable count = 1 + fp.algorithms.randomBelow(random, 4);
 			foreach (declIndex; 0 .. count) {
 				if (fp.algorithms.randomChance(random, 1, 2)) ok = ok && fp.string.append(text, "\t\tv", declIndex, " : std.u8 = ", declIndex, "\n");
-				else ok = ok && fp.string.append(text, "\t\tv", declIndex, " : std.u8 = std.copy(std.u8, v", fp.algorithms.randomBelow(random, count), ")\n");
+				else ok = ok && fp.string.append(text, "\t\tv", declIndex, " : std.u8 = std.copy(v", fp.algorithms.randomBelow(random, count), ")\n");
 			}
 			if (!fp.algorithms.randomChance(random, 1, 4)) ok = ok && fp.string.concatenate(text, "\t\t_ : _ = std.return(std.nothing)\n");
 			ok = ok && fp.string.concatenate(text, "\t}\n");

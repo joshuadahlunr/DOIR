@@ -1,0 +1,259 @@
+// Opt-in freestanding hashing algorithms (`fp.algorithms.hash`): 64-bit FNV-1a and MurmurHash3_x64_128.
+// Matches `libfp`'s `fp.algorithms.hash` digests bit-for-bit across comptime and runtime.
+
+export fp : namespace = {
+	export algorithms : namespace = {
+		export hash : namespace = {
+			// The 64-bit FNV prime used by `combine` and `hash_short_bytes`.
+			export fnv_prime : std.u64 = 1_099_511_628_211
+
+			// The 64-bit FNV-1a offset basis used to seed chained hashes.
+			export chain_start : std.u64 = 14_695_981_039_346_656_037
+
+			internal u64_ptr : type = std.types.pointer(std.u64)
+			internal ps_ptr : type = std.types.pointer(std.pointer_sized)
+
+			// Folds one 64-bit word into `running_hash` via one FNV-1a step.
+			export combine : (running_hash: std.u64, value: std.u64) -> std.u64 = {
+				prime : std.u64 = std.comptime_to_runtime_if_needed(fnv_prime)
+				xored : std.u64 = std.bitwise_xor(running_hash, value)
+				out : std.u64 = std.integer.multiply(xored, prime)
+				_ : _ = std.return(out)
+			}
+
+			// Computes the 64-bit FNV-1a digest of `length` bytes starting at `data`.
+			export hash_short_bytes : (data: std.byte_pointer, length: std.pointer_sized) -> std.u64 = {
+				h_cell : u64_ptr = std.stack.allocate(std.u64)
+				i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				init_h : std.u64 = std.comptime_to_runtime_if_needed(chain_start)
+				z_c : std.pointer_sized = 0
+				one_c : std.pointer_sized = 1
+				zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				_ : std.u64 = std.pointers.store(h_cell, init_h)
+				_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+				cond : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					more : std.u1 = std.integer.is_less(idx, length)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					off : std.pointer_difference = std.reinterpret_bits(idx)
+					p : std.byte_pointer = std.pointers.offset(data, off)
+					b : std.u8 = std.pointers.load(p)
+					bw : std.u64 = std.numbers.widen(b)
+					cur : std.u64 = std.pointers.load(h_cell)
+					nxt_h : std.u64 = combine(cur, bw)
+					_ : std.u64 = std.pointers.store(h_cell, nxt_h)
+					nxt_i : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_cell, nxt_i)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				out : std.u64 = std.pointers.load(h_cell)
+				_ : _ = std.return(out)
+			}
+
+			// Reads up to 8 bytes from `data` as a zero-extended little-endian `u64`.
+			internal load_le_partial : (data: std.byte_pointer, count: std.pointer_sized) -> std.u64 = {
+				w_cell : u64_ptr = std.stack.allocate(std.u64)
+				i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				z64_c : std.u64 = 0
+				e64_c : std.u64 = 8
+				z_c : std.pointer_sized = 0
+				one_c : std.pointer_sized = 1
+				z64 : std.u64 = std.comptime_to_runtime_if_needed(z64_c)
+				e64 : std.u64 = std.comptime_to_runtime_if_needed(e64_c)
+				zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				_ : std.u64 = std.pointers.store(w_cell, z64)
+				_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+				cond : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					more : std.u1 = std.integer.is_less(idx, count)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					off : std.pointer_difference = std.reinterpret_bits(idx)
+					p : std.byte_pointer = std.pointers.offset(data, off)
+					b : std.u8 = std.pointers.load(p)
+					bw : std.u64 = std.numbers.widen(b)
+					idx64 : std.u64 = std.numbers.widen(idx)
+					sh : std.u64 = std.integer.multiply(idx64, e64)
+					part : std.u64 = std.shift_left(bw, sh)
+					cur : std.u64 = std.pointers.load(w_cell)
+					merged : std.u64 = std.bitwise_or(cur, part)
+					_ : std.u64 = std.pointers.store(w_cell, merged)
+					nxt : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				out : std.u64 = std.pointers.load(w_cell)
+				_ : _ = std.return(out)
+			}
+
+			// MurmurHash3 64-bit finalizer avalanche (`fmix64`).
+			internal final_mix : (value: std.u64) -> std.u64 = {
+				s33_c : std.u64 = 33
+				m1_c : std.u64 = 0xff51afd7ed558ccd
+				m2_c : std.u64 = 0xc4ceb9fe1a85ec53
+				s33 : std.u64 = std.comptime_to_runtime_if_needed(s33_c)
+				m1 : std.u64 = std.comptime_to_runtime_if_needed(m1_c)
+				m2 : std.u64 = std.comptime_to_runtime_if_needed(m2_c)
+				r1 : std.u64 = std.shift_right(value, s33)
+				x1 : std.u64 = std.bitwise_xor(value, r1)
+				p1 : std.u64 = std.integer.multiply(x1, m1)
+				r2 : std.u64 = std.shift_right(p1, s33)
+				x2 : std.u64 = std.bitwise_xor(p1, r2)
+				p2 : std.u64 = std.integer.multiply(x2, m2)
+				r3 : std.u64 = std.shift_right(p2, s33)
+				out : std.u64 = std.bitwise_xor(p2, r3)
+				_ : _ = std.return(out)
+			}
+
+			// Computes the lower 64 bits of MurmurHash3_x64_128 over `length` bytes with `seed`.
+			export hash_bytes_seeded : (data: std.byte_pointer, length: std.pointer_sized, seed: std.u32) -> std.u64 = {
+				c1_c : std.u64 = 0x87c37b91114253d5
+				c2_c : std.u64 = 0x4cf5ad432745937f
+				k5_c : std.u64 = 5
+				a1_c : std.u64 = 0x52dce729
+				a2_c : std.u64 = 0x38495ab5
+				r27_c : std.u64 = 27
+				r31_c : std.u64 = 31
+				r33_c : std.u64 = 33
+				z_c : std.pointer_sized = 0
+				eight_c : std.pointer_sized = 8
+				sixteen_c : std.pointer_sized = 16
+				fifteen_c : std.pointer_sized = 15
+				mask_c : std.pointer_sized = std.bitwise_not(fifteen_c)
+
+				c1 : std.u64 = std.comptime_to_runtime_if_needed(c1_c)
+				c2 : std.u64 = std.comptime_to_runtime_if_needed(c2_c)
+				k5 : std.u64 = std.comptime_to_runtime_if_needed(k5_c)
+				a1 : std.u64 = std.comptime_to_runtime_if_needed(a1_c)
+				a2 : std.u64 = std.comptime_to_runtime_if_needed(a2_c)
+				r27 : std.u64 = std.comptime_to_runtime_if_needed(r27_c)
+				r31 : std.u64 = std.comptime_to_runtime_if_needed(r31_c)
+				r33 : std.u64 = std.comptime_to_runtime_if_needed(r33_c)
+				zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+				eight : std.pointer_sized = std.comptime_to_runtime_if_needed(eight_c)
+				sixteen : std.pointer_sized = std.comptime_to_runtime_if_needed(sixteen_c)
+				mask : std.pointer_sized = std.comptime_to_runtime_if_needed(mask_c)
+
+				seed64 : std.u64 = std.numbers.widen(seed)
+				h1_cell : u64_ptr = std.stack.allocate(std.u64)
+				h2_cell : u64_ptr = std.stack.allocate(std.u64)
+				i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.u64 = std.pointers.store(h1_cell, seed64)
+				_ : std.u64 = std.pointers.store(h2_cell, seed64)
+				_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+
+				tail_start : std.pointer_sized = std.bitwise_and(length, mask)
+				cond : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					more : std.u1 = std.integer.is_less(idx, tail_start)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					off1 : std.pointer_difference = std.reinterpret_bits(idx)
+					p1 : std.byte_pointer = std.pointers.offset(data, off1)
+					idx8 : std.pointer_sized = std.integer.add(idx, eight)
+					off2 : std.pointer_difference = std.reinterpret_bits(idx8)
+					p2 : std.byte_pointer = std.pointers.offset(data, off2)
+
+					w1 : std.u64 = load_le_partial(p1, eight)
+					w2 : std.u64 = load_le_partial(p2, eight)
+
+					k1_a : std.u64 = std.integer.multiply(w1, c1)
+					k1_b : std.u64 = std.integer.rotate_left(k1_a, r31)
+					k1 : std.u64 = std.integer.multiply(k1_b, c2)
+
+					cur1 : std.u64 = std.pointers.load(h1_cell)
+					cur2 : std.u64 = std.pointers.load(h2_cell)
+					x1 : std.u64 = std.bitwise_xor(cur1, k1)
+					rot1 : std.u64 = std.integer.rotate_left(x1, r27)
+					sum1 : std.u64 = std.integer.add(rot1, cur2)
+					mul1 : std.u64 = std.integer.multiply(sum1, k5)
+					nh1 : std.u64 = std.integer.add(mul1, a1)
+					_ : std.u64 = std.pointers.store(h1_cell, nh1)
+
+					k2_a : std.u64 = std.integer.multiply(w2, c2)
+					k2_b : std.u64 = std.integer.rotate_left(k2_a, r33)
+					k2 : std.u64 = std.integer.multiply(k2_b, c1)
+
+					x2 : std.u64 = std.bitwise_xor(cur2, k2)
+					rot2 : std.u64 = std.integer.rotate_left(x2, r31)
+					sum2 : std.u64 = std.integer.add(rot2, nh1)
+					mul2 : std.u64 = std.integer.multiply(sum2, k5)
+					nh2 : std.u64 = std.integer.add(mul2, a2)
+					_ : std.u64 = std.pointers.store(h2_cell, nh2)
+
+					nxt : std.pointer_sized = std.integer.add(idx, sixteen)
+					_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+
+				tail_len : std.pointer_sized = std.integer.subtract(length, tail_start)
+				skip_blk : block = { _ : _ = std.block_result(std.nothing) }
+
+				has_hi : std.u1 = std.integer.is_greater(tail_len, eight)
+				hi_blk : block = {
+					hi_off_ps : std.pointer_sized = std.integer.add(tail_start, eight)
+					hi_off : std.pointer_difference = std.reinterpret_bits(hi_off_ps)
+					hi_ptr : std.byte_pointer = std.pointers.offset(data, hi_off)
+					hi_cnt : std.pointer_sized = std.integer.subtract(tail_len, eight)
+					tw2 : std.u64 = load_le_partial(hi_ptr, hi_cnt)
+					tk2_a : std.u64 = std.integer.multiply(tw2, c2)
+					tk2_b : std.u64 = std.integer.rotate_left(tk2_a, r33)
+					tk2 : std.u64 = std.integer.multiply(tk2_b, c1)
+					ch2 : std.u64 = std.pointers.load(h2_cell)
+					xh2 : std.u64 = std.bitwise_xor(ch2, tk2)
+					_ : std.u64 = std.pointers.store(h2_cell, xh2)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(has_hi, hi_blk, skip_blk)
+
+				has_lo : std.u1 = std.integer.is_greater(tail_len, zero)
+				lo_blk : block = {
+					lo_off : std.pointer_difference = std.reinterpret_bits(tail_start)
+					lo_ptr : std.byte_pointer = std.pointers.offset(data, lo_off)
+					lo_cnt : std.pointer_sized = std.integer.minimum(tail_len, eight)
+					tw1 : std.u64 = load_le_partial(lo_ptr, lo_cnt)
+					tk1_a : std.u64 = std.integer.multiply(tw1, c1)
+					tk1_b : std.u64 = std.integer.rotate_left(tk1_a, r31)
+					tk1 : std.u64 = std.integer.multiply(tk1_b, c2)
+					ch1 : std.u64 = std.pointers.load(h1_cell)
+					xh1 : std.u64 = std.bitwise_xor(ch1, tk1)
+					_ : std.u64 = std.pointers.store(h1_cell, xh1)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(has_lo, lo_blk, skip_blk)
+
+				len64 : std.u64 = std.numbers.widen(length)
+				fh1_0 : std.u64 = std.pointers.load(h1_cell)
+				fh2_0 : std.u64 = std.pointers.load(h2_cell)
+				fh1_1 : std.u64 = std.bitwise_xor(fh1_0, len64)
+				fh2_1 : std.u64 = std.bitwise_xor(fh2_0, len64)
+				fh1_2 : std.u64 = std.integer.add(fh1_1, fh2_1)
+				fh2_2 : std.u64 = std.integer.add(fh2_1, fh1_2)
+				fh1_3 : std.u64 = final_mix(fh1_2)
+				fh2_3 : std.u64 = final_mix(fh2_2)
+				out : std.u64 = std.integer.add(fh1_3, fh2_3)
+				_ : _ = std.return(out)
+			}
+
+			// Computes the lower 64 bits of MurmurHash3_x64_128 over `length` bytes with seed `0`.
+			export hash_bytes : (data: std.byte_pointer, length: std.pointer_sized) -> std.u64 = {
+				z32_c : std.u32 = 0
+				z32 : std.u32 = std.comptime_to_runtime_if_needed(z32_c)
+				out : std.u64 = hash_bytes_seeded(data, length, z32)
+				_ : _ = std.return(out)
+			}
+		}
+	}
+}

@@ -1,6 +1,6 @@
 // backends: backends.linux_elf_dwarf.doir
 // Native ELF64 DWARF v4 + `.eh_frame` debug fixture (`roadmap.md` Phase 18).
-i64 : alias = std.numbers.i64
+i64 : alias = std.i64
 
 point_t : type = {
 	x : i64
@@ -31,7 +31,7 @@ compute_sum : compute_sum_t = {
 	final_val : i64 = std.integer.add(total, py)
 	_ : _ = std.return(final_val)
 }
-_ : compute_sum_t = std.functions.set_exception_personality(compute_sum, my_personality)
+_ : compute_sum_t = std.symbols.set_exception_personality(compute_sum, my_personality)
 
 // Runtime entry: allocates a `point_t`, calls `compute_sum`, and prints `"dwarf ok\n"`.
 pt : point_ptr = std.stack.allocate(point_t)

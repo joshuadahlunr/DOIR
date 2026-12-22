@@ -110,7 +110,7 @@ private uint typeOf(doir.core.syntax.lexer.TokenKind kind) {
 		case lineComment, longComment: return Type.comment;
 		case colon, equals, comma, arrow: return Type.operator;
 		case sourceInfo: return Type.macro_;
-		case identifier, whitespace, newline, leftParen, rightParen, leftBrace, rightBrace, semicolon, invalid, unterminated, end: return uint.max;
+		case identifier, dot, whitespace, newline, leftParen, rightParen, leftBrace, rightBrace, semicolon, invalid, unterminated, end: return uint.max;
 	}
 }
 
@@ -152,11 +152,11 @@ bool encode(const(char)[] text, doir.lsp.positions.Encoding encoding, size_t lin
 	fp.dynarray.DynamicArray!(doir.core.syntax.lexer.Token) held;
 	scope(exit) fp.dynarray.free(held);
 	auto previous = doir.core.syntax.lexer.TokenKind.newline;
+	bool inType = false;
 	void settle(doir.core.syntax.lexer.TokenKind next) {
 		if (!hasPending) return;
-		immutable after = previous == doir.core.syntax.lexer.TokenKind.colon || previous == doir.core.syntax.lexer.TokenKind.arrow;
 		if (next == doir.core.syntax.lexer.TokenKind.colon) emit(entity, pending, Type.variable, Modifier.declaration);
-		else if (after) emit(entity, pending, Type.type, 0);
+		else if (inType) emit(entity, pending, Type.type, 0);
 		else if (next == doir.core.syntax.lexer.TokenKind.leftParen) emit(entity, pending, Type.function_, 0);
 		else emit(entity, pending, Type.variable, 0);
 		foreach (token; fp.dynarray.slice(held)) {
@@ -179,10 +179,13 @@ bool encode(const(char)[] text, doir.lsp.positions.Encoding encoding, size_t lin
 		}
 		settle(kind);
 		if (kind == doir.core.syntax.lexer.TokenKind.identifier) {
+			if (previous == doir.core.syntax.lexer.TokenKind.colon || previous == doir.core.syntax.lexer.TokenKind.arrow) inType = true;
+			else if (previous != doir.core.syntax.lexer.TokenKind.dot) inType = false;
 			pending = token;
 			hasPending = true;
 			continue;
 		}
+		if (kind != doir.core.syntax.lexer.TokenKind.dot) inType = false;
 		if (typeOf(kind) != uint.max) emit(entity, token, typeOf(kind), 0);
 		previous = kind;
 	}

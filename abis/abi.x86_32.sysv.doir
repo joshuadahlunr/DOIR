@@ -12,11 +12,23 @@ export machine : namespace = {
 	pointer_sized : alias = u32
 	pointer_difference : alias = i32
 
-	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(ecx, ecx)
-	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(ebx, ebx)
-	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(esi, edi)
-	_ : compiler.assembler.register = compiler.assembler.scratch_registers(eax, eax)
-	_ : compiler.assembler.register = compiler.assembler.scratch_registers(edx, edx)
+	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(ecx)
+	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(ebx, esi, edi)
+	_ : compiler.assembler.register = compiler.assembler.scratch_registers(eax, edx)
+
+	// Target ISO C23 data model traits for frontends (`ILP32`, System V i386).
+	export c_abi : namespace = {
+		export c_int_bits : compiler.u64 = 32
+		export c_long_bits : compiler.u64 = 32
+		export c_llong_bits : compiler.u64 = 64
+		export c_ptr_bits : compiler.u64 = 32
+		export c_ldouble_bits : compiler.u64 = 64
+		export c_ldouble_storage_bits : compiler.u64 = 64
+		export c_char_signed : compiler.u64 = 1
+		export c_wchar_bits : compiler.u64 = 32
+		export c_wchar_signed : compiler.u64 = 1
+		export c_max_align_bytes : compiler.u64 = 16
+	}
 
 	// Closes the register classes (`REG-Phys`).
 	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
@@ -124,13 +136,30 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.store64(machine.ebp, disp, reg)
 	}
 
-	// Loads an incoming cdecl stack argument `index` from `[ebp + 8 + 4*index]` (`T-Sig`).
+	// Loads an incoming cdecl stack argument `index` from `[ebp + 8 + 4*index]` (`T-Sig`) and normalizes narrow integers.
 	load_stack_argument : spill_t = {
+		zero : compiler.pointer_sized = 0
 		eight : compiler.pointer_sized = 8
 		four : compiler.pointer_sized = 4
+		%32 : compiler.pointer_sized = 32
 		scaled : compiler.pointer_sized = std.integer.multiply(offset, four)
 		disp : compiler.pointer_sized = std.integer.add(eight, scaled)
 		_ : compiler.pointer_sized = x64.load64(reg, machine.ebp, disp)
+		dummy : compiler.entity = std.meta.entity_of(T)
+		t_bits : compiler.pointer_sized = std.meta.types.size_bits(dummy)
+		t_flt : machine.u1 = std.meta.numbers.is_float(dummy)
+		t_signed_raw : machine.u1 = std.meta.numbers.is_signed(dummy)
+		not_t_flt : machine.u1 = std.logical_not(t_flt)
+		t_signed : machine.u1 = std.logical_and(t_signed_raw, not_t_flt)
+		has_bits : machine.u1 = std.integer.is_greater(t_bits, zero)
+		narrow : machine.u1 = std.integer.is_less(t_bits, %32)
+		int_narrow : machine.u1 = std.logical_and(has_bits, narrow)
+		do_norm : machine.u1 = std.logical_and(int_narrow, not_t_flt)
+		norm_blk : block = {
+			_ : compiler.pointer_sized = x64.normalize_int(reg, t_bits, t_signed)
+		}
+		no_norm : block = {}
+		_ : void = std.if(do_norm, norm_blk, no_norm)
 	}
 
 	// Pushes all cdecl arguments in reverse order (`count-1` down to `i`) via post-order recursion.
@@ -190,9 +219,9 @@ export compiler_impl : namespace = {
 		sixteen : compiler.pointer_sized = 16
 		count : compiler.pointer_sized = compiler.argument_count(call)
 		arg_bytes : compiler.pointer_sized = std.integer.multiply(count, four)
-		rem : compiler.pointer_sized = std.bitwise_and(arg_bytes, fifteen)
+		rem : compiler.pointer_sized = std.integer.bitwise_and(arg_bytes, fifteen)
 		raw_pad : compiler.pointer_sized = std.integer.subtract(sixteen, rem)
-		pad_bytes : compiler.pointer_sized = std.bitwise_and(raw_pad, fifteen)
+		pad_bytes : compiler.pointer_sized = std.integer.bitwise_and(raw_pad, fifteen)
 		clean_bytes : compiler.pointer_sized = std.integer.add(arg_bytes, pad_bytes)
 		_ : compiler.pointer_sized = x64.sub_rsp(pad_bytes)
 		_ : void = push_cdecl_args(call, zero, count)
@@ -217,9 +246,9 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.mov_rr(machine.edx, target_register)
 		count : compiler.pointer_sized = compiler.argument_count(call)
 		arg_bytes : compiler.pointer_sized = std.integer.multiply(count, four)
-		rem : compiler.pointer_sized = std.bitwise_and(arg_bytes, fifteen)
+		rem : compiler.pointer_sized = std.integer.bitwise_and(arg_bytes, fifteen)
 		raw_pad : compiler.pointer_sized = std.integer.subtract(sixteen, rem)
-		pad_bytes : compiler.pointer_sized = std.bitwise_and(raw_pad, fifteen)
+		pad_bytes : compiler.pointer_sized = std.integer.bitwise_and(raw_pad, fifteen)
 		clean_bytes : compiler.pointer_sized = std.integer.add(arg_bytes, pad_bytes)
 		_ : compiler.pointer_sized = x64.sub_rsp(pad_bytes)
 		_ : void = push_cdecl_args(call, zero, count)
@@ -263,11 +292,107 @@ export compiler_impl : namespace = {
 		_ : void = epilogue(function)
 	}
 
+	// Copies `remaining` bytes from `[src + offset]` to `[dst + offset]` using `ecx` as temporary (caller preserves `ecx`).
+	copy_mem_loop_t : type = (dst: compiler.assembler.register, src: compiler.assembler.register, offset: compiler.pointer_sized, remaining: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(copy_mem_loop_t)
+	copy_memory_loop : copy_mem_loop_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		four : compiler.pointer_sized = 4
+		b8 : compiler.pointer_sized = 8
+		b16 : compiler.pointer_sized = 16
+		b32 : compiler.pointer_sized = 32
+		u0 : machine.u1 = 0
+		has4 : machine.u1 = std.integer.is_greater_equal(remaining, four)
+		step4 : block = {
+			_ : compiler.pointer_sized = x64.load_typed(machine.ecx, src, offset, b32, u0, u0)
+			_ : compiler.pointer_sized = x64.store_typed(dst, offset, machine.ecx, b32, u0)
+			next_off : compiler.pointer_sized = std.integer.add(offset, four)
+			next_rem : compiler.pointer_sized = std.integer.subtract(remaining, four)
+			_ : void = copy_memory_loop(dst, src, next_off, next_rem)
+		}
+		tail2 : block = {
+			has2 : machine.u1 = std.integer.is_greater_equal(remaining, two)
+			step2 : block = {
+				_ : compiler.pointer_sized = x64.load_typed(machine.ecx, src, offset, b16, u0, u0)
+				_ : compiler.pointer_sized = x64.store_typed(dst, offset, machine.ecx, b16, u0)
+				next_off : compiler.pointer_sized = std.integer.add(offset, two)
+				next_rem : compiler.pointer_sized = std.integer.subtract(remaining, two)
+				_ : void = copy_memory_loop(dst, src, next_off, next_rem)
+			}
+			tail1 : block = {
+				has1 : machine.u1 = std.integer.is_greater(remaining, zero)
+				step1 : block = {
+					_ : compiler.pointer_sized = x64.load_typed(machine.ecx, src, offset, b8, u0, u0)
+					_ : compiler.pointer_sized = x64.store_typed(dst, offset, machine.ecx, b8, u0)
+				}
+				done : block = {}
+				_ : void = std.if(has1, step1, done)
+			}
+			_ : void = std.if(has2, step2, tail1)
+		}
+		_ : void = std.if(has4, step4, tail2)
+	}
+
+	// Copies `byte_count` bytes between two i386 frame slots (`stack_slot` -> `frame_offset`).
+	copy_stack_agg_t : type = (frame_offset: compiler.pointer_sized, stack_slot: compiler.pointer_sized, byte_count: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(copy_stack_agg_t)
+	copy_frame_to_frame : copy_stack_agg_t = {
+		zero : compiler.pointer_sized = 0
+		dummy : compiler.entity = compiler.entity_of(machine.u32)
+		src_disp : compiler.pointer_sized = frame_disp(dummy, stack_slot)
+		dst_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
+		_ : compiler.pointer_sized = x64.push_r(machine.ecx)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.eax, machine.ebp, dst_disp)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.edx, machine.ebp, src_disp)
+		_ : void = copy_memory_loop(machine.eax, machine.edx, zero, byte_count)
+		_ : compiler.pointer_sized = x64.pop_r(machine.ecx)
+	}
+
+	// Loads an aggregate of `byte_count` bytes from `[ptr_reg + field_offset]` into an i386 frame slot.
+	mem_agg_t : type = (frame_offset: compiler.pointer_sized, ptr_reg: compiler.assembler.register, field_offset: compiler.pointer_sized, byte_count: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(mem_agg_t)
+	load_aggregate_mem : mem_agg_t = {
+		zero : compiler.pointer_sized = 0
+		dummy : compiler.entity = compiler.entity_of(machine.u32)
+		dst_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
+		_ : compiler.pointer_sized = x64.push_r(machine.ecx)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.edx, ptr_reg, field_offset)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.eax, machine.ebp, dst_disp)
+		_ : void = copy_memory_loop(machine.eax, machine.edx, zero, byte_count)
+		_ : compiler.pointer_sized = x64.pop_r(machine.ecx)
+	}
+
+	// Stores an aggregate of `byte_count` bytes from an i386 frame slot into `[ptr_reg + field_offset]`.
+	store_aggregate_mem : mem_agg_t = {
+		zero : compiler.pointer_sized = 0
+		dummy : compiler.entity = compiler.entity_of(machine.u32)
+		src_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
+		_ : compiler.pointer_sized = x64.push_r(machine.ecx)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.eax, ptr_reg, field_offset)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.edx, machine.ebp, src_disp)
+		_ : void = copy_memory_loop(machine.eax, machine.edx, zero, byte_count)
+		_ : compiler.pointer_sized = x64.pop_r(machine.ecx)
+	}
+
 	// Emits `function` as a callable entry point for cross-target bridges (`T-Bridge`).
 	export_entry : frame_t = {
 		_ : void = prologue(function)
 	}
 	bridges : namespace = {}
+}
+
+// Low-level inline machine emitter used by pure-DOIR System V i386 ABI lowering (`abi.x86_32.sysv_lower.doir`).
+export abi_i386 : namespace = {
+	stack_arg_ptr_t : type = (offset: compiler.pointer_sized) -> compiler.byte_pointer
+	_ : type = compiler.never_comptime(stack_arg_ptr_t)
+	caller_stack_arg_ptr : stack_arg_ptr_t = {
+		eight : compiler.pointer_sized = 8
+		out : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
+		disp : compiler.pointer_sized = std.integer.add(eight, offset)
+		_ : compiler.pointer_sized = x64.lea_mem(out, machine.ebp, disp)
+	}
 }
 
 // Bodyless prototypes for optional `std` operations (`I-Extern`): every one resolves in software from `std/standard.emulated.doir` while keeping `L-Mono` resolution for operating systems and encoders pasted beside this ABI.
@@ -286,8 +411,6 @@ export std : namespace = {
 	if : (condition: machine.u1, then: block, else: block) -> _
 	while : (condition: block, body: block) -> _
 	for : (init: block, condition: block, step: block, body: block) -> _
-	loop_size : (Tptr: deduced type, result: Tptr) -> machine.pointer_sized
-	free_loop_result : (Tptr: deduced type, result: Tptr) -> void
 
 	pointers : namespace = {
 		element_pointer : (Tptr: deduced type, pointer: Tptr, index: machine.pointer_sized) -> Tptr
@@ -306,10 +429,14 @@ export std : namespace = {
 		divide : (T: deduced type, a: T, b: T) -> T
 		remainder : (T: deduced type, a: T, b: T) -> T
 		negate : (T: deduced type, v: T) -> T
-		max : (T: deduced type, a: T, b: T) -> T
-		min : (T: deduced type, a: T, b: T) -> T
+		maximum : (T: deduced type, a: T, b: T) -> T
+		minimum : (T: deduced type, a: T, b: T) -> T
 		is_negative : (T: deduced type, v: T) -> machine.u1
 		is_positive : (T: deduced type, v: T) -> machine.u1
+		shift_left : (T: deduced type, a: T, b: T) -> T
+		shift_right : (T: deduced type, a: T, b: T) -> T
+		bitwise_xor : (T: deduced type, a: T, b: T) -> T
+		bitwise_or : (T: deduced type, a: T, b: T) -> T
 	}
 
 	float : namespace = {
@@ -325,8 +452,8 @@ export std : namespace = {
 		divide : (T: deduced type, a: T, b: T) -> T
 		remainder : (T: deduced type, a: T, b: T) -> T
 		negate : (T: deduced type, v: T) -> T
-		max : (T: deduced type, a: T, b: T) -> T
-		min : (T: deduced type, a: T, b: T) -> T
+		maximum : (T: deduced type, a: T, b: T) -> T
+		minimum : (T: deduced type, a: T, b: T) -> T
 		is_negative : (T: deduced type, v: T) -> machine.u1
 		is_positive : (T: deduced type, v: T) -> machine.u1
 	}
@@ -336,13 +463,13 @@ export std : namespace = {
 	}
 	square_root : (T: deduced type, v: T) -> T
 
-	shift_left : (T: deduced type, a: T, b: T) -> T
-	shift_right : (T: deduced type, a: T, b: T) -> T
-	bitwise_xor : (T: deduced type, a: T, b: T) -> T
-	bitwise_or : (T: deduced type, a: T, b: T) -> T
 	logical_not : (v: machine.u1) -> machine.u1
 	logical_and : (a: machine.u1, b: machine.u1) -> machine.u1
 	logical_or : (a: machine.u1, b: machine.u1) -> machine.u1
 	is_infinite : (T: deduced type, v: T) -> machine.u1
 	is_not_a_number : (T: deduced type, v: T) -> machine.u1
 }
+
+// Pure-DOIR System V i386 (cdecl) aggregate ABI lowering pass (`compiler_impl.lower_abi`).
+x86_32_sysv_lower_path : compiler.byte_pointer = "./abi.x86_32.sysv_lower.doir"
+_ : compiler.pointer_sized = compiler.paste_file(x86_32_sysv_lower_path)

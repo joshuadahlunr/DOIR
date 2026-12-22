@@ -7,8 +7,8 @@ math : namespace = {
 other : (v: std.u8) -> std.u8 = {
 	_ : _ = std.return(v)
 }
-name : std.c_string = "math.add"
-_ : _ = std.functions.set_symbol_name(other, name)
+name : std.null_terminated_string = "math.add"
+_ : _ = std.symbols.set_symbol_name(other, name)
 seed : std.u8 = 7
 x : std.u8 = std.comptime_to_runtime(seed)
 a : std.u8 = math.add(x)

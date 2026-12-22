@@ -32,22 +32,6 @@ emulated : namespace = {
 		_ : _ = std.return(out)
 	}
 
-	// The bytes between the start of a heap loop result and its element 0: the size, rounded up to the alignment of `Element` (rule B-Loop).
-	header_t : type = (Element: type) -> std.pointer_sized
-	_ : type = std.types.always_comptime(header_t)
-	header_bytes : header_t = {
-		size_bits : std.pointer_sized = std.types.size_bits(std.pointer_sized)
-		size_bytes : std.pointer_sized = bytes_for_bits(size_bits)
-		alignment_bits : std.pointer_sized = std.types.align_bits(Element)
-		alignment : std.pointer_sized = bytes_for_bits(alignment_bits)
-		one : std.pointer_sized = 1
-		slack : std.pointer_sized = std.subtract(alignment, one)
-		padded : std.pointer_sized = std.add(size_bytes, slack)
-		units : std.pointer_sized = std.divide(padded, alignment)
-		out : std.pointer_sized = std.multiply(units, alignment)
-		_ : _ = std.return(out)
-	}
-
 	// The unsigned integer type as wide as `T`, the bit pattern that signed division and the software floats work on.
 	// A machine without one stops the build, since the emulation has nothing to work in (rule T-Optional).
 	twin_t : type = (T: type) -> type
@@ -57,7 +41,7 @@ emulated : namespace = {
 		alignment : std.pointer_sized = std.types.align_bits(T)
 		signed : std.u1 = 0
 		available : std.u1 = std.numbers.integer_available(bits, signed)
-		message : std.c_string = "emulating this operation needs an unsigned integer as wide as its operands; define the operation in the backend instead (I-Extern)"
+		message : std.null_terminated_string = "emulating this operation needs an unsigned integer as wide as its operands; define the operation in the backend instead (I-Extern)"
 		_ : void = std.diagnostics.assert(available, message)
 		bits_host : compiler.pointer_sized = resize(bits)
 		alignment_host : compiler.pointer_sized = resize(alignment)
@@ -67,54 +51,54 @@ emulated : namespace = {
 
 	// `u1` is an integer type, so the logical operations are the bitwise ones on it.
 	logical_not : (v: std.u1) -> std.u1 = {
-		out : std.u1 = std.bitwise_not(v)
+		out : std.u1 = std.integer.bitwise_not(v)
 		_ : _ = std.return(out)
 	}
-	logical_not_symbol : std.c_string = "std.logical_not"
-	_ : _ = std.functions.set_symbol_name(logical_not, logical_not_symbol)
+	logical_not_symbol : std.null_terminated_string = "std.logical_not"
+	_ : _ = std.symbols.set_symbol_name(logical_not, logical_not_symbol)
 
 	logical_and : logical_t = {
-		out : std.u1 = std.bitwise_and(a, b)
+		out : std.u1 = std.integer.bitwise_and(a, b)
 		_ : _ = std.return(out)
 	}
-	logical_and_symbol : std.c_string = "std.logical_and"
-	_ : _ = std.functions.set_symbol_name(logical_and, logical_and_symbol)
+	logical_and_symbol : std.null_terminated_string = "std.logical_and"
+	_ : _ = std.symbols.set_symbol_name(logical_and, logical_and_symbol)
 
 	logical_or : logical_t = {
-		out : std.u1 = std.bitwise_or(a, b)
+		out : std.u1 = std.integer.bitwise_or(a, b)
 		_ : _ = std.return(out)
 	}
-	logical_or_symbol : std.c_string = "std.logical_or"
-	_ : _ = std.functions.set_symbol_name(logical_or, logical_or_symbol)
+	logical_or_symbol : std.null_terminated_string = "std.logical_or"
+	_ : _ = std.symbols.set_symbol_name(logical_or, logical_or_symbol)
 
 	// De Morgan: the bits set in neither operand are the bits of `and(not a, not b)`.
 	bitwise_or : binary_t = {
-		not_a : T = std.bitwise_not(a)
-		not_b : T = std.bitwise_not(b)
-		neither : T = std.bitwise_and(not_a, not_b)
-		out : T = std.bitwise_not(neither)
+		not_a : T = std.integer.bitwise_not(a)
+		not_b : T = std.integer.bitwise_not(b)
+		neither : T = std.integer.bitwise_and(not_a, not_b)
+		out : T = std.integer.bitwise_not(neither)
 		_ : _ = std.return(out)
 	}
-	bitwise_or_symbol : std.c_string = "std.bitwise_or"
-	_ : _ = std.functions.set_symbol_name(bitwise_or, bitwise_or_symbol)
+	bitwise_or_symbol : std.null_terminated_string = "std.integer.bitwise_or"
+	_ : _ = std.symbols.set_symbol_name(bitwise_or, bitwise_or_symbol)
 
 	// The bits set in either operand but not in both.
 	bitwise_xor : binary_t = {
-		either : T = std.bitwise_or(a, b)
-		both : T = std.bitwise_and(a, b)
-		not_both : T = std.bitwise_not(both)
-		out : T = std.bitwise_and(either, not_both)
+		either : T = std.integer.bitwise_or(a, b)
+		both : T = std.integer.bitwise_and(a, b)
+		not_both : T = std.integer.bitwise_not(both)
+		out : T = std.integer.bitwise_and(either, not_both)
 		_ : _ = std.return(out)
 	}
-	bitwise_xor_symbol : std.c_string = "std.bitwise_xor"
-	_ : _ = std.functions.set_symbol_name(bitwise_xor, bitwise_xor_symbol)
+	bitwise_xor_symbol : std.null_terminated_string = "std.integer.bitwise_xor"
+	_ : _ = std.symbols.set_symbol_name(bitwise_xor, bitwise_xor_symbol)
 
 	is_not_a_number : test_t = {
 		out : std.u1 = std.is_not_equal(v, v)
 		_ : _ = std.return(out)
 	}
-	is_not_a_number_symbol : std.c_string = "std.is_not_a_number"
-	_ : _ = std.functions.set_symbol_name(is_not_a_number, is_not_a_number_symbol)
+	is_not_a_number_symbol : std.null_terminated_string = "std.is_not_a_number"
+	_ : _ = std.symbols.set_symbol_name(is_not_a_number, is_not_a_number_symbol)
 
 	is_infinite : test_t = {
 		positive : T = std.numbers.infinity(T)
@@ -126,8 +110,8 @@ emulated : namespace = {
 		out : std.u1 = std.logical_or(above, below)
 		_ : _ = std.return(out)
 	}
-	is_infinite_symbol : std.c_string = "std.is_infinite"
-	_ : _ = std.functions.set_symbol_name(is_infinite, is_infinite_symbol)
+	is_infinite_symbol : std.null_terminated_string = "std.is_infinite"
+	_ : _ = std.symbols.set_symbol_name(is_infinite, is_infinite_symbol)
 
 	// Doubles `a` once per unit of `b`; a shift of at least the width is undefined (rule N-Undefined), so it runs fewer times than the width.
 	shift_left : binary_t = {
@@ -158,8 +142,8 @@ emulated : namespace = {
 		out : T = std.pointers.load(value_cell)
 		_ : _ = std.return(out)
 	}
-	shift_left_symbol : std.c_string = "std.shift_left"
-	_ : _ = std.functions.set_symbol_name(shift_left, shift_left_symbol)
+	shift_left_symbol : std.null_terminated_string = "std.integer.shift_left"
+	_ : _ = std.symbols.set_symbol_name(shift_left, shift_left_symbol)
 
 	// Copies bit `i + b` of `a` to bit `i` for every `i` below the width less `b`, then fills the vacated top bits with the sign on a signed type (rule N-Wrap).
 	shift_right : binary_t = {
@@ -172,7 +156,7 @@ emulated : namespace = {
 		width : T = resize(width_bits)
 		width_runtime : T = std.comptime_to_runtime(width)
 		kept : T = std.subtract(width_runtime, b)
-		first_source : T = std.shift_left(one_runtime, b)
+		first_source : T = std.integer.shift_left(one_runtime, b)
 		result_cell : Cell = std.stack.allocate(T)
 		source_cell : Cell = std.stack.allocate(T)
 		target_cell : Cell = std.stack.allocate(T)
@@ -189,11 +173,11 @@ emulated : namespace = {
 		copy_bit : block = {
 			source : T = std.pointers.load(source_cell)
 			target : T = std.pointers.load(target_cell)
-			bit : T = std.bitwise_and(a, source)
+			bit : T = std.integer.bitwise_and(a, source)
 			set : std.u1 = std.is_not_equal(bit, zero_runtime)
 			set_wide : T = std.numbers.widen(set)
 			all_or_none : T = std.negate(set_wide)
-			contribution : T = std.bitwise_and(target, all_or_none)
+			contribution : T = std.integer.bitwise_and(target, all_or_none)
 			result : T = std.pointers.load(result_cell)
 			sum : T = std.add(result, contribution)
 			_ : T = std.pointers.store(result_cell, sum)
@@ -215,9 +199,9 @@ emulated : namespace = {
 			moved : std.u1 = std.is_less(zero_runtime, b)
 			fill : std.u1 = std.logical_and(negative, moved)
 			filled : block = {
-				all_ones : T = std.bitwise_not(zero_runtime)
-				vacated : T = std.shift_left(all_ones, kept)
-				with_sign : T = std.bitwise_or(shifted, vacated)
+				all_ones : T = std.integer.bitwise_not(zero_runtime)
+				vacated : T = std.integer.shift_left(all_ones, kept)
+				with_sign : T = std.integer.bitwise_or(shifted, vacated)
 				_ : _ = std.block_result(with_sign)
 			}
 			unfilled : block = { _ : _ = std.block_result(shifted) ; }
@@ -227,8 +211,8 @@ emulated : namespace = {
 		out : T = std.if(is_signed, arithmetic, logical)
 		_ : _ = std.return(out)
 	}
-	shift_right_symbol : std.c_string = "std.shift_right"
-	_ : _ = std.functions.set_symbol_name(shift_right, shift_right_symbol)
+	shift_right_symbol : std.null_terminated_string = "std.integer.shift_right"
+	_ : _ = std.symbols.set_symbol_name(shift_right, shift_right_symbol)
 
 	// Restoring division of an unsigned `dividend` by `divisor`, one bit per step from the top.
 	// `want_remainder` is a runtime parameter (rule C-RuntimeParam), so the function is always inlined: the splice keeps its caller's comptime flag, and `std.if` keeps one answer (rules C-Inline, C-Splice).
@@ -243,7 +227,7 @@ emulated : namespace = {
 		top : std.pointer_sized = std.subtract(bits, one_bit)
 		top_index : U = resize(top)
 		unit : U = 1
-		top_bit : U = std.shift_left(unit, top_index)
+		top_bit : U = std.integer.shift_left(unit, top_index)
 		top_bit_runtime : U = std.comptime_to_runtime(top_bit)
 		bits_runtime : std.pointer_sized = std.comptime_to_runtime(bits)
 		none : std.pointer_sized = 0
@@ -277,7 +261,7 @@ emulated : namespace = {
 			fits : std.u1 = std.logical_or(carries, large_enough)
 			fits_wide : U = std.numbers.widen(fits)
 			all_or_none : U = std.negate(fits_wide)
-			taken : U = std.bitwise_and(divisor, all_or_none)
+			taken : U = std.integer.bitwise_and(divisor, all_or_none)
 			reduced : U = std.subtract(shifted_in, taken)
 			_ : U = std.pointers.store(remainder_cell, reduced)
 			quotient : U = std.pointers.load(quotient_cell)
@@ -307,7 +291,7 @@ emulated : namespace = {
 	apply_sign : apply_sign_t = {
 		negative_wide : T = std.numbers.widen(negative)
 		all_or_none : T = std.negate(negative_wide)
-		flipped : T = std.bitwise_xor(v, all_or_none)
+		flipped : T = std.integer.bitwise_xor(v, all_or_none)
 		out : T = std.subtract(flipped, all_or_none)
 		_ : _ = std.return(out)
 	}
@@ -356,38 +340,38 @@ emulated : namespace = {
 			out : std.u1 = std.logical_not(ordered)
 			_ : _ = std.return(out)
 		}
-		is_equal_symbol : std.c_string = "std.integer.is_equal"
-		_ : _ = std.functions.set_symbol_name(is_equal, is_equal_symbol)
+		is_equal_symbol : std.null_terminated_string = "std.integer.is_equal"
+		_ : _ = std.symbols.set_symbol_name(is_equal, is_equal_symbol)
 
 		is_not_equal : compare_t = {
 			equal : std.u1 = std.is_equal(a, b)
 			out : std.u1 = std.logical_not(equal)
 			_ : _ = std.return(out)
 		}
-		is_not_equal_symbol : std.c_string = "std.integer.is_not_equal"
-		_ : _ = std.functions.set_symbol_name(is_not_equal, is_not_equal_symbol)
+		is_not_equal_symbol : std.null_terminated_string = "std.integer.is_not_equal"
+		_ : _ = std.symbols.set_symbol_name(is_not_equal, is_not_equal_symbol)
 
 		is_greater : compare_t = {
 			out : std.u1 = std.is_less(b, a)
 			_ : _ = std.return(out)
 		}
-		is_greater_symbol : std.c_string = "std.integer.is_greater"
-		_ : _ = std.functions.set_symbol_name(is_greater, is_greater_symbol)
+		is_greater_symbol : std.null_terminated_string = "std.integer.is_greater"
+		_ : _ = std.symbols.set_symbol_name(is_greater, is_greater_symbol)
 
 		is_less_equal : compare_t = {
 			greater : std.u1 = std.is_less(b, a)
 			out : std.u1 = std.logical_not(greater)
 			_ : _ = std.return(out)
 		}
-		is_less_equal_symbol : std.c_string = "std.integer.is_less_equal"
-		_ : _ = std.functions.set_symbol_name(is_less_equal, is_less_equal_symbol)
+		is_less_equal_symbol : std.null_terminated_string = "std.integer.is_less_equal"
+		_ : _ = std.symbols.set_symbol_name(is_less_equal, is_less_equal_symbol)
 
 		is_greater_equal : compare_t = {
 			out : std.u1 = std.is_less_equal(b, a)
 			_ : _ = std.return(out)
 		}
-		is_greater_equal_symbol : std.c_string = "std.integer.is_greater_equal"
-		_ : _ = std.functions.set_symbol_name(is_greater_equal, is_greater_equal_symbol)
+		is_greater_equal_symbol : std.null_terminated_string = "std.integer.is_greater_equal"
+		_ : _ = std.symbols.set_symbol_name(is_greater_equal, is_greater_equal_symbol)
 
 		// `a + -b`, which wraps as N-Wrap says.
 		subtract : binary_t = {
@@ -395,8 +379,8 @@ emulated : namespace = {
 			out : T = std.add(a, negated)
 			_ : _ = std.return(out)
 		}
-		subtract_symbol : std.c_string = "std.integer.subtract"
-		_ : _ = std.functions.set_symbol_name(subtract, subtract_symbol)
+		subtract_symbol : std.null_terminated_string = "std.integer.subtract"
+		_ : _ = std.symbols.set_symbol_name(subtract, subtract_symbol)
 
 		// Adds `a`, doubled at each step, for each set bit of `b`; the low bits of a product do not depend on signedness, so it wraps as N-Wrap says.
 		multiply : binary_t = {
@@ -419,12 +403,12 @@ emulated : namespace = {
 			}
 			add_bit : block = {
 				mask : T = std.pointers.load(mask_cell)
-				bit : T = std.bitwise_and(b, mask)
+				bit : T = std.integer.bitwise_and(b, mask)
 				set : std.u1 = std.is_not_equal(bit, zero_runtime)
 				set_wide : T = std.numbers.widen(set)
 				all_or_none : T = std.negate(set_wide)
 				addend : T = std.pointers.load(addend_cell)
-				contribution : T = std.bitwise_and(addend, all_or_none)
+				contribution : T = std.integer.bitwise_and(addend, all_or_none)
 				product : T = std.pointers.load(product_cell)
 				sum : T = std.add(product, contribution)
 				_ : T = std.pointers.store(product_cell, sum)
@@ -438,51 +422,51 @@ emulated : namespace = {
 			out : T = std.pointers.load(product_cell)
 			_ : _ = std.return(out)
 		}
-		multiply_symbol : std.c_string = "std.integer.multiply"
-		_ : _ = std.functions.set_symbol_name(multiply, multiply_symbol)
+		multiply_symbol : std.null_terminated_string = "std.integer.multiply"
+		_ : _ = std.symbols.set_symbol_name(multiply, multiply_symbol)
 
 		divide : binary_t = {
 			quotient : std.u1 = 0
 			out : T = integer_division(a, b, quotient)
 			_ : _ = std.return(out)
 		}
-		divide_symbol : std.c_string = "std.integer.divide"
-		_ : _ = std.functions.set_symbol_name(divide, divide_symbol)
+		divide_symbol : std.null_terminated_string = "std.integer.divide"
+		_ : _ = std.symbols.set_symbol_name(divide, divide_symbol)
 
 		remainder : binary_t = {
 			wanted : std.u1 = 1
 			out : T = integer_division(a, b, wanted)
 			_ : _ = std.return(out)
 		}
-		remainder_symbol : std.c_string = "std.integer.remainder"
-		_ : _ = std.functions.set_symbol_name(remainder, remainder_symbol)
+		remainder_symbol : std.null_terminated_string = "std.integer.remainder"
+		_ : _ = std.symbols.set_symbol_name(remainder, remainder_symbol)
 
 		// Two's complement: the bits flipped, plus one (rule N-Wrap).
 		negate : unary_t = {
-			flipped : T = std.bitwise_not(v)
+			flipped : T = std.integer.bitwise_not(v)
 			one : T = 1
 			one_runtime : T = std.comptime_to_runtime(one)
 			out : T = std.add(flipped, one_runtime)
 			_ : _ = std.return(out)
 		}
-		negate_symbol : std.c_string = "std.integer.negate"
-		_ : _ = std.functions.set_symbol_name(negate, negate_symbol)
+		negate_symbol : std.null_terminated_string = "std.integer.negate"
+		_ : _ = std.symbols.set_symbol_name(negate, negate_symbol)
 
-		max : binary_t = {
+		maximum : binary_t = {
 			b_larger : std.u1 = std.is_less(a, b)
 			out : T = select(b_larger, b, a)
 			_ : _ = std.return(out)
 		}
-		max_symbol : std.c_string = "std.integer.max"
-		_ : _ = std.functions.set_symbol_name(max, max_symbol)
+		maximum_symbol : std.null_terminated_string = "std.integer.maximum"
+		_ : _ = std.symbols.set_symbol_name(maximum, maximum_symbol)
 
-		min : binary_t = {
+		minimum : binary_t = {
 			b_smaller : std.u1 = std.is_less(b, a)
 			out : T = select(b_smaller, b, a)
 			_ : _ = std.return(out)
 		}
-		min_symbol : std.c_string = "std.integer.min"
-		_ : _ = std.functions.set_symbol_name(min, min_symbol)
+		minimum_symbol : std.null_terminated_string = "std.integer.minimum"
+		_ : _ = std.symbols.set_symbol_name(minimum, minimum_symbol)
 
 		// Always 0 on an unsigned type (rule N-Wrap).
 		is_negative : test_t = {
@@ -501,8 +485,8 @@ emulated : namespace = {
 			out : std.u1 = std.if(is_unsigned, never, compared)
 			_ : _ = std.return(out)
 		}
-		is_negative_symbol : std.c_string = "std.integer.is_negative"
-		_ : _ = std.functions.set_symbol_name(is_negative, is_negative_symbol)
+		is_negative_symbol : std.null_terminated_string = "std.integer.is_negative"
+		_ : _ = std.symbols.set_symbol_name(is_negative, is_negative_symbol)
 
 		is_positive : test_t = {
 			zero : T = 0
@@ -510,8 +494,348 @@ emulated : namespace = {
 			out : std.u1 = std.is_less(zero_runtime, v)
 			_ : _ = std.return(out)
 		}
-		is_positive_symbol : std.c_string = "std.integer.is_positive"
-		_ : _ = std.functions.set_symbol_name(is_positive, is_positive_symbol)
+		is_positive_symbol : std.null_terminated_string = "std.integer.is_positive"
+		_ : _ = std.symbols.set_symbol_name(is_positive, is_positive_symbol)
+
+		// Leading zero bits of `v`, returning `size_bits(T)` when `v == 0`.
+		leading_zeros : unary_t = {
+			U : type = unsigned_twin(T)
+			bits : std.pointer_sized = std.types.size_bits(T)
+			width_u : U = resize(bits)
+			width_rt : U = std.comptime_to_runtime(width_u)
+			zero : U = 0
+			zero_rt : U = std.comptime_to_runtime(zero)
+			u : U = std.reinterpret_bits(v)
+			is_zero : std.u1 = std.integer.is_equal(u, zero_rt)
+			when_zero : block = { _ : _ = std.block_result(width_rt) ; }
+			when_nz : block = {
+				cnt : U = emulated.leading_zeros(u)
+				_ : _ = std.block_result(cnt)
+			}
+			ans_u : U = std.if(is_zero, when_zero, when_nz)
+			out : T = std.reinterpret_bits(ans_u)
+			_ : _ = std.return(out)
+		}
+		leading_zeros_symbol : std.null_terminated_string = "std.integer.leading_zeros"
+		_ : _ = std.symbols.set_symbol_name(leading_zeros, leading_zeros_symbol)
+
+		// Trailing zero bits of `v`, returning `size_bits(T)` when `v == 0`.
+		trailing_zeros : unary_t = {
+			U : type = unsigned_twin(T)
+			Cell : type = std.types.pointer(U)
+			bits : std.pointer_sized = std.types.size_bits(T)
+			width_u : U = resize(bits)
+			width_rt : U = std.comptime_to_runtime(width_u)
+			zero : U = 0
+			one : U = 1
+			zero_rt : U = std.comptime_to_runtime(zero)
+			one_rt : U = std.comptime_to_runtime(one)
+			u : U = std.reinterpret_bits(v)
+			is_zero : std.u1 = std.integer.is_equal(u, zero_rt)
+			when_zero : block = { _ : _ = std.block_result(width_rt) ; }
+			when_nz : block = {
+				val_cell : Cell = std.stack.allocate(U)
+				cnt_cell : Cell = std.stack.allocate(U)
+				_ : U = std.pointers.store(val_cell, u)
+				_ : U = std.pointers.store(cnt_cell, zero_rt)
+				more : block = {
+					cur : U = std.pointers.load(val_cell)
+					low : U = std.integer.bitwise_and(cur, one_rt)
+					clear : std.u1 = std.integer.is_equal(low, zero_rt)
+					_ : _ = std.block_result(clear)
+				}
+				step : block = {
+					cur : U = std.pointers.load(val_cell)
+					shifted : U = std.integer.shift_right(cur, one_rt)
+					_ : U = std.pointers.store(val_cell, shifted)
+					cnt : U = std.pointers.load(cnt_cell)
+					next_cnt : U = std.integer.add(cnt, one_rt)
+					_ : U = std.pointers.store(cnt_cell, next_cnt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(more, step)
+				done_cnt : U = std.pointers.load(cnt_cell)
+				_ : _ = std.block_result(done_cnt)
+			}
+			ans_u : U = std.if(is_zero, when_zero, when_nz)
+			out : T = std.reinterpret_bits(ans_u)
+			_ : _ = std.return(out)
+		}
+		trailing_zeros_symbol : std.null_terminated_string = "std.integer.trailing_zeros"
+		_ : _ = std.symbols.set_symbol_name(trailing_zeros, trailing_zeros_symbol)
+
+		// Population count of set bits in `v` (Kernighan loop).
+		count_ones : unary_t = {
+			U : type = unsigned_twin(T)
+			Cell : type = std.types.pointer(U)
+			zero : U = 0
+			one : U = 1
+			zero_rt : U = std.comptime_to_runtime(zero)
+			one_rt : U = std.comptime_to_runtime(one)
+			u : U = std.reinterpret_bits(v)
+			val_cell : Cell = std.stack.allocate(U)
+			cnt_cell : Cell = std.stack.allocate(U)
+			_ : U = std.pointers.store(val_cell, u)
+			_ : U = std.pointers.store(cnt_cell, zero_rt)
+			more : block = {
+				cur : U = std.pointers.load(val_cell)
+				nz : std.u1 = std.integer.is_not_equal(cur, zero_rt)
+				_ : _ = std.block_result(nz)
+			}
+			step : block = {
+				cur : U = std.pointers.load(val_cell)
+				prev : U = std.integer.subtract(cur, one_rt)
+				cleared : U = std.integer.bitwise_and(cur, prev)
+				_ : U = std.pointers.store(val_cell, cleared)
+				cnt : U = std.pointers.load(cnt_cell)
+				next_cnt : U = std.integer.add(cnt, one_rt)
+				_ : U = std.pointers.store(cnt_cell, next_cnt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			ans_u : U = std.pointers.load(cnt_cell)
+			out : T = std.reinterpret_bits(ans_u)
+			_ : _ = std.return(out)
+		}
+		count_ones_symbol : std.null_terminated_string = "std.integer.count_ones"
+		_ : _ = std.symbols.set_symbol_name(count_ones, count_ones_symbol)
+
+		// Reverses the byte order of `v` (requires whole-byte width).
+		byte_swap : unary_t = {
+			bits : std.pointer_sized = std.types.size_bits(T)
+			eight_c : std.pointer_sized = 8
+			zero_c : std.pointer_sized = 0
+			rem : std.pointer_sized = std.integer.remainder(bits, eight_c)
+			whole : std.u1 = std.integer.is_equal(rem, zero_c)
+			msg : std.null_terminated_string = "std.integer.byte_swap requires a whole-byte integer width"
+			_ : void = std.diagnostics.assert(whole, msg)
+			is_byte : std.u1 = std.integer.is_equal(bits, eight_c)
+			single_byte : block = { _ : _ = std.block_result(v) ; }
+			multi_byte : block = {
+				U : type = unsigned_twin(T)
+				Cell : type = std.types.pointer(U)
+				bytes_c : std.pointer_sized = std.integer.divide(bits, eight_c)
+				one_c : std.pointer_sized = 1
+				last_c : std.pointer_sized = std.integer.subtract(bytes_c, one_c)
+				zero_u : U = 0
+				mask_u : U = 255
+				zero_rt : U = std.comptime_to_runtime(zero_u)
+				mask_rt : U = std.comptime_to_runtime(mask_u)
+				zero_w : std.pointer_sized = std.comptime_to_runtime(zero_c)
+				one_w : std.pointer_sized = std.comptime_to_runtime(one_c)
+				eight_w : std.pointer_sized = std.comptime_to_runtime(eight_c)
+				bytes_w : std.pointer_sized = std.comptime_to_runtime(bytes_c)
+				last_w : std.pointer_sized = std.comptime_to_runtime(last_c)
+				u : U = std.reinterpret_bits(v)
+				idx_cell : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+				acc_cell : Cell = std.stack.allocate(U)
+				_ : std.pointer_sized = std.pointers.store(idx_cell, zero_w)
+				_ : U = std.pointers.store(acc_cell, zero_rt)
+				more : block = {
+					i : std.pointer_sized = std.pointers.load(idx_cell)
+					go : std.u1 = std.integer.is_less(i, bytes_w)
+					_ : _ = std.block_result(go)
+				}
+				step : block = {
+					i : std.pointer_sized = std.pointers.load(idx_cell)
+					src_shift_w : std.pointer_sized = std.integer.multiply(i, eight_w)
+					dst_idx : std.pointer_sized = std.integer.subtract(last_w, i)
+					dst_shift_w : std.pointer_sized = std.integer.multiply(dst_idx, eight_w)
+					src_shift : U = resize(src_shift_w)
+					dst_shift : U = resize(dst_shift_w)
+					shifted : U = std.integer.shift_right(u, src_shift)
+					extracted : U = std.integer.bitwise_and(shifted, mask_rt)
+					placed : U = std.integer.shift_left(extracted, dst_shift)
+					cur_acc : U = std.pointers.load(acc_cell)
+					next_acc : U = std.integer.bitwise_or(cur_acc, placed)
+					_ : U = std.pointers.store(acc_cell, next_acc)
+					next_i : std.pointer_sized = std.integer.add(i, one_w)
+					_ : std.pointer_sized = std.pointers.store(idx_cell, next_i)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(more, step)
+				swapped_u : U = std.pointers.load(acc_cell)
+				swapped_t : T = std.reinterpret_bits(swapped_u)
+				_ : _ = std.block_result(swapped_t)
+			}
+			out : T = std.if(is_byte, single_byte, multi_byte)
+			_ : _ = std.return(out)
+		}
+		byte_swap_symbol : std.null_terminated_string = "std.integer.byte_swap"
+		_ : _ = std.symbols.set_symbol_name(byte_swap, byte_swap_symbol)
+
+		// Bitwise rotate left modulo `size_bits(T)`.
+		rotate_left : binary_t = {
+			bits : std.pointer_sized = std.types.size_bits(T)
+			one_c : std.pointer_sized = 1
+			is_one : std.u1 = std.integer.is_equal(bits, one_c)
+			single_bit : block = { _ : _ = std.block_result(a) ; }
+			multi_bit : block = {
+				U : type = unsigned_twin(T)
+				zero_u : U = 0
+				width_u : U = resize(bits)
+				zero_rt : U = std.comptime_to_runtime(zero_u)
+				width_rt : U = std.comptime_to_runtime(width_u)
+				u : U = std.reinterpret_bits(a)
+				amt_u : U = std.reinterpret_bits(b)
+				shift : U = std.integer.remainder(amt_u, width_rt)
+				is_zero : std.u1 = std.integer.is_equal(shift, zero_rt)
+				unchanged : block = { _ : _ = std.block_result(u) ; }
+				rotated : block = {
+					inv : U = std.integer.subtract(width_rt, shift)
+					hi : U = std.integer.shift_left(u, shift)
+					lo : U = std.integer.shift_right(u, inv)
+					comb : U = std.integer.bitwise_or(hi, lo)
+					_ : _ = std.block_result(comb)
+				}
+				res_u : U = std.if(is_zero, unchanged, rotated)
+				res_t : T = std.reinterpret_bits(res_u)
+				_ : _ = std.block_result(res_t)
+			}
+			out : T = std.if(is_one, single_bit, multi_bit)
+			_ : _ = std.return(out)
+		}
+		rotate_left_symbol : std.null_terminated_string = "std.integer.rotate_left"
+		_ : _ = std.symbols.set_symbol_name(rotate_left, rotate_left_symbol)
+
+		// Bitwise rotate right modulo `size_bits(T)`.
+		rotate_right : binary_t = {
+			bits : std.pointer_sized = std.types.size_bits(T)
+			one_c : std.pointer_sized = 1
+			is_one : std.u1 = std.integer.is_equal(bits, one_c)
+			single_bit : block = { _ : _ = std.block_result(a) ; }
+			multi_bit : block = {
+				U : type = unsigned_twin(T)
+				zero_u : U = 0
+				width_u : U = resize(bits)
+				zero_rt : U = std.comptime_to_runtime(zero_u)
+				width_rt : U = std.comptime_to_runtime(width_u)
+				u : U = std.reinterpret_bits(a)
+				amt_u : U = std.reinterpret_bits(b)
+				shift : U = std.integer.remainder(amt_u, width_rt)
+				is_zero : std.u1 = std.integer.is_equal(shift, zero_rt)
+				unchanged : block = { _ : _ = std.block_result(u) ; }
+				rotated : block = {
+					inv : U = std.integer.subtract(width_rt, shift)
+					lo : U = std.integer.shift_right(u, shift)
+					hi : U = std.integer.shift_left(u, inv)
+					comb : U = std.integer.bitwise_or(lo, hi)
+					_ : _ = std.block_result(comb)
+				}
+				res_u : U = std.if(is_zero, unchanged, rotated)
+				res_t : T = std.reinterpret_bits(res_u)
+				_ : _ = std.block_result(res_t)
+			}
+			out : T = std.if(is_one, single_bit, multi_bit)
+			_ : _ = std.return(out)
+		}
+		rotate_right_symbol : std.null_terminated_string = "std.integer.rotate_right"
+		_ : _ = std.symbols.set_symbol_name(rotate_right, rotate_right_symbol)
+
+		// High `size_bits(T)` bits of the double-width product of `a` and `b` (signed or unsigned matching `T`).
+		multiply_high : binary_t = {
+			bits : std.pointer_sized = std.types.size_bits(T)
+			two_c : std.pointer_sized = 2
+			narrow : std.u1 = std.integer.is_less(bits, two_c)
+			when_narrow : block = {
+				z : T = 0
+				z_rt : T = std.comptime_to_runtime(z)
+				_ : _ = std.block_result(z_rt)
+			}
+			when_wide : block = {
+				U : type = unsigned_twin(T)
+				half_c : std.pointer_sized = std.integer.divide(bits, two_c)
+				half_u : U = resize(half_c)
+				half_rt : U = std.comptime_to_runtime(half_u)
+				one_u : U = 1
+				reach_u : U = std.integer.shift_left(one_u, half_u)
+				low_mask_u : U = std.integer.subtract(reach_u, one_u)
+				low_mask_rt : U = std.comptime_to_runtime(low_mask_u)
+				ua : U = std.reinterpret_bits(a)
+				ub : U = std.reinterpret_bits(b)
+				a_lo : U = std.integer.bitwise_and(ua, low_mask_rt)
+				a_hi : U = std.integer.shift_right(ua, half_rt)
+				b_lo : U = std.integer.bitwise_and(ub, low_mask_rt)
+				b_hi : U = std.integer.shift_right(ub, half_rt)
+				p0 : U = std.integer.multiply(a_lo, b_lo)
+				p1 : U = std.integer.multiply(a_hi, b_lo)
+				p2 : U = std.integer.multiply(a_lo, b_hi)
+				p3 : U = std.integer.multiply(a_hi, b_hi)
+				p0_hi : U = std.integer.shift_right(p0, half_rt)
+				p1_lo : U = std.integer.bitwise_and(p1, low_mask_rt)
+				p2_lo : U = std.integer.bitwise_and(p2, low_mask_rt)
+				mid0 : U = std.integer.add(p0_hi, p1_lo)
+				mid : U = std.integer.add(mid0, p2_lo)
+				p1_hi : U = std.integer.shift_right(p1, half_rt)
+				p2_hi : U = std.integer.shift_right(p2, half_rt)
+				mid_hi : U = std.integer.shift_right(mid, half_rt)
+				hi0 : U = std.integer.add(p3, p1_hi)
+				hi1 : U = std.integer.add(hi0, p2_hi)
+				hi_u : U = std.integer.add(hi1, mid_hi)
+				is_sig : std.u1 = std.numbers.is_signed(T)
+				signed_adj : block = {
+					a_neg : std.u1 = std.integer.is_negative(a)
+					b_neg : std.u1 = std.integer.is_negative(b)
+					sub_b : block = { r : U = std.integer.subtract(hi_u, ub) ; _ : _ = std.block_result(r) ; }
+					keep_0 : block = { _ : _ = std.block_result(hi_u) ; }
+					adj0 : U = std.if(a_neg, sub_b, keep_0)
+					sub_a : block = { r : U = std.integer.subtract(adj0, ua) ; _ : _ = std.block_result(r) ; }
+					keep_1 : block = { _ : _ = std.block_result(adj0) ; }
+					adj1 : U = std.if(b_neg, sub_a, keep_1)
+					_ : _ = std.block_result(adj1)
+				}
+				unsigned_keep : block = { _ : _ = std.block_result(hi_u) ; }
+				final_u : U = std.if(is_sig, signed_adj, unsigned_keep)
+				final_t : T = std.reinterpret_bits(final_u)
+				_ : _ = std.block_result(final_t)
+			}
+			out : T = std.if(narrow, when_narrow, when_wide)
+			_ : _ = std.return(out)
+		}
+		multiply_high_symbol : std.null_terminated_string = "std.integer.multiply_high"
+		_ : _ = std.symbols.set_symbol_name(multiply_high, multiply_high_symbol)
+
+		// `a + b + carry_in`, storing the unsigned carry-out in `*carry_out`.
+		add_with_carry : (T: deduced type, a: T, b: T, carry_in: std.u1, carry_out: std.u1_pointer) -> T = {
+			U : type = unsigned_twin(T)
+			ua : U = std.reinterpret_bits(a)
+			ub : U = std.reinterpret_bits(b)
+			is_u1 : std.u1 = std.types.is_same_type(U, std.u1)
+			c_u1 : block = { r : U = std.reinterpret_bits(carry_in) ; _ : _ = std.block_result(r) ; }
+			c_wide : block = { r : U = std.numbers.widen(carry_in) ; _ : _ = std.block_result(r) ; }
+			uc : U = std.if(is_u1, c_u1, c_wide)
+			s1 : U = std.integer.add(ua, ub)
+			c1 : std.u1 = std.integer.is_less(s1, ua)
+			s2 : U = std.integer.add(s1, uc)
+			c2 : std.u1 = std.integer.is_less(s2, s1)
+			cout : std.u1 = std.logical_or(c1, c2)
+			_ : std.u1 = std.pointers.store(carry_out, cout)
+			out : T = std.reinterpret_bits(s2)
+			_ : _ = std.return(out)
+		}
+		add_with_carry_symbol : std.null_terminated_string = "std.integer.add_with_carry"
+		_ : _ = std.symbols.set_symbol_name(add_with_carry, add_with_carry_symbol)
+
+		// `a - b - borrow_in`, storing the unsigned borrow-out in `*borrow_out`.
+		subtract_with_borrow : (T: deduced type, a: T, b: T, borrow_in: std.u1, borrow_out: std.u1_pointer) -> T = {
+			U : type = unsigned_twin(T)
+			ua : U = std.reinterpret_bits(a)
+			ub : U = std.reinterpret_bits(b)
+			is_u1 : std.u1 = std.types.is_same_type(U, std.u1)
+			c_u1 : block = { r : U = std.reinterpret_bits(borrow_in) ; _ : _ = std.block_result(r) ; }
+			c_wide : block = { r : U = std.numbers.widen(borrow_in) ; _ : _ = std.block_result(r) ; }
+			uc : U = std.if(is_u1, c_u1, c_wide)
+			d1 : U = std.integer.subtract(ua, ub)
+			b1 : std.u1 = std.integer.is_less(ua, ub)
+			d2 : U = std.integer.subtract(d1, uc)
+			b2 : std.u1 = std.integer.is_less(d1, uc)
+			bout : std.u1 = std.logical_or(b1, b2)
+			_ : std.u1 = std.pointers.store(borrow_out, bout)
+			out : T = std.reinterpret_bits(d2)
+			_ : _ = std.return(out)
+		}
+		subtract_with_borrow_symbol : std.null_terminated_string = "std.integer.subtract_with_borrow"
+		_ : _ = std.symbols.set_symbol_name(subtract_with_borrow, subtract_with_borrow_symbol)
 	}
 
 	// The width of the exponent field of float type `F`: `f16` (5), `bf16` (8), `f32` (8), or `f64` (11) (rules N-Float, S-Numeric, T-Optional).
@@ -534,7 +858,7 @@ emulated : namespace = {
 		half_or_bf : std.u1 = std.logical_or(is_half, is_bf16)
 		single_or_double : std.u1 = std.logical_or(is_single, is_double)
 		known : std.u1 = std.logical_or(half_or_bf, single_or_double)
-		message : std.c_string = "a software float is f16, bf16, f32 or f64 (N-Float, T-Optional)"
+		message : std.null_terminated_string = "a software float is f16, bf16, f32 or f64 (N-Float, T-Optional)"
 		_ : void = std.diagnostics.assert(known, message)
 		half_exp : block = {
 			five : std.pointer_sized = 5
@@ -578,7 +902,7 @@ emulated : namespace = {
 		exponent : std.pointer_sized = exponent_width(F)
 		one : std.pointer_sized = 1
 		top : std.pointer_sized = std.subtract(exponent, one)
-		power : std.pointer_sized = std.shift_left(one, top)
+		power : std.pointer_sized = std.integer.shift_left(one, top)
 		out : std.pointer_sized = std.subtract(power, one)
 		_ : _ = std.return(out)
 	}
@@ -618,7 +942,7 @@ emulated : namespace = {
 	top_bit : width_bits_t = {
 		index : U = top_index(U)
 		unit : U = 1
-		out : U = std.shift_left(unit, index)
+		out : U = std.integer.shift_left(unit, index)
 		_ : _ = std.return(out)
 	}
 
@@ -642,7 +966,7 @@ emulated : namespace = {
 	implicit_bit : format_bits_t = {
 		index : U = fraction_index(F, U)
 		unit : U = 1
-		out : U = std.shift_left(unit, index)
+		out : U = std.integer.shift_left(unit, index)
 		_ : _ = std.return(out)
 	}
 
@@ -665,7 +989,7 @@ emulated : namespace = {
 	quiet_bit : format_bits_t = {
 		implicit : U = implicit_bit(F, U)
 		one : U = 1
-		out : U = std.shift_right(implicit, one)
+		out : U = std.integer.shift_right(implicit, one)
 		_ : _ = std.return(out)
 	}
 
@@ -673,7 +997,7 @@ emulated : namespace = {
 	default_nan : format_bits_t = {
 		exponent : U = exponent_mask(F, U)
 		quiet : U = quiet_bit(F, U)
-		out : U = std.bitwise_or(exponent, quiet)
+		out : U = std.integer.bitwise_or(exponent, quiet)
 		_ : _ = std.return(out)
 	}
 
@@ -684,7 +1008,7 @@ emulated : namespace = {
 		below : std.pointer_sized = std.subtract(guard, one)
 		index : U = resize(below)
 		unit : U = 1
-		out : U = std.shift_left(unit, index)
+		out : U = std.integer.shift_left(unit, index)
 		_ : _ = std.return(out)
 	}
 
@@ -707,13 +1031,13 @@ emulated : namespace = {
 		width_runtime : U = std.comptime_to_runtime(width)
 		within : std.u1 = std.is_less(count, width_runtime)
 		partial : block = {
-			reach : U = std.shift_left(one_runtime, count)
+			reach : U = std.integer.shift_left(one_runtime, count)
 			below : U = std.subtract(reach, one_runtime)
-			lost : U = std.bitwise_and(v, below)
-			kept : U = std.shift_right(v, count)
+			lost : U = std.integer.bitwise_and(v, below)
+			kept : U = std.integer.shift_right(v, count)
 			lost_any : std.u1 = std.is_not_equal(lost, zero_runtime)
 			lost_wide : U = std.numbers.widen(lost_any)
-			shifted : U = std.bitwise_or(kept, lost_wide)
+			shifted : U = std.integer.bitwise_or(kept, lost_wide)
 			_ : _ = std.block_result(shifted)
 		}
 		complete : block = {
@@ -742,7 +1066,7 @@ emulated : namespace = {
 		_ : U = std.pointers.store(count_cell, zero_runtime)
 		more : block = {
 			value : U = std.pointers.load(value_cell)
-			masked : U = std.bitwise_and(value, top_runtime)
+			masked : U = std.integer.bitwise_and(value, top_runtime)
 			clear : std.u1 = std.is_equal(masked, zero_runtime)
 			_ : _ = std.block_result(clear)
 		}
@@ -776,15 +1100,15 @@ emulated : namespace = {
 		fraction_runtime : U = std.comptime_to_runtime(fraction)
 		top : U = top_index(U)
 		top_runtime : U = std.comptime_to_runtime(top)
-		round_bits : U = std.bitwise_and(sig, low_mask_runtime)
+		round_bits : U = std.integer.bitwise_and(sig, low_mask_runtime)
 		raised : U = std.add(sig, half_runtime)
-		rounded : U = std.shift_right(raised, guard_runtime)
+		rounded : U = std.integer.shift_right(raised, guard_runtime)
 		tie : std.u1 = std.is_equal(round_bits, half_runtime)
 		tie_wide : U = std.numbers.widen(tie)
-		keep : U = std.bitwise_not(tie_wide)
-		even : U = std.bitwise_and(rounded, keep)
-		sign_part : U = std.shift_left(sign, top_runtime)
-		exponent_part : U = std.shift_left(d, fraction_runtime)
+		keep : U = std.integer.bitwise_not(tie_wide)
+		even : U = std.integer.bitwise_and(rounded, keep)
+		sign_part : U = std.integer.shift_left(sign, top_runtime)
+		exponent_part : U = std.integer.shift_left(d, fraction_runtime)
 		signed_exponent : U = std.add(sign_part, exponent_part)
 		out : U = std.add(signed_exponent, even)
 		_ : _ = std.return(out)
@@ -807,7 +1131,7 @@ emulated : namespace = {
 		normal : block = {
 			exponent : std.pointer_sized = exponent_width(F)
 			unit : std.pointer_sized = 1
-			fields : std.pointer_sized = std.shift_left(unit, exponent)
+			fields : std.pointer_sized = std.integer.shift_left(unit, exponent)
 			three : std.pointer_sized = 3
 			largest : std.pointer_sized = std.subtract(fields, three)
 			edge : U = resize(largest)
@@ -825,8 +1149,8 @@ emulated : namespace = {
 				index_runtime : U = std.comptime_to_runtime(index)
 				infinity : U = exponent_mask(F, U)
 				infinity_runtime : U = std.comptime_to_runtime(infinity)
-				sign_part : U = std.shift_left(sign, index_runtime)
-				signed_infinity : U = std.bitwise_or(sign_part, infinity_runtime)
+				sign_part : U = std.integer.shift_left(sign, index_runtime)
+				signed_infinity : U = std.integer.bitwise_or(sign_part, infinity_runtime)
 				_ : _ = std.block_result(signed_infinity)
 			}
 			finite : block = {
@@ -857,7 +1181,7 @@ emulated : namespace = {
 		raise : block = {
 			distance : U = std.subtract(zeros, one_runtime)
 			lowered : U = std.subtract(d, distance)
-			moved : U = std.shift_left(sig, distance)
+			moved : U = std.integer.shift_left(sig, distance)
 			packed : U = round_pack(F, sign, lowered, moved)
 			_ : _ = std.block_result(packed)
 		}
@@ -871,9 +1195,9 @@ emulated : namespace = {
 	select : select_t = {
 		condition_wide : U = std.numbers.widen(condition)
 		all_or_none : U = std.negate(condition_wide)
-		differing : U = std.bitwise_xor(chosen, otherwise)
-		taken : U = std.bitwise_and(differing, all_or_none)
-		out : U = std.bitwise_xor(otherwise, taken)
+		differing : U = std.integer.bitwise_xor(chosen, otherwise)
+		taken : U = std.integer.bitwise_and(differing, all_or_none)
+		out : U = std.integer.bitwise_xor(otherwise, taken)
 		_ : _ = std.return(out)
 	}
 
@@ -881,8 +1205,8 @@ emulated : namespace = {
 	magnitude : bits_unary_t = {
 		top : U = top_bit(U)
 		top_runtime : U = std.comptime_to_runtime(top)
-		rest : U = std.bitwise_not(top_runtime)
-		out : U = std.bitwise_and(x, rest)
+		rest : U = std.integer.bitwise_not(top_runtime)
+		out : U = std.integer.bitwise_and(x, rest)
 		_ : _ = std.return(out)
 	}
 
@@ -890,7 +1214,7 @@ emulated : namespace = {
 	sign_of : bits_unary_t = {
 		top : U = top_index(U)
 		top_runtime : U = std.comptime_to_runtime(top)
-		out : U = std.shift_right(x, top_runtime)
+		out : U = std.integer.shift_right(x, top_runtime)
 		_ : _ = std.return(out)
 	}
 
@@ -902,8 +1226,8 @@ emulated : namespace = {
 		exponent_runtime : U = std.comptime_to_runtime(exponent)
 		fraction : U = fraction_index(F, U)
 		fraction_runtime : U = std.comptime_to_runtime(fraction)
-		masked : U = std.bitwise_and(x, exponent_runtime)
-		out : U = std.shift_right(masked, fraction_runtime)
+		masked : U = std.integer.bitwise_and(x, exponent_runtime)
+		out : U = std.integer.shift_right(masked, fraction_runtime)
 		_ : _ = std.return(out)
 	}
 
@@ -926,12 +1250,12 @@ emulated : namespace = {
 		fraction_runtime : U = std.comptime_to_runtime(fraction)
 		index : U = fraction_index(F, U)
 		index_runtime : U = std.comptime_to_runtime(index)
-		fraction_bits : U = std.bitwise_and(x, fraction_runtime)
+		fraction_bits : U = std.integer.bitwise_and(x, fraction_runtime)
 		field : U = field_of(F, x)
 		normal : std.u1 = std.is_not_equal(field, zero_runtime)
 		normal_wide : U = std.numbers.widen(normal)
-		implicit : U = std.shift_left(normal_wide, index_runtime)
-		out : U = std.bitwise_or(fraction_bits, implicit)
+		implicit : U = std.integer.shift_left(normal_wide, index_runtime)
+		out : U = std.integer.bitwise_or(fraction_bits, implicit)
 		_ : _ = std.return(out)
 	}
 
@@ -940,7 +1264,7 @@ emulated : namespace = {
 		guard : U = guard_index(F, U)
 		guard_runtime : U = std.comptime_to_runtime(guard)
 		raw : U = raw_significand(F, x)
-		out : U = std.shift_left(raw, guard_runtime)
+		out : U = std.integer.shift_left(raw, guard_runtime)
 		_ : _ = std.return(out)
 	}
 
@@ -956,7 +1280,7 @@ emulated : namespace = {
 			exponent_bits : std.pointer_sized = exponent_width(F)
 			exponent : U = resize(exponent_bits)
 			exponent_runtime : U = std.comptime_to_runtime(exponent)
-			fraction_bits : U = std.bitwise_and(x, fraction_runtime)
+			fraction_bits : U = std.integer.bitwise_and(x, fraction_runtime)
 			zeros : U = leading_zeros(fraction_bits)
 			distance : U = std.subtract(zeros, exponent_runtime)
 			_ : _ = std.block_result(distance)
@@ -970,7 +1294,7 @@ emulated : namespace = {
 	significand : fmt_unary_t = {
 		raw : U = raw_significand(F, x)
 		distance : U = subnormal_shift(F, x)
-		out : U = std.shift_left(raw, distance)
+		out : U = std.integer.shift_left(raw, distance)
 		_ : _ = std.return(out)
 	}
 
@@ -1000,7 +1324,7 @@ emulated : namespace = {
 		quiet_runtime : U = std.comptime_to_runtime(quiet)
 		a_nan : std.u1 = is_nan_bits(F, a)
 		first : U = select(a_nan, a, b)
-		out : U = std.bitwise_or(first, quiet_runtime)
+		out : U = std.integer.bitwise_or(first, quiet_runtime)
 		_ : _ = std.return(out)
 	}
 
@@ -1034,7 +1358,7 @@ emulated : namespace = {
 		// An exact zero is +0 unless both operands were -0 (rule N-Float).
 		zero_result : block = {
 			zero_sign : U = select(same_sign, big_sign, zero_runtime)
-			signed_zero : U = std.shift_left(zero_sign, top_runtime)
+			signed_zero : U = std.integer.shift_left(zero_sign, top_runtime)
 			_ : _ = std.block_result(signed_zero)
 		}
 		rounded : block = {
@@ -1088,34 +1412,34 @@ emulated : namespace = {
 		half : U = resize(half_bits)
 		half_runtime : U = std.comptime_to_runtime(half)
 		unit : U = 1
-		reach : U = std.shift_left(unit, half)
+		reach : U = std.integer.shift_left(unit, half)
 		low_mask : U = std.subtract(reach, unit)
 		low_mask_runtime : U = std.comptime_to_runtime(low_mask)
-		x_low : U = std.bitwise_and(a, low_mask_runtime)
-		x_high : U = std.shift_right(a, half_runtime)
-		y_low : U = std.bitwise_and(b, low_mask_runtime)
-		y_high : U = std.shift_right(b, half_runtime)
+		x_low : U = std.integer.bitwise_and(a, low_mask_runtime)
+		x_high : U = std.integer.shift_right(a, half_runtime)
+		y_low : U = std.integer.bitwise_and(b, low_mask_runtime)
+		y_high : U = std.integer.shift_right(b, half_runtime)
 		low_low : U = std.multiply(x_low, y_low)
 		low_high : U = std.multiply(x_low, y_high)
 		high_low : U = std.multiply(x_high, y_low)
 		high_high : U = std.multiply(x_high, y_high)
-		carry_in : U = std.shift_right(low_low, half_runtime)
-		low_high_low : U = std.bitwise_and(low_high, low_mask_runtime)
-		high_low_low : U = std.bitwise_and(high_low, low_mask_runtime)
+		carry_in : U = std.integer.shift_right(low_low, half_runtime)
+		low_high_low : U = std.integer.bitwise_and(low_high, low_mask_runtime)
+		high_low_low : U = std.integer.bitwise_and(high_low, low_mask_runtime)
 		carry_and_low_high : U = std.add(carry_in, low_high_low)
 		middle : U = std.add(carry_and_low_high, high_low_low)
-		middle_up : U = std.shift_left(middle, half_runtime)
-		low_low_low : U = std.bitwise_and(low_low, low_mask_runtime)
-		low : U = std.bitwise_or(middle_up, low_low_low)
-		low_high_high : U = std.shift_right(low_high, half_runtime)
-		high_low_high : U = std.shift_right(high_low, half_runtime)
-		middle_high : U = std.shift_right(middle, half_runtime)
+		middle_up : U = std.integer.shift_left(middle, half_runtime)
+		low_low_low : U = std.integer.bitwise_and(low_low, low_mask_runtime)
+		low : U = std.integer.bitwise_or(middle_up, low_low_low)
+		low_high_high : U = std.integer.shift_right(low_high, half_runtime)
+		high_low_high : U = std.integer.shift_right(high_low, half_runtime)
+		middle_high : U = std.integer.shift_right(middle, half_runtime)
 		high_partial : U = std.add(high_high, low_high_high)
 		high_partial_more : U = std.add(high_partial, high_low_high)
 		high : U = std.add(high_partial_more, middle_high)
 		inexact : std.u1 = std.is_not_equal(low, zero_runtime)
 		inexact_wide : U = std.numbers.widen(inexact)
-		out : U = std.bitwise_or(high, inexact_wide)
+		out : U = std.integer.bitwise_or(high, inexact_wide)
 		_ : _ = std.return(out)
 	}
 
@@ -1131,9 +1455,9 @@ emulated : namespace = {
 		bias_runtime : U = std.comptime_to_runtime(bias)
 		a_normalized : U = significand(F, a)
 		b_normalized : U = significand(F, b)
-		a_sig : U = std.shift_left(a_normalized, guard_runtime)
-		b_up : U = std.shift_left(b_normalized, guard_runtime)
-		b_sig : U = std.shift_left(b_up, one_runtime)
+		a_sig : U = std.integer.shift_left(a_normalized, guard_runtime)
+		b_up : U = std.integer.shift_left(b_normalized, guard_runtime)
+		b_sig : U = std.integer.shift_left(b_up, one_runtime)
 		a_exponent : U = exponent_of(F, a)
 		b_exponent : U = exponent_of(F, b)
 		total : U = std.add(a_exponent, b_exponent)
@@ -1152,10 +1476,10 @@ emulated : namespace = {
 		nan_runtime : U = std.comptime_to_runtime(nan)
 		top : U = top_index(U)
 		top_runtime : U = std.comptime_to_runtime(top)
-		signs : U = std.bitwise_xor(a, b)
+		signs : U = std.integer.bitwise_xor(a, b)
 		sign : U = sign_of(signs)
-		signed_zero : U = std.shift_left(sign, top_runtime)
-		signed_infinity : U = std.bitwise_or(signed_zero, infinity_runtime)
+		signed_zero : U = std.integer.shift_left(sign, top_runtime)
+		signed_infinity : U = std.integer.bitwise_or(signed_zero, infinity_runtime)
 		a_size : U = magnitude(a)
 		b_size : U = magnitude(b)
 		a_nan : std.u1 = std.is_less(infinity_runtime, a_size)
@@ -1213,7 +1537,7 @@ emulated : namespace = {
 			fits : std.u1 = std.is_less_equal(b, doubled)
 			fits_wide : U = std.numbers.widen(fits)
 			all_or_none : U = std.negate(fits_wide)
-			taken : U = std.bitwise_and(b, all_or_none)
+			taken : U = std.integer.bitwise_and(b, all_or_none)
 			reduced : U = std.subtract(doubled, taken)
 			_ : U = std.pointers.store(rest_cell, reduced)
 			quotient : U = std.pointers.load(quotient_cell)
@@ -1230,7 +1554,7 @@ emulated : namespace = {
 		final_quotient : U = std.pointers.load(quotient_cell)
 		inexact : std.u1 = std.is_not_equal(final_rest, zero_runtime)
 		inexact_wide : U = std.numbers.widen(inexact)
-		out : U = std.bitwise_or(final_quotient, inexact_wide)
+		out : U = std.integer.bitwise_or(final_quotient, inexact_wide)
 		_ : _ = std.return(out)
 	}
 
@@ -1244,7 +1568,7 @@ emulated : namespace = {
 		b_sig : U = significand(F, b)
 		smaller : std.u1 = std.is_less(a_normalized, b_sig)
 		smaller_wide : U = std.numbers.widen(smaller)
-		a_sig : U = std.shift_left(a_normalized, smaller_wide)
+		a_sig : U = std.integer.shift_left(a_normalized, smaller_wide)
 		a_exponent : U = exponent_of(F, a)
 		b_exponent : U = exponent_of(F, b)
 		a_adjusted : U = std.subtract(a_exponent, smaller_wide)
@@ -1264,10 +1588,10 @@ emulated : namespace = {
 		nan_runtime : U = std.comptime_to_runtime(nan)
 		top : U = top_index(U)
 		top_runtime : U = std.comptime_to_runtime(top)
-		signs : U = std.bitwise_xor(a, b)
+		signs : U = std.integer.bitwise_xor(a, b)
 		sign : U = sign_of(signs)
-		signed_zero : U = std.shift_left(sign, top_runtime)
-		signed_infinity : U = std.bitwise_or(signed_zero, infinity_runtime)
+		signed_zero : U = std.integer.shift_left(sign, top_runtime)
+		signed_infinity : U = std.integer.bitwise_or(signed_zero, infinity_runtime)
 		a_size : U = magnitude(a)
 		b_size : U = magnitude(b)
 		a_nan : std.u1 = std.is_less(infinity_runtime, a_size)
@@ -1328,7 +1652,7 @@ emulated : namespace = {
 			fits : std.u1 = std.is_less_equal(b_sig, rest)
 			fits_wide : U = std.numbers.widen(fits)
 			all_or_none : U = std.negate(fits_wide)
-			taken : U = std.bitwise_and(b_sig, all_or_none)
+			taken : U = std.integer.bitwise_and(b_sig, all_or_none)
 			reduced : U = std.subtract(rest, taken)
 			doubled : U = std.add(reduced, reduced)
 			_ : U = std.pointers.store(rest_cell, doubled)
@@ -1342,17 +1666,17 @@ emulated : namespace = {
 		last_fits : std.u1 = std.is_less_equal(b_sig, last_rest)
 		last_fits_wide : U = std.numbers.widen(last_fits)
 		last_all_or_none : U = std.negate(last_fits_wide)
-		last_taken : U = std.bitwise_and(b_sig, last_all_or_none)
+		last_taken : U = std.integer.bitwise_and(b_sig, last_all_or_none)
 		final : U = std.subtract(last_rest, last_taken)
 		sign : U = sign_of(a)
 		vanished : std.u1 = std.is_equal(final, zero_runtime)
 		zero_result : block = {
-			signed_zero : U = std.shift_left(sign, top_runtime)
+			signed_zero : U = std.integer.shift_left(sign, top_runtime)
 			_ : _ = std.block_result(signed_zero)
 		}
 		packed_result : block = {
 			d : U = std.subtract(b_exponent, one_runtime)
-			aligned : U = std.shift_left(final, guard_runtime)
+			aligned : U = std.integer.shift_left(final, guard_runtime)
 			packed : U = normalize_round_pack(F, sign, d, aligned)
 			_ : _ = std.block_result(packed)
 		}
@@ -1406,14 +1730,14 @@ emulated : namespace = {
 		unit : std.pointer_sized = 1
 		three : std.pointer_sized = 3
 		// An odd fraction width can leave the top pair 0, so it takes one step more to keep three bits below the result.
-		odd_fraction : std.pointer_sized = std.bitwise_and(fraction_bits, unit)
+		odd_fraction : std.pointer_sized = std.integer.bitwise_and(fraction_bits, unit)
 		above_fraction : std.pointer_sized = std.add(fraction_bits, three)
 		root_steps : std.pointer_sized = std.add(above_fraction, odd_fraction)
-		pairs : std.pointer_sized = std.shift_right(above_fraction, unit)
+		pairs : std.pointer_sized = std.integer.shift_right(above_fraction, unit)
 		window_bits : std.pointer_sized = std.add(pairs, pairs)
 		window_reach : U = resize(window_bits)
 		unit_bits : U = 1
-		window_top : U = std.shift_left(unit_bits, window_reach)
+		window_top : U = std.integer.shift_left(unit_bits, window_reach)
 		window : U = std.subtract(window_top, unit_bits)
 		window_runtime : U = std.comptime_to_runtime(window)
 		two_word : std.pointer_sized = 2
@@ -1436,8 +1760,8 @@ emulated : namespace = {
 		normalized : U = significand(F, x)
 		exponent : U = exponent_of(F, x)
 		scaled : U = std.add(exponent, scale_offset_runtime)
-		odd : U = std.bitwise_and(scaled, one_runtime)
-		sig : U = std.shift_left(normalized, odd)
+		odd : U = std.integer.bitwise_and(scaled, one_runtime)
+		sig : U = std.integer.shift_left(normalized, odd)
 		even_scale : U = std.subtract(scaled, odd)
 		cursor_cell : Cell = std.stack.allocate(U)
 		root_cell : Cell = std.stack.allocate(U)
@@ -1454,20 +1778,20 @@ emulated : namespace = {
 		}
 		step : block = {
 			cursor : U = std.pointers.load(cursor_cell)
-			pair : U = std.shift_right(cursor, pair_index_runtime)
-			moved : U = std.shift_left(cursor, two_runtime)
-			next_cursor : U = std.bitwise_and(moved, window_runtime)
+			pair : U = std.integer.shift_right(cursor, pair_index_runtime)
+			moved : U = std.integer.shift_left(cursor, two_runtime)
+			next_cursor : U = std.integer.bitwise_and(moved, window_runtime)
 			_ : U = std.pointers.store(cursor_cell, next_cursor)
 			rest : U = std.pointers.load(rest_cell)
-			rest_up : U = std.shift_left(rest, two_runtime)
+			rest_up : U = std.integer.shift_left(rest, two_runtime)
 			with_pair : U = std.add(rest_up, pair)
 			root : U = std.pointers.load(root_cell)
-			root_up : U = std.shift_left(root, two_runtime)
+			root_up : U = std.integer.shift_left(root, two_runtime)
 			trial : U = std.add(root_up, one_runtime)
 			fits : std.u1 = std.is_less_equal(trial, with_pair)
 			fits_wide : U = std.numbers.widen(fits)
 			all_or_none : U = std.negate(fits_wide)
-			taken : U = std.bitwise_and(trial, all_or_none)
+			taken : U = std.integer.bitwise_and(trial, all_or_none)
 			next_rest : U = std.subtract(with_pair, taken)
 			_ : U = std.pointers.store(rest_cell, next_rest)
 			root_doubled : U = std.add(root, root)
@@ -1483,8 +1807,8 @@ emulated : namespace = {
 		final_rest : U = std.pointers.load(rest_cell)
 		inexact : std.u1 = std.is_not_equal(final_rest, zero_runtime)
 		inexact_wide : U = std.numbers.widen(inexact)
-		jammed : U = std.bitwise_or(final_root, inexact_wide)
-		half_scale : U = std.shift_right(even_scale, one_runtime)
+		jammed : U = std.integer.bitwise_or(final_root, inexact_wide)
+		half_scale : U = std.integer.shift_right(even_scale, one_runtime)
 		raised : U = std.add(half_scale, raise_runtime)
 		d : U = std.subtract(raised, lower_runtime)
 		out : U = normalize_round_pack(F, zero_runtime, d, jammed)
@@ -1508,7 +1832,7 @@ emulated : namespace = {
 		positive_infinity : std.u1 = std.is_equal(x, infinity_runtime)
 		negative : std.u1 = std.is_less_equal(top_runtime, x)
 		// Later cases win: a negative operand, then a zero, which keeps its sign, and a NaN.
-		quieted : U = std.bitwise_or(x, quiet_runtime)
+		quieted : U = std.integer.bitwise_or(x, quiet_runtime)
 		negative_result : U = select(negative, nan_runtime, x)
 		zero_result : U = select(vanishes, x, negative_result)
 		special_result : U = select(unordered, quieted, zero_result)
@@ -1535,7 +1859,7 @@ emulated : namespace = {
 		either_nan : std.u1 = std.logical_or(a_nan, b_nan)
 		ordered : std.u1 = std.logical_not(either_nan)
 		same : std.u1 = std.is_equal(a, b)
-		either : U = std.bitwise_or(a, b)
+		either : U = std.integer.bitwise_or(a, b)
 		either_size : U = magnitude(either)
 		both_zero : std.u1 = std.is_equal(either_size, zero_runtime)
 		equal : std.u1 = std.logical_or(same, both_zero)
@@ -1555,7 +1879,7 @@ emulated : namespace = {
 		b_sign : U = sign_of(b)
 		signs_differ : std.u1 = std.is_not_equal(a_sign, b_sign)
 		a_negative : std.u1 = std.is_not_equal(a_sign, zero_runtime)
-		either : U = std.bitwise_or(a, b)
+		either : U = std.integer.bitwise_or(a, b)
 		either_size : U = magnitude(either)
 		not_both_zero : std.u1 = std.is_not_equal(either_size, zero_runtime)
 		across : std.u1 = std.logical_and(a_negative, not_both_zero)
@@ -1578,8 +1902,8 @@ emulated : namespace = {
 			out : T = std.reinterpret_bits(sum)
 			_ : _ = std.return(out)
 		}
-		add_symbol : std.c_string = "std.float.add"
-		_ : _ = std.functions.set_symbol_name(add, add_symbol)
+		add_symbol : std.null_terminated_string = "std.float.add"
+		_ : _ = std.symbols.set_symbol_name(add, add_symbol)
 
 		multiply : binary_t = {
 			U : type = unsigned_twin(T)
@@ -1589,8 +1913,8 @@ emulated : namespace = {
 			out : T = std.reinterpret_bits(product)
 			_ : _ = std.return(out)
 		}
-		multiply_symbol : std.c_string = "std.float.multiply"
-		_ : _ = std.functions.set_symbol_name(multiply, multiply_symbol)
+		multiply_symbol : std.null_terminated_string = "std.float.multiply"
+		_ : _ = std.symbols.set_symbol_name(multiply, multiply_symbol)
 
 		divide : binary_t = {
 			U : type = unsigned_twin(T)
@@ -1600,8 +1924,8 @@ emulated : namespace = {
 			out : T = std.reinterpret_bits(quotient)
 			_ : _ = std.return(out)
 		}
-		divide_symbol : std.c_string = "std.float.divide"
-		_ : _ = std.functions.set_symbol_name(divide, divide_symbol)
+		divide_symbol : std.null_terminated_string = "std.float.divide"
+		_ : _ = std.symbols.set_symbol_name(divide, divide_symbol)
 
 		// Truncated toward zero, like C's `fmod` (rule N-Float).
 		remainder : binary_t = {
@@ -1612,8 +1936,8 @@ emulated : namespace = {
 			out : T = std.reinterpret_bits(rest)
 			_ : _ = std.return(out)
 		}
-		remainder_symbol : std.c_string = "std.float.remainder"
-		_ : _ = std.functions.set_symbol_name(remainder, remainder_symbol)
+		remainder_symbol : std.null_terminated_string = "std.float.remainder"
+		_ : _ = std.symbols.set_symbol_name(remainder, remainder_symbol)
 
 		is_equal : compare_t = {
 			U : type = unsigned_twin(T)
@@ -1622,8 +1946,8 @@ emulated : namespace = {
 			out : std.u1 = is_equal_bits(T, a_bits, b_bits)
 			_ : _ = std.return(out)
 		}
-		is_equal_symbol : std.c_string = "std.float.is_equal"
-		_ : _ = std.functions.set_symbol_name(is_equal, is_equal_symbol)
+		is_equal_symbol : std.null_terminated_string = "std.float.is_equal"
+		_ : _ = std.symbols.set_symbol_name(is_equal, is_equal_symbol)
 
 		is_less : compare_t = {
 			U : type = unsigned_twin(T)
@@ -1632,8 +1956,8 @@ emulated : namespace = {
 			out : std.u1 = is_less_bits(T, a_bits, b_bits)
 			_ : _ = std.return(out)
 		}
-		is_less_symbol : std.c_string = "std.float.is_less"
-		_ : _ = std.functions.set_symbol_name(is_less, is_less_symbol)
+		is_less_symbol : std.null_terminated_string = "std.float.is_less"
+		_ : _ = std.symbols.set_symbol_name(is_less, is_less_symbol)
 
 		// A flip of the sign bit, which is exact for zeros and NaNs too.
 		negate : unary_t = {
@@ -1641,12 +1965,12 @@ emulated : namespace = {
 			top : U = top_bit(U)
 			top_runtime : U = std.comptime_to_runtime(top)
 			pattern : U = std.reinterpret_bits(v)
-			flipped : U = std.bitwise_xor(pattern, top_runtime)
+			flipped : U = std.integer.bitwise_xor(pattern, top_runtime)
 			out : T = std.reinterpret_bits(flipped)
 			_ : _ = std.return(out)
 		}
-		negate_symbol : std.c_string = "std.float.negate"
-		_ : _ = std.functions.set_symbol_name(negate, negate_symbol)
+		negate_symbol : std.null_terminated_string = "std.float.negate"
+		_ : _ = std.symbols.set_symbol_name(negate, negate_symbol)
 
 		// `a + -b`, which IEEE 754 defines subtraction to be.
 		subtract : binary_t = {
@@ -1654,8 +1978,8 @@ emulated : namespace = {
 			out : T = std.add(a, negated)
 			_ : _ = std.return(out)
 		}
-		subtract_symbol : std.c_string = "std.float.subtract"
-		_ : _ = std.functions.set_symbol_name(subtract, subtract_symbol)
+		subtract_symbol : std.null_terminated_string = "std.float.subtract"
+		_ : _ = std.symbols.set_symbol_name(subtract, subtract_symbol)
 
 		// A NaN operand makes it 1 (rule N-Float).
 		is_not_equal : compare_t = {
@@ -1663,15 +1987,15 @@ emulated : namespace = {
 			out : std.u1 = std.logical_not(equal)
 			_ : _ = std.return(out)
 		}
-		is_not_equal_symbol : std.c_string = "std.float.is_not_equal"
-		_ : _ = std.functions.set_symbol_name(is_not_equal, is_not_equal_symbol)
+		is_not_equal_symbol : std.null_terminated_string = "std.float.is_not_equal"
+		_ : _ = std.symbols.set_symbol_name(is_not_equal, is_not_equal_symbol)
 
 		is_greater : compare_t = {
 			out : std.u1 = std.is_less(b, a)
 			_ : _ = std.return(out)
 		}
-		is_greater_symbol : std.c_string = "std.float.is_greater"
-		_ : _ = std.functions.set_symbol_name(is_greater, is_greater_symbol)
+		is_greater_symbol : std.null_terminated_string = "std.float.is_greater"
+		_ : _ = std.symbols.set_symbol_name(is_greater, is_greater_symbol)
 
 		// Less or equal, not "not greater": a NaN operand is neither (rule N-Float).
 		is_less_equal : compare_t = {
@@ -1680,18 +2004,18 @@ emulated : namespace = {
 			out : std.u1 = std.logical_or(less, equal)
 			_ : _ = std.return(out)
 		}
-		is_less_equal_symbol : std.c_string = "std.float.is_less_equal"
-		_ : _ = std.functions.set_symbol_name(is_less_equal, is_less_equal_symbol)
+		is_less_equal_symbol : std.null_terminated_string = "std.float.is_less_equal"
+		_ : _ = std.symbols.set_symbol_name(is_less_equal, is_less_equal_symbol)
 
 		is_greater_equal : compare_t = {
 			out : std.u1 = std.is_less_equal(b, a)
 			_ : _ = std.return(out)
 		}
-		is_greater_equal_symbol : std.c_string = "std.float.is_greater_equal"
-		_ : _ = std.functions.set_symbol_name(is_greater_equal, is_greater_equal_symbol)
+		is_greater_equal_symbol : std.null_terminated_string = "std.float.is_greater_equal"
+		_ : _ = std.symbols.set_symbol_name(is_greater_equal, is_greater_equal_symbol)
 
 		// The larger operand, or NaN when either is: "pick `b` when `a < b` or `b` is NaN" gives that for either position (rule N-Float).
-		max : binary_t = {
+		maximum : binary_t = {
 			b_larger : std.u1 = std.is_less(a, b)
 			b_unordered : std.u1 = std.is_not_a_number(b)
 			pick_b : std.u1 = std.logical_or(b_larger, b_unordered)
@@ -1700,10 +2024,10 @@ emulated : namespace = {
 			out : T = std.if(pick_b, take_b, take_a)
 			_ : _ = std.return(out)
 		}
-		max_symbol : std.c_string = "std.float.max"
-		_ : _ = std.functions.set_symbol_name(max, max_symbol)
+		maximum_symbol : std.null_terminated_string = "std.float.maximum"
+		_ : _ = std.symbols.set_symbol_name(maximum, maximum_symbol)
 
-		min : binary_t = {
+		minimum : binary_t = {
 			b_smaller : std.u1 = std.is_less(b, a)
 			b_unordered : std.u1 = std.is_not_a_number(b)
 			pick_b : std.u1 = std.logical_or(b_smaller, b_unordered)
@@ -1712,8 +2036,8 @@ emulated : namespace = {
 			out : T = std.if(pick_b, take_b, take_a)
 			_ : _ = std.return(out)
 		}
-		min_symbol : std.c_string = "std.float.min"
-		_ : _ = std.functions.set_symbol_name(min, min_symbol)
+		minimum_symbol : std.null_terminated_string = "std.float.minimum"
+		_ : _ = std.symbols.set_symbol_name(minimum, minimum_symbol)
 
 		// `-0.0` and NaN are not negative.
 		is_negative : test_t = {
@@ -1722,8 +2046,8 @@ emulated : namespace = {
 			out : std.u1 = std.is_less(v, zero_runtime)
 			_ : _ = std.return(out)
 		}
-		is_negative_symbol : std.c_string = "std.float.is_negative"
-		_ : _ = std.functions.set_symbol_name(is_negative, is_negative_symbol)
+		is_negative_symbol : std.null_terminated_string = "std.float.is_negative"
+		_ : _ = std.symbols.set_symbol_name(is_negative, is_negative_symbol)
 
 		is_positive : test_t = {
 			zero : T = 0.0
@@ -1731,8 +2055,258 @@ emulated : namespace = {
 			out : std.u1 = std.is_less(zero_runtime, v)
 			_ : _ = std.return(out)
 		}
-		is_positive_symbol : std.c_string = "std.float.is_positive"
-		_ : _ = std.functions.set_symbol_name(is_positive, is_positive_symbol)
+		is_positive_symbol : std.null_terminated_string = "std.float.is_positive"
+		_ : _ = std.symbols.set_symbol_name(is_positive, is_positive_symbol)
+
+		// Clears the sign bit of `v` across `f16`, `bf16`, `f32`, and `f64`.
+		abs : unary_t = {
+			U : type = unsigned_twin(T)
+			sign_mask : U = top_bit(U)
+			mag_mask : U = std.integer.bitwise_not(sign_mask)
+			mag_mask_rt : U = std.comptime_to_runtime(mag_mask)
+			bits : U = std.reinterpret_bits(v)
+			cleared : U = std.integer.bitwise_and(bits, mag_mask_rt)
+			out : T = std.reinterpret_bits(cleared)
+			_ : _ = std.return(out)
+		}
+		abs_symbol : std.null_terminated_string = "std.float.abs"
+		_ : _ = std.symbols.set_symbol_name(abs, abs_symbol)
+
+		// Magnitude of `a` with sign bit of `b` across `f16`, `bf16`, `f32`, and `f64`.
+		copysign : binary_t = {
+			U : type = unsigned_twin(T)
+			sign_mask : U = top_bit(U)
+			mag_mask : U = std.integer.bitwise_not(sign_mask)
+			sign_mask_rt : U = std.comptime_to_runtime(sign_mask)
+			mag_mask_rt : U = std.comptime_to_runtime(mag_mask)
+			a_bits : U = std.reinterpret_bits(a)
+			b_bits : U = std.reinterpret_bits(b)
+			mag : U = std.integer.bitwise_and(a_bits, mag_mask_rt)
+			sgn : U = std.integer.bitwise_and(b_bits, sign_mask_rt)
+			combined : U = std.integer.bitwise_or(mag, sgn)
+			out : T = std.reinterpret_bits(combined)
+			_ : _ = std.return(out)
+		}
+		copysign_symbol : std.null_terminated_string = "std.float.copysign"
+		_ : _ = std.symbols.set_symbol_name(copysign, copysign_symbol)
+
+		// Shared IEEE 754 bit-level rounding helper (`mode`: 0=trunc, 1=floor, 2=ceil, 3=round).
+		round_mode_t : type = std.types.distinct_copy(std.u8)
+		_ : type = std.types.always_comptime(round_mode_t)
+		round_bits : (T: deduced type, mode: round_mode_t, v: T) -> T = {
+			U : type = unsigned_twin(T)
+			m0 : round_mode_t = 0
+			m1 : round_mode_t = 1
+			m2 : round_mode_t = 2
+			is_trunc : std.u1 = std.integer.is_equal(mode, m0)
+			is_floor : std.u1 = std.integer.is_equal(mode, m1)
+			is_ceil : std.u1 = std.integer.is_equal(mode, m2)
+			zero_u : U = 0
+			one_u : U = 1
+			zero_rt : U = std.comptime_to_runtime(zero_u)
+			one_rt : U = std.comptime_to_runtime(one_u)
+			sign_mask : U = top_bit(U)
+			mag_mask : U = std.integer.bitwise_not(sign_mask)
+			sign_mask_rt : U = std.comptime_to_runtime(sign_mask)
+			mag_mask_rt : U = std.comptime_to_runtime(mag_mask)
+			exp_w : std.pointer_sized = exponent_width(T)
+			mant_w : std.pointer_sized = fraction_width(T)
+			bias_w : std.pointer_sized = bias_of(T)
+			one_w : std.pointer_sized = 1
+			bias_m1_w : std.pointer_sized = std.integer.subtract(bias_w, one_w)
+			int_cut_w : std.pointer_sized = std.integer.add(bias_w, mant_w)
+			exp_shift_u : U = resize(mant_w)
+			exp_bits_u : U = resize(exp_w)
+			exp_reach_u : U = std.integer.shift_left(one_u, exp_bits_u)
+			exp_mask_u : U = std.integer.subtract(exp_reach_u, one_u)
+			bias_u : U = resize(bias_w)
+			bias_m1_u : U = resize(bias_m1_w)
+			int_cut_u : U = resize(int_cut_w)
+			one_float_u : U = std.integer.shift_left(bias_u, exp_shift_u)
+			exp_shift_rt : U = std.comptime_to_runtime(exp_shift_u)
+			exp_mask_rt : U = std.comptime_to_runtime(exp_mask_u)
+			bias_rt : U = std.comptime_to_runtime(bias_u)
+			bias_m1_rt : U = std.comptime_to_runtime(bias_m1_u)
+			int_cut_rt : U = std.comptime_to_runtime(int_cut_u)
+			one_float_rt : U = std.comptime_to_runtime(one_float_u)
+			bits : U = std.reinterpret_bits(v)
+			sign_bit : U = std.integer.bitwise_and(bits, sign_mask_rt)
+			abs_bits : U = std.integer.bitwise_and(bits, mag_mask_rt)
+			shifted_exp : U = std.integer.shift_right(abs_bits, exp_shift_rt)
+			raw_exp : U = std.integer.bitwise_and(shifted_exp, exp_mask_rt)
+			is_special : std.u1 = std.integer.is_equal(raw_exp, exp_mask_rt)
+			already_int : std.u1 = std.integer.is_greater_equal(raw_exp, int_cut_rt)
+			keep_unchanged : std.u1 = std.logical_or(is_special, already_int)
+			keep_b : block = { _ : _ = std.block_result(bits) ; }
+			work_b : block = {
+				is_small : std.u1 = std.integer.is_less(raw_exp, bias_rt)
+				small_b : block = {
+					is_z : std.u1 = std.integer.is_equal(abs_bits, zero_rt)
+					z_b : block = { _ : _ = std.block_result(sign_bit) ; }
+					nz_b : block = {
+						is_neg : std.u1 = std.integer.is_not_equal(sign_bit, zero_rt)
+						signed_one : U = std.integer.bitwise_or(sign_bit, one_float_rt)
+						b_tr : block = { _ : _ = std.block_result(sign_bit) ; }
+						b_fl : block = { r : U = select(is_neg, signed_one, sign_bit) ; _ : _ = std.block_result(r) ; }
+						b_ce : block = { r : U = select(is_neg, sign_bit, one_float_rt) ; _ : _ = std.block_result(r) ; }
+						b_rn : block = {
+							ge_half : std.u1 = std.integer.is_equal(raw_exp, bias_m1_rt)
+							r : U = select(ge_half, signed_one, sign_bit)
+							_ : _ = std.block_result(r)
+						}
+						not_fl : block = {
+							r2 : U = std.if(is_ceil, b_ce, b_rn)
+							_ : _ = std.block_result(r2)
+						}
+						not_tr : block = {
+							r1 : U = std.if(is_floor, b_fl, not_fl)
+							_ : _ = std.block_result(r1)
+						}
+						r0 : U = std.if(is_trunc, b_tr, not_tr)
+						_ : _ = std.block_result(r0)
+					}
+					rs : U = std.if(is_z, z_b, nz_b)
+					_ : _ = std.block_result(rs)
+				}
+				frac_b : block = {
+					unbiased : U = std.integer.subtract(raw_exp, bias_rt)
+					frac_bits : U = std.integer.subtract(exp_shift_rt, unbiased)
+					one_ulp : U = std.integer.shift_left(one_rt, frac_bits)
+					frac_mask : U = std.integer.subtract(one_ulp, one_rt)
+					frac : U = std.integer.bitwise_and(bits, frac_mask)
+					keep_mask : U = std.integer.bitwise_not(frac_mask)
+					truncated : U = std.integer.bitwise_and(bits, keep_mask)
+					bumped : U = std.integer.add(truncated, one_ulp)
+					is_neg : std.u1 = std.integer.is_not_equal(sign_bit, zero_rt)
+					is_pos : std.u1 = std.logical_not(is_neg)
+					has_frac : std.u1 = std.integer.is_not_equal(frac, zero_rt)
+					b_tr : block = { _ : _ = std.block_result(truncated) ; }
+					b_fl : block = {
+						bump : std.u1 = std.logical_and(is_neg, has_frac)
+						r : U = select(bump, bumped, truncated)
+						_ : _ = std.block_result(r)
+					}
+					b_ce : block = {
+						bump : std.u1 = std.logical_and(is_pos, has_frac)
+						r : U = select(bump, bumped, truncated)
+						_ : _ = std.block_result(r)
+					}
+					b_rn : block = {
+						half_bit : U = std.integer.shift_right(one_ulp, one_rt)
+						half_set : U = std.integer.bitwise_and(frac, half_bit)
+						bump : std.u1 = std.integer.is_not_equal(half_set, zero_rt)
+						r : U = select(bump, bumped, truncated)
+						_ : _ = std.block_result(r)
+					}
+					not_fl : block = {
+						r2 : U = std.if(is_ceil, b_ce, b_rn)
+						_ : _ = std.block_result(r2)
+					}
+					not_tr : block = {
+						r1 : U = std.if(is_floor, b_fl, not_fl)
+						_ : _ = std.block_result(r1)
+					}
+					r0 : U = std.if(is_trunc, b_tr, not_tr)
+					_ : _ = std.block_result(r0)
+				}
+				rw : U = std.if(is_small, small_b, frac_b)
+				_ : _ = std.block_result(rw)
+			}
+			ans_u : U = std.if(keep_unchanged, keep_b, work_b)
+			out : T = std.reinterpret_bits(ans_u)
+			_ : _ = std.return(out)
+		}
+
+		trunc : unary_t = { m : round_mode_t = 0 ; out : T = round_bits(m, v) ; _ : _ = std.return(out) ; }
+		trunc_symbol : std.null_terminated_string = "std.float.trunc"
+		_ : _ = std.symbols.set_symbol_name(trunc, trunc_symbol)
+
+		floor : unary_t = { m : round_mode_t = 1 ; out : T = round_bits(m, v) ; _ : _ = std.return(out) ; }
+		floor_symbol : std.null_terminated_string = "std.float.floor"
+		_ : _ = std.symbols.set_symbol_name(floor, floor_symbol)
+
+		ceil : unary_t = { m : round_mode_t = 2 ; out : T = round_bits(m, v) ; _ : _ = std.return(out) ; }
+		ceil_symbol : std.null_terminated_string = "std.float.ceil"
+		_ : _ = std.symbols.set_symbol_name(ceil, ceil_symbol)
+
+		round : unary_t = { m : round_mode_t = 3 ; out : T = round_bits(m, v) ; _ : _ = std.return(out) ; }
+		round_symbol : std.null_terminated_string = "std.float.round"
+		_ : _ = std.symbols.set_symbol_name(round, round_symbol)
+
+		// Single-rounding `a * b + c` via Dekker exact 2-product + Knuth TwoSum (`f16`, `bf16`, `f32`, `f64`).
+		fused_multiply_add : (T: deduced type, a: T, b: T, c: T) -> T = {
+			zero_f : T = 0.0
+			zero_rt : T = std.comptime_to_runtime(zero_f)
+			prod : T = std.float.multiply(a, b)
+			a_nan : std.u1 = std.is_not_a_number(a)
+			b_nan : std.u1 = std.is_not_a_number(b)
+			c_nan : std.u1 = std.is_not_a_number(c)
+			p_inf : std.u1 = std.is_infinite(prod)
+			c_inf : std.u1 = std.is_infinite(c)
+			p_zero : std.u1 = std.float.is_equal(prod, zero_rt)
+			c_zero : std.u1 = std.float.is_equal(c, zero_rt)
+			s0 : std.u1 = std.logical_or(a_nan, b_nan)
+			s1 : std.u1 = std.logical_or(s0, c_nan)
+			s2 : std.u1 = std.logical_or(s1, p_inf)
+			s3 : std.u1 = std.logical_or(s2, c_inf)
+			s4 : std.u1 = std.logical_or(s3, p_zero)
+			trivial : std.u1 = std.logical_or(s4, c_zero)
+			fast_b : block = {
+				r : T = std.float.add(prod, c)
+				_ : _ = std.block_result(r)
+			}
+			exact_b : block = {
+				mant_w : std.pointer_sized = fraction_width(T)
+				one_w : std.pointer_sized = 1
+				two_w : std.pointer_sized = 2
+				s_num : std.pointer_sized = std.integer.add(mant_w, two_w)
+				s_shift : std.pointer_sized = std.integer.divide(s_num, two_w)
+				split_p2 : std.pointer_sized = std.integer.shift_left(one_w, s_shift)
+				split_int : std.pointer_sized = std.integer.add(split_p2, one_w)
+				split_f : T = std.numbers.float_convert(split_int)
+				split_rt : T = std.comptime_to_runtime(split_f)
+				a_tmp : T = std.float.multiply(split_rt, a)
+				a_diff : T = std.float.subtract(a_tmp, a)
+				a_hi : T = std.float.subtract(a_tmp, a_diff)
+				a_lo : T = std.float.subtract(a, a_hi)
+				b_tmp : T = std.float.multiply(split_rt, b)
+				b_diff : T = std.float.subtract(b_tmp, b)
+				b_hi : T = std.float.subtract(b_tmp, b_diff)
+				b_lo : T = std.float.subtract(b, b_hi)
+				a_hi_nan : std.u1 = std.is_not_a_number(a_hi)
+				b_hi_nan : std.u1 = std.is_not_a_number(b_hi)
+				split_ovf : std.u1 = std.logical_or(a_hi_nan, b_hi_nan)
+				ovf_b : block = {
+					r : T = std.float.add(prod, c)
+					_ : _ = std.block_result(r)
+				}
+				dekker_b : block = {
+					hh : T = std.float.multiply(a_hi, b_hi)
+					t0 : T = std.float.subtract(hh, prod)
+					hl : T = std.float.multiply(a_hi, b_lo)
+					t1 : T = std.float.add(t0, hl)
+					lh : T = std.float.multiply(a_lo, b_hi)
+					t2 : T = std.float.add(t1, lh)
+					ll : T = std.float.multiply(a_lo, b_lo)
+					p_lo : T = std.float.add(t2, ll)
+					s_hi : T = std.float.add(prod, c)
+					v_term : T = std.float.subtract(s_hi, prod)
+					s_hi_mv : T = std.float.subtract(s_hi, v_term)
+					err_p : T = std.float.subtract(prod, s_hi_mv)
+					err_c : T = std.float.subtract(c, v_term)
+					s_lo : T = std.float.add(err_p, err_c)
+					total_lo : T = std.float.add(p_lo, s_lo)
+					r : T = std.float.add(s_hi, total_lo)
+					_ : _ = std.block_result(r)
+				}
+				ans : T = std.if(split_ovf, ovf_b, dekker_b)
+				_ : _ = std.block_result(ans)
+			}
+			out : T = std.if(trivial, fast_b, exact_b)
+			_ : _ = std.return(out)
+		}
+		fused_multiply_add_symbol : std.null_terminated_string = "std.float.fused_multiply_add"
+		_ : _ = std.symbols.set_symbol_name(fused_multiply_add, fused_multiply_add_symbol)
 	}
 
 	// Digit by digit, so correctly rounded (rule N-Float).
@@ -1743,8 +2317,8 @@ emulated : namespace = {
 		out : T = std.reinterpret_bits(root)
 		_ : _ = std.return(out)
 	}
-	square_root_symbol : std.c_string = "std.square_root"
-	_ : _ = std.functions.set_symbol_name(square_root, square_root_symbol)
+	square_root_symbol : std.null_terminated_string = "std.square_root"
+	_ : _ = std.symbols.set_symbol_name(square_root, square_root_symbol)
 
 	convert_floats_t : type = (Uout: deduced type, Uin: deduced type, Fout: type, Fin: type, x: Uin) -> Uout
 
@@ -1770,7 +2344,7 @@ emulated : namespace = {
 			out_bias_below : Uout = resize(out_bias_below_word)
 			out_bias_below_runtime : Uout = std.comptime_to_runtime(out_bias_below)
 			wide_sig : Uout = resize(sig)
-			out_sig : Uout = std.shift_left(wide_sig, gap_runtime)
+			out_sig : Uout = std.integer.shift_left(wide_sig, gap_runtime)
 			wide_scale : Uout = resize(scale)
 			rebiased : Uout = std.add(wide_scale, out_bias_below_runtime)
 			d : Uout = std.subtract(rebiased, in_bias_runtime)
@@ -1810,13 +2384,13 @@ emulated : namespace = {
 		out_top_runtime : Uout = std.comptime_to_runtime(out_top)
 		in_sign : Uin = sign_of(x)
 		sign : Uout = resize(in_sign)
-		signed_zero : Uout = std.shift_left(sign, out_top_runtime)
+		signed_zero : Uout = std.integer.shift_left(sign, out_top_runtime)
 		size : Uin = magnitude(x)
 		unordered : std.u1 = std.is_less(in_infinity_runtime, size)
 		infinite : std.u1 = std.is_equal(size, in_infinity_runtime)
 		vanishes : std.u1 = std.is_equal(size, zero_runtime)
-		signed_nan : Uout = std.bitwise_or(signed_zero, out_nan_runtime)
-		signed_infinity : Uout = std.bitwise_or(signed_zero, out_infinity_runtime)
+		signed_nan : Uout = std.integer.bitwise_or(signed_zero, out_nan_runtime)
+		signed_infinity : Uout = std.integer.bitwise_or(signed_zero, out_infinity_runtime)
 		extreme_result : Uout = select(infinite, signed_infinity, signed_zero)
 		special_result : Uout = select(unordered, signed_nan, extreme_result)
 		extreme : std.u1 = std.logical_or(infinite, vanishes)
@@ -1839,7 +2413,7 @@ emulated : namespace = {
 		unit : std.pointer_sized = 1
 		two : std.pointer_sized = 2
 		zeros : Uin = leading_zeros(x)
-		top : Uin = std.shift_left(x, zeros)
+		top : Uin = std.integer.shift_left(x, zeros)
 		narrowing : std.u1 = std.is_less_equal(out_bits, in_bits)
 		narrowed : block = {
 			gap_word : std.pointer_sized = std.subtract(in_bits, out_bits)
@@ -1856,7 +2430,7 @@ emulated : namespace = {
 			gap : Uout = resize(gap_below)
 			gap_runtime : Uout = std.comptime_to_runtime(gap)
 			wide : Uout = resize(top)
-			moved : Uout = std.shift_left(wide, gap_runtime)
+			moved : Uout = std.integer.shift_left(wide, gap_runtime)
 			_ : _ = std.block_result(moved)
 		}
 		sig : Uout = std.if(narrowing, narrowed, widened)
@@ -1886,12 +2460,12 @@ emulated : namespace = {
 		fraction_bits_runtime : Uin = std.comptime_to_runtime(fraction_bits)
 		field : Uin = field_of(Fin, x)
 		unbiased : Uin = std.subtract(field, bias_runtime)
-		bare : Uin = std.bitwise_and(x, fraction_bits_runtime)
-		sig : Uin = std.bitwise_or(bare, implicit_runtime)
+		bare : Uin = std.integer.bitwise_and(x, fraction_bits_runtime)
+		sig : Uin = std.integer.bitwise_or(bare, implicit_runtime)
 		within_fraction : std.u1 = std.is_less_equal(unbiased, fraction_runtime)
 		lowered : block = {
 			distance : Uin = std.subtract(fraction_runtime, unbiased)
-			shifted : Uin = std.shift_right(sig, distance)
+			shifted : Uin = std.integer.shift_right(sig, distance)
 			kept : Uout = resize(shifted)
 			_ : _ = std.block_result(kept)
 		}
@@ -1899,7 +2473,7 @@ emulated : namespace = {
 			wide : Uout = resize(sig)
 			in_distance : Uin = std.subtract(unbiased, fraction_runtime)
 			distance : Uout = resize(in_distance)
-			moved : Uout = std.shift_left(wide, distance)
+			moved : Uout = std.integer.shift_left(wide, distance)
 			_ : _ = std.block_result(moved)
 		}
 		out : Uout = std.if(within_fraction, lowered, raised)
@@ -1971,8 +2545,8 @@ emulated : namespace = {
 			out : Tout = std.if(between_floats, floats, to_number)
 			_ : _ = std.return(out)
 		}
-		float_convert_symbol : std.c_string = "std.numbers.float_convert"
-		_ : _ = std.functions.set_symbol_name(float_convert, float_convert_symbol)
+		float_convert_symbol : std.null_terminated_string = "std.numbers.float_convert"
+		_ : _ = std.symbols.set_symbol_name(float_convert, float_convert_symbol)
 	}
 
 	// Whether an operation would leave its type's range (rule N-Overflow), each answered from the wrapped result of the operation itself.
@@ -1982,9 +2556,9 @@ emulated : namespace = {
 			sum : T = std.add(a, b)
 			is_signed : std.u1 = std.numbers.is_signed(T)
 			signed : block = {
-				a_changed : T = std.bitwise_xor(a, sum)
-				b_changed : T = std.bitwise_xor(b, sum)
-				both_changed : T = std.bitwise_and(a_changed, b_changed)
+				a_changed : T = std.integer.bitwise_xor(a, sum)
+				b_changed : T = std.integer.bitwise_xor(b, sum)
+				both_changed : T = std.integer.bitwise_and(a_changed, b_changed)
 				flipped : std.u1 = std.is_negative(both_changed)
 				_ : _ = std.block_result(flipped)
 			}
@@ -1995,17 +2569,17 @@ emulated : namespace = {
 			out : std.u1 = std.if(is_signed, signed, unsigned)
 			_ : _ = std.return(out)
 		}
-		add_symbol : std.c_string = "std.would_overflow.add"
-		_ : _ = std.functions.set_symbol_name(add, add_symbol)
+		add_symbol : std.null_terminated_string = "std.would_overflow.add"
+		_ : _ = std.symbols.set_symbol_name(add, add_symbol)
 
 		// Unsigned: `b` exceeds `a`; signed: the operands differ in sign and the difference lost `a`'s.
 		subtract : compare_t = {
 			difference : T = std.subtract(a, b)
 			is_signed : std.u1 = std.numbers.is_signed(T)
 			signed : block = {
-				operands_differ : T = std.bitwise_xor(a, b)
-				a_changed : T = std.bitwise_xor(a, difference)
-				both : T = std.bitwise_and(operands_differ, a_changed)
+				operands_differ : T = std.integer.bitwise_xor(a, b)
+				a_changed : T = std.integer.bitwise_xor(a, difference)
+				both : T = std.integer.bitwise_and(operands_differ, a_changed)
 				flipped : std.u1 = std.is_negative(both)
 				_ : _ = std.block_result(flipped)
 			}
@@ -2016,8 +2590,8 @@ emulated : namespace = {
 			out : std.u1 = std.if(is_signed, signed, unsigned)
 			_ : _ = std.return(out)
 		}
-		subtract_symbol : std.c_string = "std.would_overflow.subtract"
-		_ : _ = std.functions.set_symbol_name(subtract, subtract_symbol)
+		subtract_symbol : std.null_terminated_string = "std.would_overflow.subtract"
+		_ : _ = std.symbols.set_symbol_name(subtract, subtract_symbol)
 
 		// A nonzero `a` that does not divide the wrapped product back to `b`; on a signed type also -1 times the most negative value, whose quotient wraps back to `b`.
 		multiply : compare_t = {
@@ -2053,8 +2627,8 @@ emulated : namespace = {
 			out : std.u1 = std.if(nonzero, checked, fits)
 			_ : _ = std.return(out)
 		}
-		multiply_symbol : std.c_string = "std.would_overflow.multiply"
-		_ : _ = std.functions.set_symbol_name(multiply, multiply_symbol)
+		multiply_symbol : std.null_terminated_string = "std.would_overflow.multiply"
+		_ : _ = std.symbols.set_symbol_name(multiply, multiply_symbol)
 
 		divide : compare_t = {
 			zero : T = 0
@@ -2077,8 +2651,8 @@ emulated : namespace = {
 			out : std.u1 = std.if(is_signed, signed, unsigned)
 			_ : _ = std.return(out)
 		}
-		divide_symbol : std.c_string = "std.would_overflow.divide"
-		_ : _ = std.functions.set_symbol_name(divide, divide_symbol)
+		divide_symbol : std.null_terminated_string = "std.would_overflow.divide"
+		_ : _ = std.symbols.set_symbol_name(divide, divide_symbol)
 
 		// Only a zero divisor: the most negative value over -1 leaves remainder 0, which fits (rule N-Wrap).
 		remainder : compare_t = {
@@ -2087,8 +2661,8 @@ emulated : namespace = {
 			out : std.u1 = std.is_equal(b, zero_runtime)
 			_ : _ = std.return(out)
 		}
-		remainder_symbol : std.c_string = "std.would_overflow.remainder"
-		_ : _ = std.functions.set_symbol_name(remainder, remainder_symbol)
+		remainder_symbol : std.null_terminated_string = "std.would_overflow.remainder"
+		_ : _ = std.symbols.set_symbol_name(remainder, remainder_symbol)
 
 		// A shift by a negative amount or by at least the width, or one that does not shift back to `a`.
 		shift_left : compare_t = {
@@ -2101,16 +2675,16 @@ emulated : namespace = {
 			undefined : std.u1 = std.logical_or(too_far, backwards)
 			refuse : block = { _ : _ = std.block_result(undefined) ; }
 			shift : block = {
-				shifted : T = std.shift_left(a, b)
-				restored : T = std.shift_right(shifted, b)
+				shifted : T = std.integer.shift_left(a, b)
+				restored : T = std.integer.shift_right(shifted, b)
 				lost : std.u1 = std.is_not_equal(restored, a)
 				_ : _ = std.block_result(lost)
 			}
 			out : std.u1 = std.if(undefined, refuse, shift)
 			_ : _ = std.return(out)
 		}
-		shift_left_symbol : std.c_string = "std.would_overflow.shift_left"
-		_ : _ = std.functions.set_symbol_name(shift_left, shift_left_symbol)
+		shift_left_symbol : std.null_terminated_string = "std.would_overflow.shift_left"
+		_ : _ = std.symbols.set_symbol_name(shift_left, shift_left_symbol)
 
 		// Signed: `v` is the most negative value; unsigned: `v` is not zero.
 		negate : test_t = {
@@ -2130,8 +2704,8 @@ emulated : namespace = {
 			out : std.u1 = std.if(is_signed, signed, unsigned)
 			_ : _ = std.return(out)
 		}
-		negate_symbol : std.c_string = "std.would_overflow.negate"
-		_ : _ = std.functions.set_symbol_name(negate, negate_symbol)
+		negate_symbol : std.null_terminated_string = "std.would_overflow.negate"
+		_ : _ = std.symbols.set_symbol_name(negate, negate_symbol)
 
 		// The kept bits do not widen back to `v`, or they changed its sign, as truncating to a type of the other signedness can (rule N-Convert).
 		truncate : (Tout: deduced type, Tin: deduced type, v: Tin) -> std.u1 = {
@@ -2144,8 +2718,8 @@ emulated : namespace = {
 			out : std.u1 = std.logical_or(changed, sign_flipped)
 			_ : _ = std.return(out)
 		}
-		truncate_symbol : std.c_string = "std.would_overflow.truncate"
-		_ : _ = std.functions.set_symbol_name(truncate, truncate_symbol)
+		truncate_symbol : std.null_terminated_string = "std.would_overflow.truncate"
+		_ : _ = std.symbols.set_symbol_name(truncate, truncate_symbol)
 	}
 
 	// Selection over a conditional jump (rules B-If, B-Label).
@@ -2154,9 +2728,9 @@ emulated : namespace = {
 	if : (Tret: deduced type, condition: std.u1, then: block, else: block) -> Tret = {
 		yields_nothing : std.u1 = std.types.is_same_type(Tret, void)
 		effects : block = {
-			_ : std.byte_pointer = std.jump_to_if(condition, take_then)
+			_ : void = std.jump_to_if(condition, take_then)
 			_ : void = std.run_block(else)
-			_ : std.byte_pointer = std.jump_to(done)
+			_ : void = std.jump_to(done)
 			take_then : std.label = std.place_label()
 			_ : void = std.run_block(then)
 			done : std.label = std.place_label()
@@ -2172,15 +2746,15 @@ emulated : namespace = {
 			alignment_runtime : std.pointer_sized = std.comptime_to_runtime(alignment)
 			raw : std.byte_pointer = std.stack.push(size_runtime, alignment_runtime)
 			release : block = {
-				_ : std.byte_pointer = std.stack.pop(size_runtime)
+				_ : void = std.stack.restore(raw)
 				_ : _ = std.block_result(std.nothing)
 			}
 			_ : void = std.defer(release)
 			cell : Cell = std.reinterpret_bits(raw)
-			_ : std.byte_pointer = std.jump_to_if(condition, take_then)
+			_ : void = std.jump_to_if(condition, take_then)
 			otherwise : Tret = std.run_block(else)
 			_ : Tret = std.pointers.store(cell, otherwise)
-			_ : std.byte_pointer = std.jump_to(done)
+			_ : void = std.jump_to(done)
 			take_then : std.label = std.place_label()
 			chosen : Tret = std.run_block(then)
 			_ : Tret = std.pointers.store(cell, chosen)
@@ -2191,8 +2765,8 @@ emulated : namespace = {
 		out : Tret = std.if(yields_nothing, effects, value)
 		_ : _ = std.return(out)
 	}
-	if_symbol : std.c_string = "std.if"
-	_ : _ = std.functions.set_symbol_name(if, if_symbol)
+	if_symbol : std.null_terminated_string = "std.if"
+	_ : _ = std.symbols.set_symbol_name(if, if_symbol)
 
 	// Pure-DOIR O(log N) binary-search fallback for dense 0-based `std.jump_table` (`B-Label`, `F-Pack`, `I-Extern`).
 	// Requires zero hardware instructions beyond `jump_to`, `jump_to_if`, and `integer.is_less` so minimal targets inherit it automatically.
@@ -2205,14 +2779,14 @@ emulated : namespace = {
 		two : std.pointer_sized = 2
 		is_empty : std.u1 = std.integer.is_equal(count, zero)
 		empty_b : block = {
-			_ : std.byte_pointer = std.jump_to(default_target)
+			_ : void = std.jump_to(default_target)
 			_ : _ = std.block_result(std.nothing)
 		}
 		non_empty_b : block = {
 			is_one : std.u1 = std.integer.is_equal(count, one)
 			one_b : block = {
 				target_lbl : std.label = std.packs.get(targets, lo)
-				_ : std.byte_pointer = std.jump_to(target_lbl)
+				_ : void = std.jump_to(target_lbl)
 				_ : _ = std.block_result(std.nothing)
 			}
 			split_b : block = {
@@ -2245,47 +2819,49 @@ emulated : namespace = {
 		zero : std.pointer_sized = 0
 		is_empty : std.u1 = std.integer.is_equal(n, zero)
 		empty_b : block = {
-			_ : std.byte_pointer = std.jump_to(default_target)
+			_ : void = std.jump_to(default_target)
 			_ : _ = std.block_result(std.nothing)
 		}
 		dispatch_b : block = {
 			n_rt : std.pointer_sized = std.comptime_to_runtime(n)
 			oob : std.u1 = std.integer.is_greater_equal(index, n_rt)
-			_ : std.byte_pointer = std.jump_to_if(oob, default_target)
+			_ : void = std.jump_to_if(oob, default_target)
 			_ : void = jump_table_range(index, default_target, targets, zero, n)
 			_ : _ = std.block_result(std.nothing)
 		}
 		_ : void = std.if(is_empty, empty_b, dispatch_b)
 		_ : _ = std.return(std.nothing)
 	}
-	jump_table_symbol : std.c_string = "std.jump_table"
-	_ : _ = std.functions.set_symbol_name(jump_table, jump_table_symbol)
+	jump_table_symbol : std.null_terminated_string = "std.jump_table"
+	_ : _ = std.symbols.set_symbol_name(jump_table, jump_table_symbol)
 
 	// Iteration over a backward jump (rules B-Loop, B-Label).
-	// A body yielding values runs as a loop yielding nothing whose body also stores each value: into a zero-length array for `while` (`array(τ, 0)`), or into a growing heap block for a `pointer(τ)` destination.
-	// A refused heap allocation or capacity overflow leaves the block null, after which the loop runs on, storing nothing, and yields null (rules B-Loop, MEM-Heap).
+	// `std.while` stays pure: a body yielding `nothing` returns `void`, and a value-yielding `std.while` only supports `array(T, 0)` (use `std.collect_while` for heap collection).
 	while : (Tret: deduced type, condition: block, body: block) -> Tret = {
 		yields_nothing : std.u1 = std.types.is_same_type(Tret, void)
 		effects : block = {
 			again : std.label = std.place_label()
 			going : std.u1 = std.run_block(condition)
 			stopping : std.u1 = std.logical_not(going)
-			_ : std.byte_pointer = std.jump_to_if(stopping, done)
+			_ : void = std.jump_to_if(stopping, done)
 			_ : void = std.run_block(body)
-			_ : std.byte_pointer = std.jump_to(again)
+			_ : void = std.jump_to(again)
 			done : std.label = std.place_label()
 			_ : _ = std.block_result(std.nothing)
 		}
 		// `std.while` has no `step`, so its comptime count exists only when `n == 0` and `condition` is false (`B-Loop`).
 		into_array : block = {
-			expected : std.pointer_sized = std.types.array_size(Tret)
+			valid_arr : std.u1 = std.types.is_array(Tret)
+			arr_msg : std.null_terminated_string = "std.while only yields void or array(T, 0); use std.collect_while for heap collection (B-Loop)"
+			_ : void = std.diagnostics.assert(valid_arr, arr_msg)
+			expected : std.pointer_sized = std.types.element_count(Tret)
 			zero : std.pointer_sized = 0
 			is_zero_len : std.u1 = std.is_equal(expected, zero)
-			len_msg : std.c_string = "std.while into array(T, n) requires n == 0 because while has no step for a comptime trip count; use std.for or pointer(T) (B-Loop)"
+			len_msg : std.null_terminated_string = "std.while into array(T, n) requires n == 0 because while has no step for a comptime trip count; use std.for or std.collect_while (B-Loop)"
 			_ : void = std.diagnostics.assert(is_zero_len, len_msg)
 			runs : std.u1 = std.run_block(condition)
 			never_runs : std.u1 = std.logical_not(runs)
-			run_msg : std.c_string = "std.while into array(T, 0) must execute zero iterations (B-Loop)"
+			run_msg : std.null_terminated_string = "std.while into array(T, 0) must execute zero iterations (B-Loop)"
 			_ : void = std.diagnostics.assert(never_runs, run_msg)
 			Storage : type = std.types.pointer(Tret)
 			alignment_bits : std.pointer_sized = std.types.align_bits(Tret)
@@ -2294,7 +2870,7 @@ emulated : namespace = {
 			zero_runtime : std.pointer_sized = std.comptime_to_runtime(zero)
 			raw : std.byte_pointer = std.stack.push(zero_runtime, alignment_runtime)
 			release : block = {
-				_ : std.byte_pointer = std.stack.pop(zero_runtime)
+				_ : void = std.stack.restore(raw)
 				_ : _ = std.block_result(std.nothing)
 			}
 			_ : void = std.defer(release)
@@ -2302,158 +2878,13 @@ emulated : namespace = {
 			values : Tret = std.pointers.load(storage)
 			_ : _ = std.block_result(values)
 		}
-		// One pushed cell of three words, size, capacity and block address, so the deferred release pops it on every exit.
-		into_heap : block = {
-			valid_ptr : std.u1 = std.types.is_pointer(Tret)
-			ptr_msg : std.c_string = "a value-yielding loop destination must be void, array(T, n), or pointer(T) (B-Loop)"
-			_ : void = std.diagnostics.assert(valid_ptr, ptr_msg)
-			Element : type = std.types.element(Tret)
-			element_bits : std.pointer_sized = std.types.stride_bits(Element)
-			element_bytes : std.pointer_sized = bytes_for_bits(element_bits)
-			element_bytes_runtime : std.pointer_sized = std.comptime_to_runtime(element_bytes)
-			element_alignment_bits : std.pointer_sized = std.types.align_bits(Element)
-			element_alignment : std.pointer_sized = bytes_for_bits(element_alignment_bits)
-			word_bits : std.pointer_sized = std.types.stride_bits(std.pointer_sized)
-			word_bytes : std.pointer_sized = bytes_for_bits(word_bits)
-			word_alignment_bits : std.pointer_sized = std.types.align_bits(std.pointer_sized)
-			word_alignment : std.pointer_sized = bytes_for_bits(word_alignment_bits)
-			word_alignment_runtime : std.pointer_sized = std.comptime_to_runtime(word_alignment)
-			alignment : std.pointer_sized = std.max(element_alignment, word_alignment)
-			alignment_runtime : std.pointer_sized = std.comptime_to_runtime(alignment)
-			header : std.pointer_sized = header_bytes(Element)
-			header_runtime : std.pointer_sized = std.comptime_to_runtime(header)
-			header_offset : std.pointer_difference = std.reinterpret_bits(header)
-			header_offset_runtime : std.pointer_difference = std.comptime_to_runtime(header_offset)
-			first_capacity : std.pointer_sized = 4
-			first_capacity_runtime : std.pointer_sized = std.comptime_to_runtime(first_capacity)
-			first_elements : std.pointer_sized = std.multiply(first_capacity, element_bytes)
-			first_bytes : std.pointer_sized = std.add(header, first_elements)
-			first_bytes_runtime : std.pointer_sized = std.comptime_to_runtime(first_bytes)
-			three : std.pointer_sized = 3
-			state_bytes : std.pointer_sized = std.multiply(three, word_bytes)
-			state_bytes_runtime : std.pointer_sized = std.comptime_to_runtime(state_bytes)
-			zero : std.pointer_sized = 0
-			zero_runtime : std.pointer_sized = std.comptime_to_runtime(zero)
-			one : std.pointer_sized = 1
-			one_runtime : std.pointer_sized = std.comptime_to_runtime(one)
-			two : std.pointer_sized = 2
-			two_runtime : std.pointer_sized = std.comptime_to_runtime(two)
-			null_block : std.byte_pointer = std.pointers.null()
-			null_runtime : std.byte_pointer = std.comptime_to_runtime(null_block)
-			null_bits : std.pointer_sized = std.reinterpret_bits(null_runtime)
-			state_raw : std.byte_pointer = std.stack.push(state_bytes_runtime, word_alignment_runtime)
-			size_slot : std.pointer_sized_pointer = std.reinterpret_bits(state_raw)
-			capacity_slot : std.pointer_sized_pointer = std.pointers.element_pointer(size_slot, one_runtime)
-			block_slot : std.pointer_sized_pointer = std.pointers.element_pointer(size_slot, two_runtime)
-			first_block : std.byte_pointer = std.os.heap.allocate(first_bytes_runtime, alignment_runtime)
-			first_block_bits : std.pointer_sized = std.reinterpret_bits(first_block)
-			_ : std.pointer_sized = std.pointers.store(size_slot, zero_runtime)
-			_ : std.pointer_sized = std.pointers.store(capacity_slot, first_capacity_runtime)
-			_ : std.pointer_sized = std.pointers.store(block_slot, first_block_bits)
-			// Frees the block unless the loop finished and handed it on, which clears the slot (rule B-Return).
-			release : block = {
-				held_bits : std.pointer_sized = std.pointers.load(block_slot)
-				held : std.byte_pointer = std.reinterpret_bits(held_bits)
-				_ : void = std.os.heap.free(held)
-				_ : std.byte_pointer = std.stack.pop(state_bytes_runtime)
-				_ : _ = std.block_result(std.nothing)
-			}
-			_ : void = std.defer(release)
-			store_each : block = {
-				value : Element = std.run_block(body)
-				size : std.pointer_sized = std.pointers.load(size_slot)
-				capacity : std.pointer_sized = std.pointers.load(capacity_slot)
-				held_bits : std.pointer_sized = std.pointers.load(block_slot)
-				held : std.byte_pointer = std.reinterpret_bits(held_bits)
-				refused_before : std.u1 = std.pointers.is_null(held)
-				present : std.u1 = std.logical_not(refused_before)
-				full : std.u1 = std.is_equal(size, capacity)
-				must_grow : std.u1 = std.logical_and(present, full)
-				grow : block = {
-					ov_cap : std.u1 = std.would_overflow.add(capacity, capacity)
-					doubled : std.pointer_sized = std.add(capacity, capacity)
-					ov_mul : std.u1 = std.would_overflow.multiply(doubled, element_bytes_runtime)
-					element_total : std.pointer_sized = std.multiply(doubled, element_bytes_runtime)
-					ov_tot : std.u1 = std.would_overflow.add(header_runtime, element_total)
-					total : std.pointer_sized = std.add(header_runtime, element_total)
-					ov_any1 : std.u1 = std.logical_or(ov_cap, ov_mul)
-					ov_any : std.u1 = std.logical_or(ov_any1, ov_tot)
-					overflowed : block = {
-						_ : void = std.os.heap.free(held)
-						_ : std.pointer_sized = std.pointers.store(block_slot, null_bits)
-						_ : _ = std.block_result(std.nothing)
-					}
-					try_realloc : block = {
-						moved : std.byte_pointer = std.os.heap.reallocate(held, total, alignment_runtime)
-						refused : std.u1 = std.pointers.is_null(moved)
-						give_up : block = {
-							_ : void = std.os.heap.free(held)
-							_ : std.pointer_sized = std.pointers.store(block_slot, null_bits)
-							_ : _ = std.block_result(std.nothing)
-						}
-						adopt : block = {
-							moved_bits : std.pointer_sized = std.reinterpret_bits(moved)
-							_ : std.pointer_sized = std.pointers.store(block_slot, moved_bits)
-							_ : std.pointer_sized = std.pointers.store(capacity_slot, doubled)
-							_ : _ = std.block_result(std.nothing)
-						}
-						_ : void = std.if(refused, give_up, adopt)
-						_ : _ = std.block_result(std.nothing)
-					}
-					_ : void = std.if(ov_any, overflowed, try_realloc)
-					_ : _ = std.block_result(std.nothing)
-				}
-				room : block = { _ : _ = std.block_result(std.nothing) ; }
-				_ : void = std.if(must_grow, grow, room)
-				current_bits : std.pointer_sized = std.pointers.load(block_slot)
-				current : std.byte_pointer = std.reinterpret_bits(current_bits)
-				refused_now : std.u1 = std.pointers.is_null(current)
-				place : block = {
-					first : std.byte_pointer = std.pointers.offset(current, header_offset_runtime)
-					elements : Tret = std.reinterpret_bits(first)
-					slot : Tret = std.pointers.element_pointer(elements, size)
-					_ : Element = std.pointers.store(slot, value)
-					_ : _ = std.block_result(std.nothing)
-				}
-				drop : block = { _ : _ = std.block_result(std.nothing) ; }
-				_ : void = std.if(refused_now, drop, place)
-				next : std.pointer_sized = std.add(size, one_runtime)
-				_ : std.pointer_sized = std.pointers.store(size_slot, next)
-				_ : _ = std.block_result(std.nothing)
-			}
-			_ : void = std.while(condition, store_each)
-			final_bits : std.pointer_sized = std.pointers.load(block_slot)
-			final : std.byte_pointer = std.reinterpret_bits(final_bits)
-			refused_at_end : std.u1 = std.pointers.is_null(final)
-			nothing_kept : block = {
-				null_result : Tret = std.pointers.null()
-				null_result_runtime : Tret = std.comptime_to_runtime(null_result)
-				_ : _ = std.block_result(null_result_runtime)
-			}
-			hand_on : block = {
-				size : std.pointer_sized = std.pointers.load(size_slot)
-				size_cell : std.pointer_sized_pointer = std.reinterpret_bits(final)
-				_ : std.pointer_sized = std.pointers.store(size_cell, size)
-				_ : std.pointer_sized = std.pointers.store(block_slot, null_bits)
-				first : std.byte_pointer = std.pointers.offset(final, header_offset_runtime)
-				elements : Tret = std.reinterpret_bits(first)
-				_ : _ = std.block_result(elements)
-			}
-			values : Tret = std.if(refused_at_end, nothing_kept, hand_on)
-			_ : _ = std.block_result(values)
-		}
-		yields_array : std.u1 = std.types.is_array(Tret)
-		collect : block = {
-			values : Tret = std.if(yields_array, into_array, into_heap)
-			_ : _ = std.block_result(values)
-		}
-		out : Tret = std.if(yields_nothing, effects, collect)
+		out : Tret = std.if(yields_nothing, effects, into_array)
 		_ : _ = std.return(out)
 	}
-	while_symbol : std.c_string = "std.while"
-	_ : _ = std.functions.set_symbol_name(while, while_symbol)
+	while_symbol : std.null_terminated_string = "std.while"
+	_ : _ = std.symbols.set_symbol_name(while, while_symbol)
 
-	// `init`, then iteration running `body` and `step`, yielding `void`, a bounds-checked `array(T, n)` matching `n` iterations, or a heap `pointer(T)` (rule B-Loop).
+	// `init`, then iteration running `body` and `step`, yielding `void` or a bounds-checked `array(T, n)` matching `n` iterations (use `std.collect_for` for heap collection, rule B-Loop).
 	for : (Tret: deduced type, init: block, condition: block, step: block, body: block) -> Tret = {
 		_ : void = std.run_block(init)
 		yields_nothing : std.u1 = std.types.is_same_type(Tret, void)
@@ -2467,10 +2898,13 @@ emulated : namespace = {
 			_ : _ = std.block_result(std.nothing)
 		}
 		into_array : block = {
-			Element : type = std.types.element(Tret)
+			valid_arr : std.u1 = std.types.is_array(Tret)
+			arr_msg : std.null_terminated_string = "std.for only yields void or array(T, n); use std.collect_for for heap collection (B-Loop)"
+			_ : void = std.diagnostics.assert(valid_arr, arr_msg)
+			Element : type = std.types.element_type(Tret)
 			Elements : type = std.types.pointer(Element)
 			Storage : type = std.types.pointer(Tret)
-			expected_count : std.pointer_sized = std.types.array_size(Tret)
+			expected_count : std.pointer_sized = std.types.element_count(Tret)
 			expected_runtime : std.pointer_sized = std.comptime_to_runtime(expected_count)
 			array_bits : std.pointer_sized = std.types.stride_bits(Tret)
 			array_bytes : std.pointer_sized = bytes_for_bits(array_bits)
@@ -2490,13 +2924,13 @@ emulated : namespace = {
 			one_runtime : std.pointer_sized = std.comptime_to_runtime(one)
 			array_raw : std.byte_pointer = std.stack.push(array_bytes_runtime, array_alignment_runtime)
 			release_array : block = {
-				_ : std.byte_pointer = std.stack.pop(array_bytes_runtime)
+				_ : void = std.stack.restore(array_raw)
 				_ : _ = std.block_result(std.nothing)
 			}
 			_ : void = std.defer(release_array)
 			index_raw : std.byte_pointer = std.stack.push(index_bytes_runtime, index_alignment_runtime)
 			release_index : block = {
-				_ : std.byte_pointer = std.stack.pop(index_bytes_runtime)
+				_ : void = std.stack.restore(index_raw)
 				_ : _ = std.block_result(std.nothing)
 			}
 			_ : void = std.defer(release_index)
@@ -2508,7 +2942,7 @@ emulated : namespace = {
 				_ : void = std.run_block(step)
 				index : std.pointer_sized = std.pointers.load(index_cell)
 				in_bounds : std.u1 = std.is_less(index, expected_runtime)
-				overflow_msg : std.c_string = "std.for exceeded array(T, n) length (B-Loop)"
+				overflow_msg : std.null_terminated_string = "std.for exceeded array(T, n) length (B-Loop)"
 				_ : void = std.diagnostics.assert(in_bounds, overflow_msg)
 				slot : Elements = std.pointers.element_pointer(elements, index)
 				_ : Element = std.pointers.store(slot, value)
@@ -2519,77 +2953,17 @@ emulated : namespace = {
 			_ : void = std.while(condition, store_each)
 			final_index : std.pointer_sized = std.pointers.load(index_cell)
 			exact_count : std.u1 = std.is_equal(final_index, expected_runtime)
-			count_msg : std.c_string = "std.for iteration count did not match array(T, n) length (B-Loop)"
+			count_msg : std.null_terminated_string = "std.for iteration count did not match array(T, n) length (B-Loop)"
 			_ : void = std.diagnostics.assert(exact_count, count_msg)
 			storage : Storage = std.reinterpret_bits(array_raw)
 			values : Tret = std.pointers.load(storage)
 			_ : _ = std.block_result(values)
 		}
-		into_heap : block = {
-			valid_ptr : std.u1 = std.types.is_pointer(Tret)
-			ptr_msg : std.c_string = "a value-yielding loop destination must be void, array(T, n), or pointer(T) (B-Loop)"
-			_ : void = std.diagnostics.assert(valid_ptr, ptr_msg)
-			Element : type = std.types.element(Tret)
-			each : block = {
-				value : Element = std.run_block(body)
-				_ : void = std.run_block(step)
-				_ : _ = std.block_result(value)
-			}
-			values : Tret = std.while(condition, each)
-			_ : _ = std.block_result(values)
-		}
-		yields_array : std.u1 = std.types.is_array(Tret)
-		collect : block = {
-			values : Tret = std.if(yields_array, into_array, into_heap)
-			_ : _ = std.block_result(values)
-		}
-		out : Tret = std.if(yields_nothing, effects, collect)
+		out : Tret = std.if(yields_nothing, effects, into_array)
 		_ : _ = std.return(out)
 	}
-	for_symbol : std.c_string = "std.for"
-	_ : _ = std.functions.set_symbol_name(for, for_symbol)
-
-	// How far back from element 0 of a heap loop result its allocation starts (rule B-Loop).
-	header_offset_t : type = (Element: type) -> std.pointer_difference
-	_ : type = std.types.always_comptime(header_offset_t)
-	back_to_header : header_offset_t = {
-		header : std.pointer_sized = header_bytes(Element)
-		forward : std.pointer_difference = std.reinterpret_bits(header)
-		out : std.pointer_difference = std.negate(forward)
-		_ : _ = std.return(out)
-	}
-
-	loop_size : (Tptr: deduced type, result: Tptr) -> std.pointer_sized = {
-		Element : type = std.types.pointed_to_type(Tptr)
-		back : std.pointer_difference = back_to_header(Element)
-		back_runtime : std.pointer_difference = std.comptime_to_runtime(back)
-		first : std.byte_pointer = std.reinterpret_bits(result)
-		start : std.byte_pointer = std.pointers.offset(first, back_runtime)
-		size_cell : std.pointer_sized_pointer = std.reinterpret_bits(start)
-		out : std.pointer_sized = std.pointers.load(size_cell)
-		_ : _ = std.return(out)
-	}
-	loop_size_symbol : std.c_string = "std.loop_size"
-	_ : _ = std.functions.set_symbol_name(loop_size, loop_size_symbol)
-
-	// A null result, from a refused allocation, has nothing to free, as `std.os.heap.free` of null does nothing (rule MEM-Heap).
-	free_loop_result : (Tptr: deduced type, result: Tptr) -> void = {
-		refused : std.u1 = std.pointers.is_null(result)
-		nothing_held : block = { _ : _ = std.block_result(std.nothing) ; }
-		release : block = {
-			Element : type = std.types.pointed_to_type(Tptr)
-			back : std.pointer_difference = back_to_header(Element)
-			back_runtime : std.pointer_difference = std.comptime_to_runtime(back)
-			first : std.byte_pointer = std.reinterpret_bits(result)
-			start : std.byte_pointer = std.pointers.offset(first, back_runtime)
-			_ : void = std.os.heap.free(start)
-			_ : _ = std.block_result(std.nothing)
-		}
-		_ : void = std.if(refused, nothing_held, release)
-		_ : _ = std.return(std.nothing)
-	}
-	free_loop_result_symbol : std.c_string = "std.free_loop_result"
-	_ : _ = std.functions.set_symbol_name(free_loop_result, free_loop_result_symbol)
+	for_symbol : std.null_terminated_string = "std.for"
+	_ : _ = std.symbols.set_symbol_name(for, for_symbol)
 
 	pointers : namespace = {
 		is_null : (Tptr: deduced type, pointer: Tptr) -> std.u1 = {
@@ -2598,12 +2972,12 @@ emulated : namespace = {
 			out : std.u1 = std.is_equal(pointer, null_runtime)
 			_ : _ = std.return(out)
 		}
-		is_null_symbol : std.c_string = "std.pointers.is_null"
-		_ : _ = std.functions.set_symbol_name(is_null, is_null_symbol)
+		is_null_symbol : std.null_terminated_string = "std.pointers.is_null"
+		_ : _ = std.symbols.set_symbol_name(is_null, is_null_symbol)
 
 		// A byte offset of `index` strides of the pointee (rule RF-Fields).
 		element_pointer : (Tptr: deduced type, pointer: Tptr, index: std.pointer_sized) -> Tptr = {
-			Element : type = std.types.pointed_to_type(Tptr)
+			Element : type = std.types.element_type(Tptr)
 			stride_bits : std.pointer_sized = std.types.stride_bits(Element)
 			stride : std.pointer_sized = bytes_for_bits(stride_bits)
 			stride_runtime : std.pointer_sized = std.comptime_to_runtime(stride)
@@ -2612,8 +2986,8 @@ emulated : namespace = {
 			out : Tptr = std.pointers.offset(pointer, byte_offset)
 			_ : _ = std.return(out)
 		}
-		element_pointer_symbol : std.c_string = "std.pointers.element_pointer"
-		_ : _ = std.functions.set_symbol_name(element_pointer, element_pointer_symbol)
+		element_pointer_symbol : std.null_terminated_string = "std.pointers.element_pointer"
+		_ : _ = std.symbols.set_symbol_name(element_pointer, element_pointer_symbol)
 
 		// The addresses read as signed integers, which every pointer's layout is as wide as (rule M-Ctor).
 		difference : (Tptr: deduced type, a: Tptr, b: Tptr) -> std.pointer_difference = {
@@ -2622,8 +2996,8 @@ emulated : namespace = {
 			out : std.pointer_difference = std.subtract(a_address, b_address)
 			_ : _ = std.return(out)
 		}
-		difference_symbol : std.c_string = "std.pointers.difference"
-		_ : _ = std.functions.set_symbol_name(difference, difference_symbol)
+		difference_symbol : std.null_terminated_string = "std.pointers.difference"
+		_ : _ = std.symbols.set_symbol_name(difference, difference_symbol)
 	}
 
 	// Lane-wise scalar fallback implementations of all 28 `std.vector.*` operations for targets without SIMD hardware (`SIMD-Legalize`, `I-Extern`).
@@ -2641,7 +3015,7 @@ emulated : namespace = {
 			z_c : std.pointer_sized = 0
 			z_u : Tlane = resize(z_c)
 			z : Tlane = std.comptime_to_runtime(z_u)
-			ones : Tlane = std.bitwise_not(z)
+			ones : Tlane = std.integer.bitwise_not(z)
 			t_blk : block = { _ : _ = std.block_result(ones) ; }
 			f_blk : block = { _ : _ = std.block_result(z) ; }
 			out : Tlane = std.if(cond, t_blk, f_blk)
@@ -2667,11 +3041,11 @@ emulated : namespace = {
 					out_signed : std.u1 = std.numbers.is_signed(Tout)
 					one_c : std.pointer_sized = 1
 					one_t : Tout = resize(one_c)
-					max_u_c : Tout = std.bitwise_not(z_t)
+					max_u_c : Tout = std.integer.bitwise_not(z_t)
 					sh_c : std.pointer_sized = std.subtract(out_bits, one_c)
 					sh_t : Tout = resize(sh_c)
-					min_s_c : Tout = std.shift_left(one_t, sh_t)
-					max_s_c : Tout = std.bitwise_not(min_s_c)
+					min_s_c : Tout = std.integer.shift_left(one_t, sh_t)
+					max_s_c : Tout = std.integer.bitwise_not(min_s_c)
 					s_min_b : block = { _ : _ = std.block_result(min_s_c) ; }
 					u_min_b : block = { _ : _ = std.block_result(z_t) ; }
 					s_max_b : block = { _ : _ = std.block_result(max_s_c) ; }
@@ -2719,7 +3093,7 @@ emulated : namespace = {
 		}
 
 		splat : (Tvector: deduced type, Telement: deduced type, value: Telement) -> Tvector = {
-			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes_c : std.pointer_sized = std.types.element_count(Tvector)
 			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
 			zero_c : std.pointer_sized = 0
 			one_c : std.pointer_sized = 1
@@ -2748,11 +3122,11 @@ emulated : namespace = {
 			out : Tvector = std.pointers.load(out_v)
 			_ : _ = std.return(out)
 		}
-		splat_symbol : std.c_string = "std.vector.splat"
-		_ : _ = std.functions.set_symbol_name(splat, splat_symbol)
+		splat_symbol : std.null_terminated_string = "std.vector.splat"
+		_ : _ = std.symbols.set_symbol_name(splat, splat_symbol)
 
 		extract_lane : (Telement: deduced type, Tvector: deduced type, vector: Tvector, lane_index: std.pointer_sized) -> Telement = {
-			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes_c : std.pointer_sized = std.types.element_count(Tvector)
 			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
 			ElemPtr : type = std.types.pointer(Telement)
 			VecPtr : type = std.types.pointer(Tvector)
@@ -2764,11 +3138,11 @@ emulated : namespace = {
 			out : Telement = std.pointers.load(p)
 			_ : _ = std.return(out)
 		}
-		extract_lane_symbol : std.c_string = "std.vector.extract_lane"
-		_ : _ = std.functions.set_symbol_name(extract_lane, extract_lane_symbol)
+		extract_lane_symbol : std.null_terminated_string = "std.vector.extract_lane"
+		_ : _ = std.symbols.set_symbol_name(extract_lane, extract_lane_symbol)
 
 		insert_lane : (Tvector: deduced type, Telement: deduced type, vector: Tvector, value: Telement, lane_index: std.pointer_sized) -> Tvector = {
-			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes_c : std.pointer_sized = std.types.element_count(Tvector)
 			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
 			ElemPtr : type = std.types.pointer(Telement)
 			VecPtr : type = std.types.pointer(Tvector)
@@ -2781,8 +3155,8 @@ emulated : namespace = {
 			out : Tvector = std.pointers.load(buf)
 			_ : _ = std.return(out)
 		}
-		insert_lane_symbol : std.c_string = "std.vector.insert_lane"
-		_ : _ = std.functions.set_symbol_name(insert_lane, insert_lane_symbol)
+		insert_lane_symbol : std.null_terminated_string = "std.vector.insert_lane"
+		_ : _ = std.symbols.set_symbol_name(insert_lane, insert_lane_symbol)
 
 		shuffle_bytes : binary_t = {
 			bits_c : std.pointer_sized = std.types.size_bits(Tvector)
@@ -2833,13 +3207,13 @@ emulated : namespace = {
 			out : Tvector = std.pointers.load(out_v)
 			_ : _ = std.return(out)
 		}
-		shuffle_bytes_symbol : std.c_string = "std.vector.shuffle_bytes"
-		_ : _ = std.functions.set_symbol_name(shuffle_bytes, shuffle_bytes_symbol)
+		shuffle_bytes_symbol : std.null_terminated_string = "std.vector.shuffle_bytes"
+		_ : _ = std.symbols.set_symbol_name(shuffle_bytes, shuffle_bytes_symbol)
 
 		lane_bitmask : (Tvector: deduced type, vector: Tvector) -> std.pointer_sized = {
-			Elem : type = std.types.element(Tvector)
+			Elem : type = std.types.element_type(Tvector)
 			Twin : type = unsigned_twin(Elem)
-			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes_c : std.pointer_sized = std.types.element_count(Tvector)
 			ebits_c : std.pointer_sized = std.types.size_bits(Elem)
 			zero_c : std.pointer_sized = 0
 			one_c : std.pointer_sized = 1
@@ -2867,11 +3241,11 @@ emulated : namespace = {
 				i : std.pointer_sized = std.pointers.load(ctr)
 				p : TwinPtr = std.pointers.element_pointer(lanes_p, i)
 				w : Twin = std.pointers.load(p)
-				bit_t : Twin = std.shift_right(w, sh)
+				bit_t : Twin = std.integer.shift_right(w, sh)
 				bit_p : std.pointer_sized = resize(bit_t)
-				bit_s : std.pointer_sized = std.shift_left(bit_p, i)
+				bit_s : std.pointer_sized = std.integer.shift_left(bit_p, i)
 				cur : std.pointer_sized = std.pointers.load(acc)
-				upd : std.pointer_sized = std.bitwise_or(cur, bit_s)
+				upd : std.pointer_sized = std.integer.bitwise_or(cur, bit_s)
 				_ : std.pointer_sized = std.pointers.store(acc, upd)
 				n : std.pointer_sized = std.integer.add(i, one)
 				_ : std.pointer_sized = std.pointers.store(ctr, n)
@@ -2881,8 +3255,8 @@ emulated : namespace = {
 			out : std.pointer_sized = std.pointers.load(acc)
 			_ : _ = std.return(out)
 		}
-		lane_bitmask_symbol : std.c_string = "std.vector.lane_bitmask"
-		_ : _ = std.functions.set_symbol_name(lane_bitmask, lane_bitmask_symbol)
+		lane_bitmask_symbol : std.null_terminated_string = "std.vector.lane_bitmask"
+		_ : _ = std.symbols.set_symbol_name(lane_bitmask, lane_bitmask_symbol)
 
 		// Always-comptime operation selector tags so `C-Specialize` + `C-Splice` emit only the active lane op (`WF-ToRuntime`, `C-Splice`).
 		op_code : type = std.types.distinct_copy(std.pointer_sized)
@@ -2892,9 +3266,9 @@ emulated : namespace = {
 
 		// Shared lane-wise binary arithmetic/bitwise loop (`op`: 0=and, 1=or, 2=xor, 3=add, 4=sub, 5=mul, 6=div, 7=max, 8=min).
 		lane_binary_loop : (Tvector: deduced type, op: op_code, left: Tvector, right: Tvector) -> Tvector = {
-			Elem : type = std.types.element(Tvector)
+			Elem : type = std.types.element_type(Tvector)
 			Twin : type = unsigned_twin(Elem)
-			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes_c : std.pointer_sized = std.types.element_count(Tvector)
 			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
 			zero_c : std.pointer_sized = 0
 			one_c : std.pointer_sized = 1
@@ -2944,10 +3318,10 @@ emulated : namespace = {
 					po : TwinPtr = std.pointers.element_pointer(ot, i)
 					a : Twin = std.pointers.load(pl)
 					b : Twin = std.pointers.load(pr)
-					b_and : block = { r : Twin = std.bitwise_and(a, b) ; _ : _ = std.block_result(r) ; }
+					b_and : block = { r : Twin = std.integer.bitwise_and(a, b) ; _ : _ = std.block_result(r) ; }
 					b_ox : block = {
-						b_or : block = { r : Twin = std.bitwise_or(a, b) ; _ : _ = std.block_result(r) ; }
-						b_xor : block = { r : Twin = std.bitwise_xor(a, b) ; _ : _ = std.block_result(r) ; }
+						b_or : block = { r : Twin = std.integer.bitwise_or(a, b) ; _ : _ = std.block_result(r) ; }
+						b_xor : block = { r : Twin = std.integer.bitwise_xor(a, b) ; _ : _ = std.block_result(r) ; }
 						r : Twin = std.if(is1, b_or, b_xor)
 						_ : _ = std.block_result(r)
 					}
@@ -2985,8 +3359,8 @@ emulated : namespace = {
 						r : Elem = std.if(is_f, f_div, i_div)
 						_ : _ = std.block_result(r)
 					}
-					b_max : block = { r : Elem = std.max(a, b) ; _ : _ = std.block_result(r) ; }
-					b_min : block = { r : Elem = std.min(a, b) ; _ : _ = std.block_result(r) ; }
+					b_max : block = { r : Elem = std.maximum(a, b) ; _ : _ = std.block_result(r) ; }
+					b_min : block = { r : Elem = std.minimum(a, b) ; _ : _ = std.block_result(r) ; }
 					c7 : block = { r : Elem = std.if(is7, b_max, b_min) ; _ : _ = std.block_result(r) ; }
 					c6 : block = { r : Elem = std.if(is6, b_div, c7) ; _ : _ = std.block_result(r) ; }
 					c5 : block = { r : Elem = std.if(is5, b_mul, c6) ; _ : _ = std.block_result(r) ; }
@@ -3006,16 +3380,16 @@ emulated : namespace = {
 		}
 
 		bitwise_and : binary_t = { op : op_code = 0 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		bitwise_and_symbol : std.c_string = "std.vector.bitwise_and"
-		_ : _ = std.functions.set_symbol_name(bitwise_and, bitwise_and_symbol)
+		bitwise_and_symbol : std.null_terminated_string = "std.vector.bitwise_and"
+		_ : _ = std.symbols.set_symbol_name(bitwise_and, bitwise_and_symbol)
 
 		bitwise_or : binary_t = { op : op_code = 1 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		bitwise_or_symbol : std.c_string = "std.vector.bitwise_or"
-		_ : _ = std.functions.set_symbol_name(bitwise_or, bitwise_or_symbol)
+		bitwise_or_symbol : std.null_terminated_string = "std.vector.bitwise_or"
+		_ : _ = std.symbols.set_symbol_name(bitwise_or, bitwise_or_symbol)
 
 		bitwise_xor : binary_t = { op : op_code = 2 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		bitwise_xor_symbol : std.c_string = "std.vector.bitwise_xor"
-		_ : _ = std.functions.set_symbol_name(bitwise_xor, bitwise_xor_symbol)
+		bitwise_xor_symbol : std.null_terminated_string = "std.vector.bitwise_xor"
+		_ : _ = std.symbols.set_symbol_name(bitwise_xor, bitwise_xor_symbol)
 
 		select_bits : (Tvector: deduced type, mask: Tvector, when_true: Tvector, when_false: Tvector) -> Tvector = {
 			a : Tvector = std.vector.bitwise_and(mask, when_true)
@@ -3024,44 +3398,44 @@ emulated : namespace = {
 			out : Tvector = std.vector.bitwise_or(a, c)
 			_ : _ = std.return(out)
 		}
-		select_bits_symbol : std.c_string = "std.vector.select_bits"
-		_ : _ = std.functions.set_symbol_name(select_bits, select_bits_symbol)
+		select_bits_symbol : std.null_terminated_string = "std.vector.select_bits"
+		_ : _ = std.symbols.set_symbol_name(select_bits, select_bits_symbol)
 
 		add : binary_t = { op : op_code = 3 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		add_symbol : std.c_string = "std.vector.add"
-		_ : _ = std.functions.set_symbol_name(add, add_symbol)
+		add_symbol : std.null_terminated_string = "std.vector.add"
+		_ : _ = std.symbols.set_symbol_name(add, add_symbol)
 
 		subtract : binary_t = { op : op_code = 4 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		subtract_symbol : std.c_string = "std.vector.subtract"
-		_ : _ = std.functions.set_symbol_name(subtract, subtract_symbol)
+		subtract_symbol : std.null_terminated_string = "std.vector.subtract"
+		_ : _ = std.symbols.set_symbol_name(subtract, subtract_symbol)
 
 		multiply : binary_t = { op : op_code = 5 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		multiply_symbol : std.c_string = "std.vector.multiply"
-		_ : _ = std.functions.set_symbol_name(multiply, multiply_symbol)
+		multiply_symbol : std.null_terminated_string = "std.vector.multiply"
+		_ : _ = std.symbols.set_symbol_name(multiply, multiply_symbol)
 
 		divide : binary_t = { op : op_code = 6 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		divide_symbol : std.c_string = "std.vector.divide"
-		_ : _ = std.functions.set_symbol_name(divide, divide_symbol)
+		divide_symbol : std.null_terminated_string = "std.vector.divide"
+		_ : _ = std.symbols.set_symbol_name(divide, divide_symbol)
 
 		maximum : binary_t = { op : op_code = 7 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		maximum_symbol : std.c_string = "std.vector.maximum"
-		_ : _ = std.functions.set_symbol_name(maximum, maximum_symbol)
+		maximum_symbol : std.null_terminated_string = "std.vector.maximum"
+		_ : _ = std.symbols.set_symbol_name(maximum, maximum_symbol)
 
 		minimum : binary_t = { op : op_code = 8 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		minimum_symbol : std.c_string = "std.vector.minimum"
-		_ : _ = std.functions.set_symbol_name(minimum, minimum_symbol)
+		minimum_symbol : std.null_terminated_string = "std.vector.minimum"
+		_ : _ = std.symbols.set_symbol_name(minimum, minimum_symbol)
 
 		fused_multiply_add : (Tvector: deduced type, accumulator: Tvector, left: Tvector, right: Tvector) -> Tvector = {
 			prod : Tvector = std.vector.multiply(left, right)
 			out : Tvector = std.vector.add(prod, accumulator)
 			_ : _ = std.return(out)
 		}
-		fused_multiply_add_symbol : std.c_string = "std.vector.fused_multiply_add"
-		_ : _ = std.functions.set_symbol_name(fused_multiply_add, fused_multiply_add_symbol)
+		fused_multiply_add_symbol : std.null_terminated_string = "std.vector.fused_multiply_add"
+		_ : _ = std.symbols.set_symbol_name(fused_multiply_add, fused_multiply_add_symbol)
 
 		square_root : unary_t = {
-			Elem : type = std.types.element(Tvector)
-			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			Elem : type = std.types.element_type(Tvector)
+			lanes_c : std.pointer_sized = std.types.element_count(Tvector)
 			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
 			zero_c : std.pointer_sized = 0
 			one_c : std.pointer_sized = 1
@@ -3096,13 +3470,13 @@ emulated : namespace = {
 			out : Tvector = std.pointers.load(ov)
 			_ : _ = std.return(out)
 		}
-		square_root_symbol : std.c_string = "std.vector.square_root"
-		_ : _ = std.functions.set_symbol_name(square_root, square_root_symbol)
+		square_root_symbol : std.null_terminated_string = "std.vector.square_root"
+		_ : _ = std.symbols.set_symbol_name(square_root, square_root_symbol)
 
 		// Shared shift loop (`is_right`: 0=left, 1=right).
 		lane_shift_loop : (Tvector: deduced type, is_right: op_flag, value: Tvector, shift_amount: std.pointer_sized) -> Tvector = {
-			Elem : type = std.types.element(Tvector)
-			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			Elem : type = std.types.element_type(Tvector)
+			lanes_c : std.pointer_sized = std.types.element_count(Tvector)
 			ebits_c : std.pointer_sized = std.types.size_bits(Elem)
 			zero_c : std.pointer_sized = 0
 			one_c : std.pointer_sized = 1
@@ -3113,7 +3487,7 @@ emulated : namespace = {
 			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
 			one : std.pointer_sized = std.comptime_to_runtime(one_c)
 			mask : std.pointer_sized = std.comptime_to_runtime(mask_c)
-			amt_p : std.pointer_sized = std.bitwise_and(shift_amount, mask)
+			amt_p : std.pointer_sized = std.integer.bitwise_and(shift_amount, mask)
 			amt : Elem = resize(amt_p)
 			VecPtr : type = std.types.pointer(Tvector)
 			ElemPtr : type = std.types.pointer(Elem)
@@ -3134,8 +3508,8 @@ emulated : namespace = {
 				pi : ElemPtr = std.pointers.element_pointer(ie, i)
 				po : ElemPtr = std.pointers.element_pointer(oe, i)
 				v : Elem = std.pointers.load(pi)
-				sh_r : block = { r : Elem = std.shift_right(v, amt) ; _ : _ = std.block_result(r) ; }
-				sh_l : block = { r : Elem = std.shift_left(v, amt) ; _ : _ = std.block_result(r) ; }
+				sh_r : block = { r : Elem = std.integer.shift_right(v, amt) ; _ : _ = std.block_result(r) ; }
+				sh_l : block = { r : Elem = std.integer.shift_left(v, amt) ; _ : _ = std.block_result(r) ; }
 				res : Elem = std.if(is_r, sh_r, sh_l)
 				_ : Elem = std.pointers.store(po, res)
 				n : std.pointer_sized = std.integer.add(i, one)
@@ -3148,18 +3522,18 @@ emulated : namespace = {
 		}
 
 		shift_left : shift_t = { u0 : op_flag = 0 ; out : Tvector = lane_shift_loop(u0, value, shift_amount) ; _ : _ = std.return(out) ; }
-		shift_left_symbol : std.c_string = "std.vector.shift_left"
-		_ : _ = std.functions.set_symbol_name(shift_left, shift_left_symbol)
+		shift_left_symbol : std.null_terminated_string = "std.vector.shift_left"
+		_ : _ = std.symbols.set_symbol_name(shift_left, shift_left_symbol)
 
 		shift_right : shift_t = { u1 : op_flag = 1 ; out : Tvector = lane_shift_loop(u1, value, shift_amount) ; _ : _ = std.return(out) ; }
-		shift_right_symbol : std.c_string = "std.vector.shift_right"
-		_ : _ = std.functions.set_symbol_name(shift_right, shift_right_symbol)
+		shift_right_symbol : std.null_terminated_string = "std.vector.shift_right"
+		_ : _ = std.symbols.set_symbol_name(shift_right, shift_right_symbol)
 
-		// Shared lane-wise comparison & binary overflow mask loop (`op`: 0=eq, 1=lt, 2=ovf_add, 3=ovf_sub, 4=ovf_mul).
+		// Shared lane-wise comparison & binary overflow mask loop (`op`: 0=eq, 1=lt, 2=ovf_add, 3=ovf_sub, 4=ovf_mul, 5=ne, 6=le, 7=gt, 8=ge).
 		lane_compare_loop : (Tmask: deduced type, Tvector: deduced type, op: op_code, left: Tvector, right: Tvector) -> Tmask = {
-			Elem : type = std.types.element(Tvector)
-			MElem : type = std.types.element(Tmask)
-			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			Elem : type = std.types.element_type(Tvector)
+			MElem : type = std.types.element_type(Tmask)
+			lanes_c : std.pointer_sized = std.types.element_count(Tvector)
 			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
 			zero_c : std.pointer_sized = 0
 			one_c : std.pointer_sized = 1
@@ -3167,6 +3541,10 @@ emulated : namespace = {
 			op1 : op_code = 1
 			op2 : op_code = 2
 			op3 : op_code = 3
+			op4 : op_code = 4
+			op5 : op_code = 5
+			op6 : op_code = 6
+			op7 : op_code = 7
 			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
 			one : std.pointer_sized = std.comptime_to_runtime(one_c)
 			VecPtr : type = std.types.pointer(Tvector)
@@ -3187,6 +3565,10 @@ emulated : namespace = {
 			is1 : std.u1 = std.integer.is_equal(op, op1)
 			is2 : std.u1 = std.integer.is_equal(op, op2)
 			is3 : std.u1 = std.integer.is_equal(op, op3)
+			is4 : std.u1 = std.integer.is_equal(op, op4)
+			is5 : std.u1 = std.integer.is_equal(op, op5)
+			is6 : std.u1 = std.integer.is_equal(op, op6)
+			is7 : std.u1 = std.integer.is_equal(op, op7)
 			cond : block = {
 				i : std.pointer_sized = std.pointers.load(ctr)
 				m : std.u1 = std.integer.is_less(i, lanes)
@@ -3204,7 +3586,15 @@ emulated : namespace = {
 				b2 : block = { r : std.u1 = std.would_overflow.add(a, b) ; _ : _ = std.block_result(r) ; }
 				b3 : block = { r : std.u1 = std.would_overflow.subtract(a, b) ; _ : _ = std.block_result(r) ; }
 				b4 : block = { r : std.u1 = std.would_overflow.multiply(a, b) ; _ : _ = std.block_result(r) ; }
-				c3 : block = { r : std.u1 = std.if(is3, b3, b4) ; _ : _ = std.block_result(r) ; }
+				b5 : block = { r : std.u1 = std.is_not_equal(a, b) ; _ : _ = std.block_result(r) ; }
+				b6 : block = { r : std.u1 = std.is_less_equal(a, b) ; _ : _ = std.block_result(r) ; }
+				b7 : block = { r : std.u1 = std.is_greater(a, b) ; _ : _ = std.block_result(r) ; }
+				b8 : block = { r : std.u1 = std.is_greater_equal(a, b) ; _ : _ = std.block_result(r) ; }
+				c7 : block = { r : std.u1 = std.if(is7, b7, b8) ; _ : _ = std.block_result(r) ; }
+				c6 : block = { r : std.u1 = std.if(is6, b6, c7) ; _ : _ = std.block_result(r) ; }
+				c5 : block = { r : std.u1 = std.if(is5, b5, c6) ; _ : _ = std.block_result(r) ; }
+				c4 : block = { r : std.u1 = std.if(is4, b4, c5) ; _ : _ = std.block_result(r) ; }
+				c3 : block = { r : std.u1 = std.if(is3, b3, c4) ; _ : _ = std.block_result(r) ; }
 				c2 : block = { r : std.u1 = std.if(is2, b2, c3) ; _ : _ = std.block_result(r) ; }
 				c1 : block = { r : std.u1 = std.if(is1, b1, c2) ; _ : _ = std.block_result(r) ; }
 				pred : std.u1 = std.if(is0, b0, c1)
@@ -3220,29 +3610,45 @@ emulated : namespace = {
 		}
 
 		is_equal : compare_t = { op : op_code = 0 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		is_equal_symbol : std.c_string = "std.vector.is_equal"
-		_ : _ = std.functions.set_symbol_name(is_equal, is_equal_symbol)
+		is_equal_symbol : std.null_terminated_string = "std.vector.is_equal"
+		_ : _ = std.symbols.set_symbol_name(is_equal, is_equal_symbol)
+
+		is_not_equal : compare_t = { op : op_code = 5 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		is_not_equal_symbol : std.null_terminated_string = "std.vector.is_not_equal"
+		_ : _ = std.symbols.set_symbol_name(is_not_equal, is_not_equal_symbol)
 
 		is_less : compare_t = { op : op_code = 1 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		is_less_symbol : std.c_string = "std.vector.is_less"
-		_ : _ = std.functions.set_symbol_name(is_less, is_less_symbol)
+		is_less_symbol : std.null_terminated_string = "std.vector.is_less"
+		_ : _ = std.symbols.set_symbol_name(is_less, is_less_symbol)
+
+		is_less_equal : compare_t = { op : op_code = 6 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		is_less_equal_symbol : std.null_terminated_string = "std.vector.is_less_equal"
+		_ : _ = std.symbols.set_symbol_name(is_less_equal, is_less_equal_symbol)
+
+		is_greater : compare_t = { op : op_code = 7 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		is_greater_symbol : std.null_terminated_string = "std.vector.is_greater"
+		_ : _ = std.symbols.set_symbol_name(is_greater, is_greater_symbol)
+
+		is_greater_equal : compare_t = { op : op_code = 8 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		is_greater_equal_symbol : std.null_terminated_string = "std.vector.is_greater_equal"
+		_ : _ = std.symbols.set_symbol_name(is_greater_equal, is_greater_equal_symbol)
 
 		add_would_overflow : compare_t = { op : op_code = 2 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		add_would_overflow_symbol : std.c_string = "std.vector.add_would_overflow"
-		_ : _ = std.functions.set_symbol_name(add_would_overflow, add_would_overflow_symbol)
+		add_would_overflow_symbol : std.null_terminated_string = "std.vector.add_would_overflow"
+		_ : _ = std.symbols.set_symbol_name(add_would_overflow, add_would_overflow_symbol)
 
 		subtract_would_overflow : compare_t = { op : op_code = 3 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		subtract_would_overflow_symbol : std.c_string = "std.vector.subtract_would_overflow"
-		_ : _ = std.functions.set_symbol_name(subtract_would_overflow, subtract_would_overflow_symbol)
+		subtract_would_overflow_symbol : std.null_terminated_string = "std.vector.subtract_would_overflow"
+		_ : _ = std.symbols.set_symbol_name(subtract_would_overflow, subtract_would_overflow_symbol)
 
 		multiply_would_overflow : compare_t = { op : op_code = 4 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
-		multiply_would_overflow_symbol : std.c_string = "std.vector.multiply_would_overflow"
-		_ : _ = std.functions.set_symbol_name(multiply_would_overflow, multiply_would_overflow_symbol)
+		multiply_would_overflow_symbol : std.null_terminated_string = "std.vector.multiply_would_overflow"
+		_ : _ = std.symbols.set_symbol_name(multiply_would_overflow, multiply_would_overflow_symbol)
 
 		shift_left_would_overflow : (Tmask: deduced type, Tvector: deduced type, value: Tvector, shift_amount: std.pointer_sized) -> Tmask = {
-			Elem : type = std.types.element(Tvector)
-			MElem : type = std.types.element(Tmask)
-			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			Elem : type = std.types.element_type(Tvector)
+			MElem : type = std.types.element_type(Tmask)
+			lanes_c : std.pointer_sized = std.types.element_count(Tvector)
 			ebits_c : std.pointer_sized = std.types.size_bits(Elem)
 			zero_c : std.pointer_sized = 0
 			one_c : std.pointer_sized = 1
@@ -3288,13 +3694,13 @@ emulated : namespace = {
 			out : Tmask = std.pointers.load(mv)
 			_ : _ = std.return(out)
 		}
-		shift_left_would_overflow_symbol : std.c_string = "std.vector.shift_left_would_overflow"
-		_ : _ = std.functions.set_symbol_name(shift_left_would_overflow, shift_left_would_overflow_symbol)
+		shift_left_would_overflow_symbol : std.null_terminated_string = "std.vector.shift_left_would_overflow"
+		_ : _ = std.symbols.set_symbol_name(shift_left_would_overflow, shift_left_would_overflow_symbol)
 
 		convert_lanes : convert_unary_t = {
-			InElem : type = std.types.element(Tinput)
-			OutElem : type = std.types.element(Toutput)
-			lanes_c : std.pointer_sized = std.types.vector_lane_count(Toutput)
+			InElem : type = std.types.element_type(Tinput)
+			OutElem : type = std.types.element_type(Toutput)
+			lanes_c : std.pointer_sized = std.types.element_count(Toutput)
 			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
 			zero_c : std.pointer_sized = 0
 			one_c : std.pointer_sized = 1
@@ -3331,20 +3737,20 @@ emulated : namespace = {
 			out : Toutput = std.pointers.load(ov)
 			_ : _ = std.return(out)
 		}
-		convert_lanes_symbol : std.c_string = "std.vector.convert_lanes"
-		_ : _ = std.functions.set_symbol_name(convert_lanes, convert_lanes_symbol)
+		convert_lanes_symbol : std.null_terminated_string = "std.vector.convert_lanes"
+		_ : _ = std.symbols.set_symbol_name(convert_lanes, convert_lanes_symbol)
 
 		promote_lanes : convert_unary_t = {
 			out : Toutput = convert_lanes(value)
 			_ : _ = std.return(out)
 		}
-		promote_lanes_symbol : std.c_string = "std.vector.promote_lanes"
-		_ : _ = std.functions.set_symbol_name(promote_lanes, promote_lanes_symbol)
+		promote_lanes_symbol : std.null_terminated_string = "std.vector.promote_lanes"
+		_ : _ = std.symbols.set_symbol_name(promote_lanes, promote_lanes_symbol)
 
 		pack_lanes : convert_binary_t = {
-			InElem : type = std.types.element(Tinput)
-			OutElem : type = std.types.element(Toutput)
-			in_lanes_c : std.pointer_sized = std.types.vector_lane_count(Tinput)
+			InElem : type = std.types.element_type(Tinput)
+			OutElem : type = std.types.element_type(Toutput)
+			in_lanes_c : std.pointer_sized = std.types.element_count(Tinput)
 			in_lanes : std.pointer_sized = std.comptime_to_runtime(in_lanes_c)
 			zero_c : std.pointer_sized = 0
 			one_c : std.pointer_sized = 1
@@ -3390,7 +3796,200 @@ emulated : namespace = {
 			out : Toutput = std.pointers.load(ov)
 			_ : _ = std.return(out)
 		}
-		pack_lanes_symbol : std.c_string = "std.vector.pack_lanes"
-		_ : _ = std.functions.set_symbol_name(pack_lanes, pack_lanes_symbol)
+		pack_lanes_symbol : std.null_terminated_string = "std.vector.pack_lanes"
+		_ : _ = std.symbols.set_symbol_name(pack_lanes, pack_lanes_symbol)
 	}
+
+	// Emulated bulk byte memory operations (`std.memory.*`, rule I-Extern).
+	memory : namespace = {
+		copy : (Tdst: deduced type, Tsrc: deduced type, destination: Tdst, source: Tsrc, count: std.pointer_sized) -> Tdst = {
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			dst_b : std.byte_pointer = std.reinterpret_bits(destination)
+			src_b : std.byte_pointer = std.reinterpret_bits(source)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			more : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				go : std.u1 = std.integer.is_less(i, count)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				off : std.pointer_difference = std.reinterpret_bits(i)
+				sp : std.byte_pointer = std.pointers.offset(src_b, off)
+				dp : std.byte_pointer = std.pointers.offset(dst_b, off)
+				val : std.u8 = std.pointers.load(sp)
+				_ : std.u8 = std.pointers.store(dp, val)
+				next_i : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, next_i)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(destination)
+		}
+		copy_symbol : std.null_terminated_string = "std.memory.copy"
+		_ : _ = std.symbols.set_symbol_name(copy, copy_symbol)
+
+		move : (Tdst: deduced type, Tsrc: deduced type, destination: Tdst, source: Tsrc, count: std.pointer_sized) -> Tdst = {
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			dst_b : std.byte_pointer = std.reinterpret_bits(destination)
+			src_b : std.byte_pointer = std.reinterpret_bits(source)
+			dst_u : std.pointer_sized = std.reinterpret_bits(dst_b)
+			src_u : std.pointer_sized = std.reinterpret_bits(src_b)
+			forward : std.u1 = std.integer.is_less_equal(dst_u, src_u)
+			fwd_b : block = {
+				ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(ctr, zero)
+				more : block = {
+					i : std.pointer_sized = std.pointers.load(ctr)
+					go : std.u1 = std.integer.is_less(i, count)
+					_ : _ = std.block_result(go)
+				}
+				step : block = {
+					i : std.pointer_sized = std.pointers.load(ctr)
+					off : std.pointer_difference = std.reinterpret_bits(i)
+					sp : std.byte_pointer = std.pointers.offset(src_b, off)
+					dp : std.byte_pointer = std.pointers.offset(dst_b, off)
+					val : std.u8 = std.pointers.load(sp)
+					_ : std.u8 = std.pointers.store(dp, val)
+					next_i : std.pointer_sized = std.integer.add(i, one)
+					_ : std.pointer_sized = std.pointers.store(ctr, next_i)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(more, step)
+				_ : _ = std.block_result(std.nothing)
+			}
+			bwd_b : block = {
+				ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(ctr, count)
+				more : block = {
+					i : std.pointer_sized = std.pointers.load(ctr)
+					go : std.u1 = std.integer.is_greater(i, zero)
+					_ : _ = std.block_result(go)
+				}
+				step : block = {
+					i : std.pointer_sized = std.pointers.load(ctr)
+					idx : std.pointer_sized = std.integer.subtract(i, one)
+					off : std.pointer_difference = std.reinterpret_bits(idx)
+					sp : std.byte_pointer = std.pointers.offset(src_b, off)
+					dp : std.byte_pointer = std.pointers.offset(dst_b, off)
+					val : std.u8 = std.pointers.load(sp)
+					_ : std.u8 = std.pointers.store(dp, val)
+					_ : std.pointer_sized = std.pointers.store(ctr, idx)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(more, step)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(forward, fwd_b, bwd_b)
+			_ : _ = std.return(destination)
+		}
+		move_symbol : std.null_terminated_string = "std.memory.move"
+		_ : _ = std.symbols.set_symbol_name(move, move_symbol)
+
+		set : (Tdst: deduced type, destination: Tdst, value: std.u8, count: std.pointer_sized) -> Tdst = {
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			dst_b : std.byte_pointer = std.reinterpret_bits(destination)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			more : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				go : std.u1 = std.integer.is_less(i, count)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				off : std.pointer_difference = std.reinterpret_bits(i)
+				dp : std.byte_pointer = std.pointers.offset(dst_b, off)
+				_ : std.u8 = std.pointers.store(dp, value)
+				next_i : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, next_i)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(destination)
+		}
+		set_symbol : std.null_terminated_string = "std.memory.set"
+		_ : _ = std.symbols.set_symbol_name(set, set_symbol)
+
+		compare : (Tleft: deduced type, Tright: deduced type, left: Tleft, right: Tright, count: std.pointer_sized) -> std.pointer_difference = {
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero_d_c : std.pointer_difference = 0
+			pos1_c : std.pointer_difference = 1
+			neg1_c : std.pointer_difference = -1
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			zero_d : std.pointer_difference = std.comptime_to_runtime(zero_d_c)
+			pos1 : std.pointer_difference = std.comptime_to_runtime(pos1_c)
+			neg1 : std.pointer_difference = std.comptime_to_runtime(neg1_c)
+			left_b : std.byte_pointer = std.reinterpret_bits(left)
+			right_b : std.byte_pointer = std.reinterpret_bits(right)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			res : std.pointer_difference_pointer = std.stack.allocate(std.pointer_difference)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			_ : std.pointer_difference = std.pointers.store(res, zero_d)
+			more : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				cur : std.pointer_difference = std.pointers.load(res)
+				in_bounds : std.u1 = std.integer.is_less(i, count)
+				still_eq : std.u1 = std.integer.is_equal(cur, zero_d)
+				go : std.u1 = std.logical_and(in_bounds, still_eq)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				off : std.pointer_difference = std.reinterpret_bits(i)
+				lp : std.byte_pointer = std.pointers.offset(left_b, off)
+				rp : std.byte_pointer = std.pointers.offset(right_b, off)
+				lb : std.u8 = std.pointers.load(lp)
+				rb : std.u8 = std.pointers.load(rp)
+				diff : std.u1 = std.integer.is_not_equal(lb, rb)
+				record : block = {
+					lt : std.u1 = std.integer.is_less(lb, rb)
+					lt_b : block = { _ : _ = std.block_result(neg1) ; }
+					gt_b : block = { _ : _ = std.block_result(pos1) ; }
+					sign : std.pointer_difference = std.if(lt, lt_b, gt_b)
+					_ : std.pointer_difference = std.pointers.store(res, sign)
+					_ : _ = std.block_result(std.nothing)
+				}
+				skip : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(diff, record, skip)
+				next_i : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, next_i)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			out : std.pointer_difference = std.pointers.load(res)
+			_ : _ = std.return(out)
+		}
+		compare_symbol : std.null_terminated_string = "std.memory.compare"
+		_ : _ = std.symbols.set_symbol_name(compare, compare_symbol)
+	}
+
+	// Emulated hint fallbacks (`std.expect` inlines directly to `value`; `std.prefetch` is a no-op when no hardware prefetch override is supplied).
+	expect_t : type = (T: deduced type, value: T, expected: T) -> T
+	_ : type = std.functions.always_inline(expect_t)
+	expect : expect_t = {
+		_ : _ = std.return(value)
+	}
+	expect_symbol : std.null_terminated_string = "std.expect"
+	_ : _ = std.symbols.set_symbol_name(expect, expect_symbol)
+
+	prefetch_t : type = (Tptr: deduced type, pointer: Tptr, write: std.u1 = 0, locality: std.u8 = 3) -> void
+	_ : type = std.functions.always_inline(prefetch_t)
+	prefetch : prefetch_t = {
+		_ : _ = std.return(std.nothing)
+	}
+	prefetch_symbol : std.null_terminated_string = "std.prefetch"
+	_ : _ = std.symbols.set_symbol_name(prefetch, prefetch_symbol)
 }

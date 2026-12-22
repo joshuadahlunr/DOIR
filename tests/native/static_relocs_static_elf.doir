@@ -1,9 +1,9 @@
 // backends: backends.freestanding_elf.doir
 // Static non-PIE x86-64 `ET_EXEC` (zero dynamic imports) testing statically patched data relocations (`O-Reloc`, `MEM-Static`).
 
-u8 : alias = std.numbers.u8
-i32 : alias = std.numbers.i32
-u64 : alias = std.numbers.u64
+u8 : alias = std.u8
+i32 : alias = std.i32
+u64 : alias = std.u64
 byte_ptr : alias = std.byte_pointer
 
 bin_t : type = (a: i32, b: i32) -> i32
@@ -27,7 +27,7 @@ f_node_label : std.meta.entity = std.meta.entity_of(Node.label)
 f_node_op : std.meta.entity = std.meta.entity_of(Node.op)
 f_node_val : std.meta.entity = std.meta.entity_of(Node.val)
 
-tag_lit : std.c_string = "Z"
+tag_lit : std.null_terminated_string = "Z"
 tag_ro : byte_ptr = std.static.allocate_read_only(tag_lit)
 fp_add : bin_fp = std.functions.address(vt_add)
 

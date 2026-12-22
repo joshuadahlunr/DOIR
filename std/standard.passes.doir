@@ -141,8 +141,8 @@ passes : namespace = {
 	_ : type = compiler.always_comptime(half_vector_type_t)
 	half_vector_type : half_vector_type_t = {
 		two : std.pointer_sized = 2
-		elem : compiler.entity = std.meta.types.pointed_to_type(wide_vec_type)
-		lanes : std.pointer_sized = std.meta.types.vector_lane_count(wide_vec_type)
+		elem : compiler.entity = std.meta.types.element_type(wide_vec_type)
+		lanes : std.pointer_sized = std.meta.types.element_count(wide_vec_type)
 		half_lanes : std.pointer_sized = std.integer.divide(lanes, two)
 		out : compiler.entity = std.meta.types.vector(elem, half_lanes)
 		_ : _ = std.return(out)
@@ -251,7 +251,7 @@ passes : namespace = {
 		_ : _ = std.return(rt_ent)
 	}
 
-	// Checks whether `callee` is a pure lane-wise binary vector op (`add`, `subtract`, `multiply`, `divide`, `bitwise_*`, `maximum`, `minimum`, `is_equal`, `is_less`, `*_would_overflow`).
+	// Checks whether `callee` is a pure lane-wise binary vector op (`add`, `subtract`, `multiply`, `divide`, `bitwise_*`, `maximum`, `minimum`, `is_equal`, `is_not_equal`, `is_less`, `is_less_equal`, `is_greater`, `is_greater_equal`, `*_would_overflow`).
 	is_lane_binary_t : type = (callee: compiler.entity) -> std.u1
 	_ : type = compiler.always_comptime(is_lane_binary_t)
 	_ : type = std.functions.never_inline(is_lane_binary_t)
@@ -266,7 +266,11 @@ passes : namespace = {
 		e_max : compiler.entity = compiler.entity_of(std.vector.maximum)
 		e_min : compiler.entity = compiler.entity_of(std.vector.minimum)
 		e_eq : compiler.entity = compiler.entity_of(std.vector.is_equal)
+		e_ne : compiler.entity = compiler.entity_of(std.vector.is_not_equal)
 		e_lt : compiler.entity = compiler.entity_of(std.vector.is_less)
+		e_le : compiler.entity = compiler.entity_of(std.vector.is_less_equal)
+		e_gt : compiler.entity = compiler.entity_of(std.vector.is_greater)
+		e_ge : compiler.entity = compiler.entity_of(std.vector.is_greater_equal)
 		e_oa : compiler.entity = compiler.entity_of(std.vector.add_would_overflow)
 		e_os : compiler.entity = compiler.entity_of(std.vector.subtract_would_overflow)
 		e_om : compiler.entity = compiler.entity_of(std.vector.multiply_would_overflow)
@@ -280,10 +284,14 @@ passes : namespace = {
 		m7 : std.u1 = compiler.handle_equal(callee, e_max)
 		m8 : std.u1 = compiler.handle_equal(callee, e_min)
 		m9 : std.u1 = compiler.handle_equal(callee, e_eq)
-		m10 : std.u1 = compiler.handle_equal(callee, e_lt)
-		m11 : std.u1 = compiler.handle_equal(callee, e_oa)
-		m12 : std.u1 = compiler.handle_equal(callee, e_os)
-		m13 : std.u1 = compiler.handle_equal(callee, e_om)
+		m10 : std.u1 = compiler.handle_equal(callee, e_ne)
+		m11 : std.u1 = compiler.handle_equal(callee, e_lt)
+		m12 : std.u1 = compiler.handle_equal(callee, e_le)
+		m13 : std.u1 = compiler.handle_equal(callee, e_gt)
+		m14 : std.u1 = compiler.handle_equal(callee, e_ge)
+		m15 : std.u1 = compiler.handle_equal(callee, e_oa)
+		m16 : std.u1 = compiler.handle_equal(callee, e_os)
+		m17 : std.u1 = compiler.handle_equal(callee, e_om)
 		o1 : std.u1 = std.logical_or(m0, m1)
 		o2 : std.u1 = std.logical_or(o1, m2)
 		o3 : std.u1 = std.logical_or(o2, m3)
@@ -296,7 +304,11 @@ passes : namespace = {
 		o10 : std.u1 = std.logical_or(o9, m10)
 		o11 : std.u1 = std.logical_or(o10, m11)
 		o12 : std.u1 = std.logical_or(o11, m12)
-		out : std.u1 = std.logical_or(o12, m13)
+		o13 : std.u1 = std.logical_or(o12, m13)
+		o14 : std.u1 = std.logical_or(o13, m14)
+		o15 : std.u1 = std.logical_or(o14, m15)
+		o16 : std.u1 = std.logical_or(o15, m16)
+		out : std.u1 = std.logical_or(o16, m17)
 		_ : _ = std.return(out)
 	}
 
@@ -483,7 +495,7 @@ passes : namespace = {
 			has_k : std.u1 = std.integer.is_not_equal(k, miss)
 			ok : std.u1 = std.logical_and(s0, has_k)
 			emit_ins : block = {
-				lanes_t : std.pointer_sized = std.meta.types.vector_lane_count(res_type)
+				lanes_t : std.pointer_sized = std.meta.types.element_count(res_type)
 				lanes : compiler.u64 = std.numbers.widen(lanes_t)
 				one64 : compiler.u64 = 1
 				two64 : compiler.u64 = 2
@@ -605,7 +617,7 @@ passes : namespace = {
 			ok : std.u1 = std.logical_and(s0, has_k)
 			emit_ext : block = {
 				vec_t : compiler.entity = safe_type_of(a0)
-				lanes_t : std.pointer_sized = std.meta.types.vector_lane_count(vec_t)
+				lanes_t : std.pointer_sized = std.meta.types.element_count(vec_t)
 				lanes : compiler.u64 = std.numbers.widen(lanes_t)
 				one64 : compiler.u64 = 1
 				two64 : compiler.u64 = 2
@@ -642,15 +654,15 @@ passes : namespace = {
 			s0 : std.u1 = is_split(a0)
 			emit_bm : block = {
 				vec_t : compiler.entity = safe_type_of(a0)
-				lanes_t : std.pointer_sized = std.meta.types.vector_lane_count(vec_t)
+				lanes_t : std.pointer_sized = std.meta.types.element_count(vec_t)
 				lanes : compiler.u64 = std.numbers.widen(lanes_t)
 				two64 : compiler.u64 = 2
 				half_n : compiler.u64 = std.integer.divide(lanes, two64)
 				a0_lo : compiler.entity = get_half(a0, u0)
 				a0_hi : compiler.entity = get_half(a0, u1)
 				ps_t : compiler.entity = compiler.entity_of(std.pointer_sized)
-				shl_fn : compiler.entity = compiler.entity_of(std.shift_left)
-				bor_fn : compiler.entity = compiler.entity_of(std.bitwise_or)
+				shl_fn : compiler.entity = compiler.entity_of(std.integer.shift_left)
+				bor_fn : compiler.entity = compiler.entity_of(std.integer.bitwise_or)
 				m_lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, ps_t, callee)
 				_ : compiler.entity = compiler.builder.append_argument(m_lo, a0_lo)
 				m_hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, ps_t, callee)
@@ -755,9 +767,19 @@ passes : namespace = {
 	defer_block_attr : type = {}
 	defer_prev_attr : type = {}
 	defer_owner_attr : type = {}
+	defer_return_only_attr : type = {}
 	scope_prev_attr : type = {}
 	defer_head_attr : type = {}
 	unwind_cursor_attr : type = {}
+	fn_throws_head_attr : type = {}
+	stmt_next_throw_attr : type = {}
+	stmt_unwind_head_attr : type = {}
+	fn_exc_slot_attr : type = {}
+	fn_resume_lbl_attr : type = {}
+	block_lp_anchor_attr : type = {}
+	defer_lp_entry_attr : type = {}
+	defer_lp_body_attr : type = {}
+	fn_may_throw_attr : type = {}
 
 	defer_block_id : low_half_id_t = {
 		tag : compiler.entity = compiler.entity_of(defer_block_attr)
@@ -777,6 +799,12 @@ passes : namespace = {
 		_ : _ = std.return(id)
 	}
 
+	defer_return_only_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(defer_return_only_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
 	scope_prev_id : low_half_id_t = {
 		tag : compiler.entity = compiler.entity_of(scope_prev_attr)
 		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
@@ -791,6 +819,60 @@ passes : namespace = {
 
 	unwind_cursor_id : low_half_id_t = {
 		tag : compiler.entity = compiler.entity_of(unwind_cursor_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	fn_throws_head_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(fn_throws_head_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	stmt_next_throw_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(stmt_next_throw_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	stmt_unwind_head_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(stmt_unwind_head_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	fn_exc_slot_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(fn_exc_slot_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	fn_resume_lbl_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(fn_resume_lbl_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	block_lp_anchor_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(block_lp_anchor_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	defer_lp_entry_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(defer_lp_entry_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	defer_lp_body_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(defer_lp_body_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	fn_may_throw_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(fn_may_throw_attr)
 		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
 		_ : _ = std.return(id)
 	}
@@ -911,13 +993,453 @@ passes : namespace = {
 	_ : type = std.functions.never_inline(splice_defer_t)
 	splice_defer : splice_defer_t = {
 		cloned : compiler.entity = compiler.builder.clone_block(defer_block, target_block, before_stmt)
-		_ : void = enter_block_defers(cloned, compiler.invalid_entity, compiler.invalid_entity)
+		_ : void = enter_block_defers(cloned, compiler.invalid_entity, compiler.invalid_entity, compiler.invalid_entity)
 		void_ent : compiler.entity = compiler.entity_of(void)
 		run_ent : compiler.entity = compiler.entity_of(std.run_block)
 		call_ent : compiler.entity = compiler.builder.create_call(target_block, before_stmt, void_ent, run_ent)
 		_ : compiler.entity = compiler.builder.append_argument(call_ent, cloned)
 		two : compiler.pointer_sized = 2
 		_ : _ = std.return(two)
+	}
+
+	// Returns `true` when `target` is declared inside the `std` or `compiler` namespaces without mutating `target`.
+	is_in_std_or_compiler_t : type = (target: compiler.entity) -> std.u1
+	_ : type = compiler.always_comptime(is_in_std_or_compiler_t)
+	_ : type = std.functions.never_inline(is_in_std_or_compiler_t)
+	is_in_std_or_compiler : is_in_std_or_compiler_t = {
+		inv : std.u1 = compiler.handle_equal(target, compiler.invalid_entity)
+		ret_no : block = { _ : _ = std.block_result(std.false) ; }
+		chk_b : block = {
+			std_ent : compiler.entity = compiler.entity_of(std)
+			comp_ent : compiler.entity = compiler.entity_of(compiler)
+			m_std : std.u1 = compiler.handle_equal(target, std_ent)
+			m_cmp : std.u1 = compiler.handle_equal(target, comp_ent)
+			hit : std.u1 = std.logical_or(m_std, m_cmp)
+			ret_yes : block = { _ : _ = std.block_result(std.true) ; }
+			up_b : block = {
+				p : compiler.entity = parent_of(target)
+				same : std.u1 = compiler.handle_equal(p, target)
+				rec_b : block = {
+					r : std.u1 = is_in_std_or_compiler(p)
+					_ : _ = std.block_result(r)
+				}
+				r : std.u1 = std.if(same, ret_no, rec_b)
+				_ : _ = std.block_result(r)
+			}
+			r : std.u1 = std.if(hit, ret_yes, up_b)
+			_ : _ = std.block_result(r)
+		}
+		out : std.u1 = std.if(inv, ret_no, chk_b)
+		_ : _ = std.return(out)
+	}
+
+	// Returns `true` when `callee` (with type `fn_t`) may unwind with a foreign exception (`B-Defer`, `T-Optional`).
+	callee_may_throw_budget_t : type = (callee: compiler.entity, fn_t: compiler.entity, caller_blk: compiler.entity, budget: compiler.pointer_sized) -> std.u1
+	_ : type = compiler.always_comptime(callee_may_throw_budget_t)
+	_ : type = std.functions.never_inline(callee_may_throw_budget_t)
+	callee_may_throw_budget : callee_may_throw_budget_t = {
+		inv : std.u1 = compiler.handle_equal(callee, compiler.invalid_entity)
+		ret_no : block = { _ : _ = std.block_result(std.false) ; }
+		chk_non_inv : block = {
+			in_core : std.u1 = is_in_std_or_compiler(callee)
+			chk_user : block = {
+				is_td : std.u1 = compiler.attributes.has(callee, compiler.attributes.core.id_type_definition)
+				type_ent : compiler.entity = compiler.entity_of(type)
+				is_ty_t : std.u1 = compiler.handle_equal(fn_t, type_ent)
+				is_ctor : std.u1 = std.logical_or(is_td, is_ty_t)
+				chk_fn : block = {
+					nu_bit : compiler.u64 = compiler.attributes.flag_bits.no_unwind_flag
+					nu_c : std.u1 = has_flag(callee, nu_bit)
+					fn_t_inv : std.u1 = compiler.handle_equal(fn_t, compiler.invalid_entity)
+					nu_t_no : block = { _ : _ = std.block_result(std.false) ; }
+					nu_t_chk : block = {
+						nu_f : std.u1 = has_flag(fn_t, nu_bit)
+						_ : _ = std.block_result(nu_f)
+					}
+					nu_t : std.u1 = std.if(fn_t_inv, nu_t_no, nu_t_chk)
+					is_nu : std.u1 = std.logical_or(nu_c, nu_t)
+					chk_throw : block = {
+						has_body : std.u1 = compiler.attributes.has(callee, compiler.attributes.core.id_block)
+						def_b : block = {
+							is_self : std.u1 = compiler.handle_equal(callee, caller_blk)
+							self_no : block = { _ : _ = std.block_result(std.false) ; }
+							not_self : block = {
+								ps_ptr : type = std.types.pointer(compiler.pointer_sized)
+								b_ptr : ps_ptr = std.reinterpret_bits(budget)
+								zero_c : compiler.pointer_sized = 0
+								one_c : compiler.pointer_sized = 1
+								zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
+								one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+								rem : compiler.pointer_sized = std.pointers.load(b_ptr)
+								out_of_b : std.u1 = std.integer.is_equal(rem, zero)
+								exhausted : block = { _ : _ = std.block_result(std.false) ; }
+								walk_b : block = {
+									nrem : compiler.pointer_sized = std.integer.subtract(rem, one)
+									_ : compiler.pointer_sized = std.pointers.store(b_ptr, nrem)
+									r : std.u1 = block_body_may_throw_budget(callee, callee, budget)
+									_ : _ = std.block_result(r)
+								}
+								res : std.u1 = std.if(out_of_b, exhausted, walk_b)
+								_ : _ = std.block_result(res)
+							}
+							res : std.u1 = std.if(is_self, self_no, not_self)
+							_ : _ = std.block_result(res)
+						}
+						ext_b : block = { _ : _ = std.block_result(std.true) ; }
+						res : std.u1 = std.if(has_body, def_b, ext_b)
+						_ : _ = std.block_result(res)
+					}
+					res : std.u1 = std.if(is_nu, ret_no, chk_throw)
+					_ : _ = std.block_result(res)
+				}
+				res : std.u1 = std.if(is_ctor, ret_no, chk_fn)
+				_ : _ = std.block_result(res)
+			}
+			res : std.u1 = std.if(in_core, ret_no, chk_user)
+			_ : _ = std.block_result(res)
+		}
+		out : std.u1 = std.if(inv, ret_no, chk_non_inv)
+		_ : _ = std.return(out)
+	}
+
+	callee_may_throw_t : type = (callee: compiler.entity, fn_t: compiler.entity) -> std.u1
+	_ : type = compiler.always_comptime(callee_may_throw_t)
+	_ : type = std.functions.never_inline(callee_may_throw_t)
+	callee_may_throw : callee_may_throw_t = {
+		ps_ptr : type = std.types.pointer(compiler.pointer_sized)
+		b_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		cap_c : compiler.pointer_sized = 32
+		cap : compiler.pointer_sized = std.comptime_to_runtime(cap_c)
+		_ : compiler.pointer_sized = std.pointers.store(b_slot, cap)
+		b_addr : compiler.pointer_sized = std.reinterpret_bits(b_slot)
+		out : std.u1 = callee_may_throw_budget(callee, fn_t, compiler.invalid_entity, b_addr)
+		_ : _ = std.return(out)
+	}
+
+	// Returns `true` when any runtime call inside `blk_entity` or its nested `block` arguments may throw.
+	block_body_may_throw_budget_t : type = (blk_entity: compiler.entity, owner_fn: compiler.entity, budget: compiler.pointer_sized) -> std.u1
+	_ : type = compiler.always_comptime(block_body_may_throw_budget_t)
+	_ : type = std.functions.never_inline(block_body_may_throw_budget_t)
+	block_body_may_throw_budget : block_body_may_throw_budget_t = {
+		ps_ptr : type = std.types.pointer(compiler.pointer_sized)
+		zero_c : compiler.pointer_sized = 0
+		one_c : compiler.pointer_sized = 1
+		zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
+		one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+		idx_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		hit_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(idx_slot, zero)
+		_ : compiler.pointer_sized = std.pointers.store(hit_slot, zero)
+		cnt : compiler.pointer_sized = block_count(blk_entity)
+		defer_ent : compiler.entity = compiler.entity_of(std.defer)
+		blk_ty : compiler.entity = compiler.entity_of(block)
+		no_op : block = { _ : _ = std.block_result(std.nothing) ; }
+		more : block = {
+			i : compiler.pointer_sized = std.pointers.load(idx_slot)
+			h : compiler.pointer_sized = std.pointers.load(hit_slot)
+			in_b : std.u1 = std.integer.is_less(i, cnt)
+			no_h : std.u1 = std.integer.is_equal(h, zero)
+			go : std.u1 = std.logical_and(in_b, no_h)
+			_ : _ = std.block_result(go)
+		}
+		step : block = {
+			i : compiler.pointer_sized = std.pointers.load(idx_slot)
+			st : compiler.entity = compiler.builder.statement_at(blk_entity, i)
+			is_c : std.u1 = compiler.attributes.has(st, compiler.attributes.core.id_call_information)
+			chk_c : block = {
+				cal : compiler.entity = callee_of(st)
+				defer_ret_ent : compiler.entity = compiler.entity_of(std.defer_on_return)
+				is_def0 : std.u1 = compiler.handle_equal(cal, defer_ent)
+				is_def1 : std.u1 = compiler.handle_equal(cal, defer_ret_ent)
+				is_def : std.u1 = std.logical_or(is_def0, is_def1)
+				not_def : block = {
+					ft : compiler.entity = safe_type_of(cal)
+					ft_inv : std.u1 = compiler.handle_equal(ft, compiler.invalid_entity)
+					ct_no : block = { _ : _ = std.block_result(std.false) ; }
+					ct_chk : block = {
+						ct : std.u1 = has_flag(ft, compiler.attributes.flag_bits.always_comptime)
+						_ : _ = std.block_result(ct)
+					}
+					is_ct : std.u1 = std.if(ft_inv, ct_no, ct_chk)
+					chk_rt : block = {
+						direct_t : std.u1 = callee_may_throw_budget(cal, ft, owner_fn, budget)
+						mark_hit : block = {
+							_ : compiler.pointer_sized = std.pointers.store(hit_slot, one)
+							_ : _ = std.block_result(std.nothing)
+						}
+						chk_args : block = {
+							acnt : compiler.pointer_sized = arg_count_of(st)
+							ai_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+							_ : compiler.pointer_sized = std.pointers.store(ai_slot, zero)
+							m_a : block = {
+								ai : compiler.pointer_sized = std.pointers.load(ai_slot)
+								h : compiler.pointer_sized = std.pointers.load(hit_slot)
+								a_in : std.u1 = std.integer.is_less(ai, acnt)
+								a_nh : std.u1 = std.integer.is_equal(h, zero)
+								go : std.u1 = std.logical_and(a_in, a_nh)
+								_ : _ = std.block_result(go)
+							}
+							s_a : block = {
+								ai : compiler.pointer_sized = std.pointers.load(ai_slot)
+								a : compiler.entity = compiler.builder.argument_at(st, ai)
+								hb : std.u1 = compiler.attributes.has(a, compiler.attributes.core.id_block)
+								chk_b : block = {
+									aty : compiler.entity = safe_type_of(a)
+									is_b : std.u1 = compiler.handle_equal(aty, blk_ty)
+									do_b : block = {
+										sub_t : std.u1 = block_body_may_throw_budget(a, owner_fn, budget)
+										_ : void = std.if(sub_t, mark_hit, no_op)
+										_ : _ = std.block_result(std.nothing)
+									}
+									_ : void = std.if(is_b, do_b, no_op)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(hb, chk_b, no_op)
+								nai : compiler.pointer_sized = std.integer.add(ai, one)
+								_ : compiler.pointer_sized = std.pointers.store(ai_slot, nai)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.while(m_a, s_a)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(direct_t, mark_hit, chk_args)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_ct, no_op, chk_rt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_def, no_op, not_def)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_c, chk_c, no_op)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(more, step)
+		h_val : compiler.pointer_sized = std.pointers.load(hit_slot)
+		out : std.u1 = std.integer.is_not_equal(h_val, zero)
+		_ : _ = std.return(out)
+	}
+
+	// Records throwing call `stmt` under active defer `defer_head` on `fn_block`'s unwind worklist.
+	record_throwing_call_t : type = (fn_block: compiler.entity, stmt: compiler.entity, defer_head: compiler.entity) -> void
+	_ : type = compiler.always_comptime(record_throwing_call_t)
+	_ : type = std.functions.never_inline(record_throwing_call_t)
+	record_throwing_call : record_throwing_call_t = {
+		thid : compiler.pointer_sized = fn_throws_head_id()
+		ntid : compiler.pointer_sized = stmt_next_throw_id()
+		uhid : compiler.pointer_sized = stmt_unwind_head_id()
+		has_prev : std.u1 = compiler.attributes.has(fn_block, thid)
+		read_prev : block = {
+			p : compiler.entity = compiler.attributes.get(fn_block, thid)
+			_ : _ = std.block_result(p)
+		}
+		no_prev : block = { _ : _ = std.block_result(stmt) ; }
+		prev_ent : compiler.entity = std.if(has_prev, read_prev, no_prev)
+		_ : compiler.entity = compiler.attributes.set(stmt, ntid, prev_ent)
+		_ : compiler.entity = compiler.attributes.set(stmt, uhid, defer_head)
+		_ : compiler.entity = compiler.attributes.set(fn_block, thid, stmt)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Ensures `fn_block` has its exception-pointer stack slot and tail `std.unwind.resume` landing block.
+	ensure_fn_unwind_tail_t : type = (fn_block: compiler.entity) -> compiler.entity
+	_ : type = compiler.always_comptime(ensure_fn_unwind_tail_t)
+	_ : type = std.functions.never_inline(ensure_fn_unwind_tail_t)
+	ensure_fn_unwind_tail : ensure_fn_unwind_tail_t = {
+		rid : compiler.pointer_sized = fn_resume_lbl_id()
+		has_r : std.u1 = compiler.attributes.has(fn_block, rid)
+		ret_existing : block = {
+			r : compiler.entity = compiler.attributes.get(fn_block, rid)
+			_ : _ = std.block_result(r)
+		}
+		create_tail : block = {
+			zero_c : compiler.pointer_sized = 0
+			one_c : compiler.pointer_sized = 1
+			zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+			cnt : compiler.pointer_sized = block_count(fn_block)
+			first_st : compiler.entity = compiler.builder.statement_at(fn_block, zero)
+			last_idx : compiler.pointer_sized = std.integer.subtract(cnt, one)
+			last_st : compiler.entity = compiler.builder.statement_at(fn_block, last_idx)
+
+			bp_ty : compiler.entity = compiler.entity_of(std.byte_pointer)
+			bpp_ty : compiler.entity = compiler.entity_of(std.byte_pointer_pointer)
+			lbl_ty : compiler.entity = compiler.entity_of(std.label)
+			void_ty : compiler.entity = compiler.entity_of(void)
+			alloc_fn : compiler.entity = compiler.entity_of(std.stack.allocate)
+			pl_fn : compiler.entity = compiler.entity_of(std.place_label)
+			jt_fn : compiler.entity = compiler.entity_of(std.jump_to)
+			load_fn : compiler.entity = compiler.entity_of(std.pointers.load)
+			res_fn : compiler.entity = compiler.entity_of(std.unwind.resume)
+
+			exc_slot : compiler.entity = compiler.builder.create_call(fn_block, first_st, bpp_ty, alloc_fn)
+			_ : compiler.entity = compiler.builder.append_argument(exc_slot, bp_ty)
+
+			skip_lbl : compiler.entity = compiler.builder.create_call(fn_block, last_st, lbl_ty, pl_fn)
+			j_skip : compiler.entity = compiler.builder.create_call(fn_block, skip_lbl, void_ty, jt_fn)
+			_ : compiler.entity = compiler.builder.append_argument(j_skip, skip_lbl)
+
+			res_lbl : compiler.entity = compiler.builder.create_call(fn_block, skip_lbl, lbl_ty, pl_fn)
+			loaded_exc : compiler.entity = compiler.builder.create_call(fn_block, skip_lbl, bp_ty, load_fn)
+			_ : compiler.entity = compiler.builder.append_argument(loaded_exc, exc_slot)
+			res_call : compiler.entity = compiler.builder.create_call(fn_block, skip_lbl, void_ty, res_fn)
+			_ : compiler.entity = compiler.builder.append_argument(res_call, loaded_exc)
+
+			esid : compiler.pointer_sized = fn_exc_slot_id()
+			aid : compiler.pointer_sized = block_lp_anchor_id()
+			_ : compiler.entity = compiler.attributes.set(fn_block, esid, exc_slot)
+			_ : compiler.entity = compiler.attributes.set(fn_block, rid, res_lbl)
+			_ : compiler.entity = compiler.attributes.set(fn_block, aid, res_lbl)
+			_ : _ = std.block_result(res_lbl)
+		}
+		out : compiler.entity = std.if(has_r, ret_existing, create_tail)
+		_ : _ = std.return(out)
+	}
+
+	// Ensures `owner_block` has a `jump_to(skip_lbl) ... skip_lbl` guard and returns the insertion anchor inside it.
+	ensure_block_lp_anchor_t : type = (owner_block: compiler.entity) -> compiler.entity
+	_ : type = compiler.always_comptime(ensure_block_lp_anchor_t)
+	_ : type = std.functions.never_inline(ensure_block_lp_anchor_t)
+	ensure_block_lp_anchor : ensure_block_lp_anchor_t = {
+		aid : compiler.pointer_sized = block_lp_anchor_id()
+		has_a : std.u1 = compiler.attributes.has(owner_block, aid)
+		ret_a : block = {
+			a : compiler.entity = compiler.attributes.get(owner_block, aid)
+			_ : _ = std.block_result(a)
+		}
+		mk_a : block = {
+			one_c : compiler.pointer_sized = 1
+			one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+			cnt : compiler.pointer_sized = block_count(owner_block)
+			last_idx : compiler.pointer_sized = std.integer.subtract(cnt, one)
+			last_st : compiler.entity = compiler.builder.statement_at(owner_block, last_idx)
+			void_ty : compiler.entity = compiler.entity_of(void)
+			lbl_ty : compiler.entity = compiler.entity_of(std.label)
+			pl_fn : compiler.entity = compiler.entity_of(std.place_label)
+			jt_fn : compiler.entity = compiler.entity_of(std.jump_to)
+			skip_lbl : compiler.entity = compiler.builder.create_call(owner_block, last_st, lbl_ty, pl_fn)
+			j_skip : compiler.entity = compiler.builder.create_call(owner_block, skip_lbl, void_ty, jt_fn)
+			_ : compiler.entity = compiler.builder.append_argument(j_skip, skip_lbl)
+			_ : compiler.entity = compiler.attributes.set(owner_block, aid, skip_lbl)
+			_ : _ = std.block_result(skip_lbl)
+		}
+		out : compiler.entity = std.if(has_a, ret_a, mk_a)
+		_ : _ = std.return(out)
+	}
+
+	// Lazily emits the chained O(N) cleanup landing pad for `defer_node` and returns its entry label.
+	ensure_lp_for_defer_t : type = (defer_node: compiler.entity, fn_block: compiler.entity) -> compiler.entity
+	_ : type = compiler.always_comptime(ensure_lp_for_defer_t)
+	_ : type = std.functions.never_inline(ensure_lp_for_defer_t)
+	ensure_lp_for_defer : ensure_lp_for_defer_t = {
+		leid : compiler.pointer_sized = defer_lp_entry_id()
+		lbid : compiler.pointer_sized = defer_lp_body_id()
+		has_e : std.u1 = compiler.attributes.has(defer_node, leid)
+		ret_e : block = {
+			e : compiler.entity = compiler.attributes.get(defer_node, leid)
+			_ : _ = std.block_result(e)
+		}
+		build_lp : block = {
+			pid : compiler.pointer_sized = defer_prev_id()
+			oid : compiler.pointer_sized = defer_owner_id()
+			bid : compiler.pointer_sized = defer_block_id()
+			prev_d : compiler.entity = compiler.attributes.get(defer_node, pid)
+			at_tail : std.u1 = compiler.handle_equal(prev_d, defer_node)
+			tail_tgt : block = {
+				rl : compiler.entity = ensure_fn_unwind_tail(fn_block)
+				_ : _ = std.block_result(rl)
+			}
+			prev_tgt : block = {
+				_ : compiler.entity = ensure_lp_for_defer(prev_d, fn_block)
+				pb : compiler.entity = compiler.attributes.get(prev_d, lbid)
+				_ : _ = std.block_result(pb)
+			}
+			next_target : compiler.entity = std.if(at_tail, tail_tgt, prev_tgt)
+
+			owner : compiler.entity = compiler.attributes.get(defer_node, oid)
+			dblk : compiler.entity = compiler.attributes.get(defer_node, bid)
+			anchor : compiler.entity = ensure_block_lp_anchor(owner)
+			esid : compiler.pointer_sized = fn_exc_slot_id()
+			exc_slot : compiler.entity = compiler.attributes.get(fn_block, esid)
+
+			bp_ty : compiler.entity = compiler.entity_of(std.byte_pointer)
+			void_ty : compiler.entity = compiler.entity_of(void)
+			lbl_ty : compiler.entity = compiler.entity_of(std.label)
+			pl_fn : compiler.entity = compiler.entity_of(std.place_label)
+			enter_fn : compiler.entity = compiler.entity_of(std.unwind.enter_landing_pad)
+			store_fn : compiler.entity = compiler.entity_of(std.pointers.store)
+			jt_fn : compiler.entity = compiler.entity_of(std.jump_to)
+
+			lp_entry : compiler.entity = compiler.builder.create_call(owner, anchor, lbl_ty, pl_fn)
+			exc_val : compiler.entity = compiler.builder.create_call(owner, anchor, bp_ty, enter_fn)
+			st_call : compiler.entity = compiler.builder.create_call(owner, anchor, bp_ty, store_fn)
+			_ : compiler.entity = compiler.builder.append_argument(st_call, exc_slot)
+			_ : compiler.entity = compiler.builder.append_argument(st_call, exc_val)
+			lp_body : compiler.entity = compiler.builder.create_call(owner, anchor, lbl_ty, pl_fn)
+			_ : compiler.pointer_sized = splice_defer(dblk, owner, anchor)
+			j_next : compiler.entity = compiler.builder.create_call(owner, anchor, void_ty, jt_fn)
+			_ : compiler.entity = compiler.builder.append_argument(j_next, next_target)
+
+			_ : compiler.entity = compiler.attributes.set(defer_node, leid, lp_entry)
+			_ : compiler.entity = compiler.attributes.set(defer_node, lbid, lp_body)
+			aid : compiler.pointer_sized = block_lp_anchor_id()
+			_ : compiler.entity = compiler.attributes.set(owner, aid, lp_entry)
+			_ : _ = std.block_result(lp_entry)
+		}
+		out : compiler.entity = std.if(has_e, ret_e, build_lp)
+		_ : _ = std.return(out)
+	}
+
+	// Emits all deferred cleanup landing pads and stamps `ExtraSuccessor` + `UnwindLsda` on recorded throwing calls in `fn_block`.
+	emit_fn_unwind_pads_t : type = (fn_block: compiler.entity) -> void
+	_ : type = compiler.always_comptime(emit_fn_unwind_pads_t)
+	_ : type = std.functions.never_inline(emit_fn_unwind_pads_t)
+	emit_fn_unwind_pads : emit_fn_unwind_pads_t = {
+		thid : compiler.pointer_sized = fn_throws_head_id()
+		has_t : std.u1 = compiler.attributes.has(fn_block, thid)
+		no_op : block = { _ : _ = std.block_result(std.nothing) ; }
+		do_emit : block = {
+			_ : compiler.entity = ensure_fn_unwind_tail(fn_block)
+			ntid : compiler.pointer_sized = stmt_next_throw_id()
+			uhid : compiler.pointer_sized = stmt_unwind_head_id()
+			cid : compiler.pointer_sized = unwind_cursor_id()
+			head_st : compiler.entity = compiler.attributes.get(fn_block, thid)
+			_ : compiler.entity = compiler.attributes.set(fn_block, cid, head_st)
+			ti0 : compiler.u64 = 0
+			cl1 : compiler.byte = 1
+			more : block = {
+				cur : compiler.entity = compiler.attributes.get(fn_block, cid)
+				at_end : std.u1 = compiler.handle_equal(cur, compiler.invalid_entity)
+				go : std.u1 = std.logical_not(at_end)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				cur : compiler.entity = compiler.attributes.get(fn_block, cid)
+				d_head : compiler.entity = compiler.attributes.get(cur, uhid)
+				lp_entry : compiler.entity = ensure_lp_for_defer(d_head, fn_block)
+				_ : compiler.entity = compiler.builder.add_extra_successor(cur, lp_entry)
+				lsda : compiler.attributes.core.unwind_lsda = compiler.attributes.core.unwind_lsda(lp_entry, compiler.invalid_entity, ti0, cl1)
+				_ : compiler.attributes.core.unwind_lsda = compiler.attributes.set(cur, compiler.attributes.core.id_unwind_lsda, lsda)
+				nxt : compiler.entity = compiler.attributes.get(cur, ntid)
+				same : std.u1 = compiler.handle_equal(nxt, cur)
+				done_b : block = {
+					_ : compiler.entity = compiler.attributes.set(fn_block, cid, compiler.invalid_entity)
+					_ : _ = std.block_result(std.nothing)
+				}
+				cont_b : block = {
+					_ : compiler.entity = compiler.attributes.set(fn_block, cid, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(same, done_b, cont_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(has_t, do_emit, no_op)
+		_ : _ = std.return(std.nothing)
 	}
 
 	// Unwinds active defers in LIFO order before `before_stmt` (`mode`: 0 block, 1 until `stop_block`, 2 all).
@@ -940,6 +1462,7 @@ passes : namespace = {
 			bid : compiler.pointer_sized = defer_block_id()
 			pid : compiler.pointer_sized = defer_prev_id()
 			oid : compiler.pointer_sized = defer_owner_id()
+			roid : compiler.pointer_sized = defer_return_only_id()
 			_ : compiler.entity = compiler.attributes.set(before_stmt, cid, defer_head)
 			has_more : block = {
 				cur : compiler.entity = compiler.attributes.get(before_stmt, cid)
@@ -969,11 +1492,21 @@ passes : namespace = {
 				}
 				should_run : std.u1 = std.if(is_m0, chk_m0, chk_outer)
 				do_splice : block = {
-					dblk : compiler.entity = compiler.attributes.get(cur, bid)
-					added : compiler.pointer_sized = splice_defer(dblk, current_block, before_stmt)
-					prev_total : compiler.pointer_sized = std.pointers.load(total_slot)
-					next_total : compiler.pointer_sized = std.integer.add(prev_total, added)
-					_ : compiler.pointer_sized = std.pointers.store(total_slot, next_total)
+					m2 : std.u8 = 2
+					is_m2 : std.u1 = std.integer.is_equal(mode, m2)
+					is_ro : std.u1 = compiler.attributes.has(cur, roid)
+					not_ro : std.u1 = std.logical_not(is_ro)
+					emit_this : std.u1 = std.logical_or(not_ro, is_m2)
+					do_emit_one : block = {
+						dblk : compiler.entity = compiler.attributes.get(cur, bid)
+						added : compiler.pointer_sized = splice_defer(dblk, current_block, before_stmt)
+						prev_total : compiler.pointer_sized = std.pointers.load(total_slot)
+						next_total : compiler.pointer_sized = std.integer.add(prev_total, added)
+						_ : compiler.pointer_sized = std.pointers.store(total_slot, next_total)
+						_ : _ = std.block_result(std.nothing)
+					}
+					skip_one : block = { _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(emit_this, do_emit_one, skip_one)
 					prev : compiler.entity = compiler.attributes.get(cur, pid)
 					at_tail : std.u1 = compiler.handle_equal(prev, cur)
 					set_done : block = {
@@ -1003,7 +1536,7 @@ passes : namespace = {
 	}
 
 	// Enters `arg` for defer lowering when `arg` is a `block`-typed entity.
-	walk_one_block_arg_t : type = (arg: compiler.entity, caller_block: compiler.entity, defer_head: compiler.entity) -> void
+	walk_one_block_arg_t : type = (arg: compiler.entity, caller_block: compiler.entity, defer_head: compiler.entity, active_fn: compiler.entity) -> void
 	_ : type = compiler.always_comptime(walk_one_block_arg_t)
 	_ : type = std.functions.never_inline(walk_one_block_arg_t)
 	walk_one_block_arg : walk_one_block_arg_t = {
@@ -1013,7 +1546,7 @@ passes : namespace = {
 			arg_ty : compiler.entity = safe_type_of(arg)
 			is_blk : std.u1 = compiler.handle_equal(arg_ty, blk_ty)
 			enter_b : block = {
-				_ : void = enter_block_defers(arg, caller_block, defer_head)
+				_ : void = enter_block_defers(arg, caller_block, defer_head, active_fn)
 				_ : _ = std.block_result(std.nothing)
 			}
 			skip_b : block = { _ : _ = std.block_result(std.nothing) ; }
@@ -1026,7 +1559,7 @@ passes : namespace = {
 	}
 
 	// Walks `block`-typed arguments of a runtime call under `caller_block` and `defer_head`, honoring comptime `std.if` (`C-Splice`).
-	walk_block_args_t : type = (call_stmt: compiler.entity, caller_block: compiler.entity, defer_head: compiler.entity) -> void
+	walk_block_args_t : type = (call_stmt: compiler.entity, caller_block: compiler.entity, defer_head: compiler.entity, active_fn: compiler.entity) -> void
 	_ : type = compiler.always_comptime(walk_block_args_t)
 	_ : type = std.functions.never_inline(walk_block_args_t)
 	walk_block_args : walk_block_args_t = {
@@ -1061,12 +1594,12 @@ passes : namespace = {
 					cond_true : std.u1 = std.integer.is_not_equal(bits, zero64)
 					walk_then : block = {
 						then_arg : compiler.entity = compiler.builder.argument_at(call_stmt, one)
-						_ : void = walk_one_block_arg(then_arg, caller_block, defer_head)
+						_ : void = walk_one_block_arg(then_arg, caller_block, defer_head, active_fn)
 						_ : _ = std.block_result(std.nothing)
 					}
 					walk_else : block = {
 						else_arg : compiler.entity = compiler.builder.argument_at(call_stmt, two)
-						_ : void = walk_one_block_arg(else_arg, caller_block, defer_head)
+						_ : void = walk_one_block_arg(else_arg, caller_block, defer_head, active_fn)
 						_ : _ = std.block_result(std.nothing)
 					}
 					_ : void = std.if(cond_true, walk_then, walk_else)
@@ -1093,7 +1626,7 @@ passes : namespace = {
 			step : block = {
 				cur : compiler.pointer_sized = std.pointers.load(arg_slot)
 				arg : compiler.entity = compiler.builder.argument_at(call_stmt, cur)
-				_ : void = walk_one_block_arg(arg, caller_block, defer_head)
+				_ : void = walk_one_block_arg(arg, caller_block, defer_head, active_fn)
 				next_i : compiler.pointer_sized = std.integer.add(cur, one)
 				_ : compiler.pointer_sized = std.pointers.store(arg_slot, next_i)
 				_ : _ = std.block_result(std.nothing)
@@ -1107,7 +1640,7 @@ passes : namespace = {
 	}
 
 	// Handles one call statement inside `enter_block_defers`; returns next statement index.
-	lower_defer_call_t : type = (block_entity: compiler.entity, stmt: compiler.entity, cur_idx: compiler.pointer_sized) -> compiler.pointer_sized
+	lower_defer_call_t : type = (block_entity: compiler.entity, stmt: compiler.entity, cur_idx: compiler.pointer_sized, active_fn: compiler.entity) -> compiler.pointer_sized
 	_ : type = compiler.always_comptime(lower_defer_call_t)
 	_ : type = std.functions.never_inline(lower_defer_call_t)
 	lower_defer_call : lower_defer_call_t = {
@@ -1116,7 +1649,10 @@ passes : namespace = {
 		next_one : compiler.pointer_sized = std.integer.add(cur_idx, one)
 		callee : compiler.entity = callee_of(stmt)
 		defer_ent : compiler.entity = compiler.entity_of(std.defer)
-		is_defer : std.u1 = compiler.handle_equal(callee, defer_ent)
+		defer_ret_ent : compiler.entity = compiler.entity_of(std.defer_on_return)
+		is_plain_defer : std.u1 = compiler.handle_equal(callee, defer_ent)
+		is_ret_defer : std.u1 = compiler.handle_equal(callee, defer_ret_ent)
+		is_defer : std.u1 = std.logical_or(is_plain_defer, is_ret_defer)
 		defer_case : block = {
 			dblk : compiler.entity = compiler.builder.argument_at(stmt, zero)
 			cur_head : compiler.entity = get_active_head(block_entity)
@@ -1128,9 +1664,16 @@ passes : namespace = {
 			pid : compiler.pointer_sized = defer_prev_id()
 			oid : compiler.pointer_sized = defer_owner_id()
 			hid : compiler.pointer_sized = defer_head_id()
+			roid : compiler.pointer_sized = defer_return_only_id()
 			_ : compiler.entity = compiler.attributes.set(stmt, bid, dblk)
 			_ : compiler.entity = compiler.attributes.set(stmt, pid, prev_val)
 			_ : compiler.entity = compiler.attributes.set(stmt, oid, block_entity)
+			mark_ro : block = {
+				_ : compiler.entity = compiler.attributes.mark(stmt, roid)
+				_ : _ = std.block_result(std.nothing)
+			}
+			skip_ro : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(is_ret_defer, mark_ro, skip_ro)
 			_ : compiler.entity = compiler.attributes.set(block_entity, hid, stmt)
 			_ : std.u1 = compiler.builder.remove_statement(block_entity, stmt)
 			_ : _ = std.block_result(cur_idx)
@@ -1209,7 +1752,22 @@ passes : namespace = {
 				skip_ct : block = { _ : _ = std.block_result(std.nothing) ; }
 				desc_args : block = {
 					cur_head : compiler.entity = get_active_head(block_entity)
-					_ : void = walk_block_args(stmt, block_entity, cur_head)
+					_ : void = walk_block_args(stmt, block_entity, cur_head, active_fn)
+					fn_is_inv : std.u1 = compiler.handle_equal(active_fn, compiler.invalid_entity)
+					hd_is_inv : std.u1 = compiler.handle_equal(cur_head, compiler.invalid_entity)
+					has_fn : std.u1 = std.logical_not(fn_is_inv)
+					has_hd : std.u1 = std.logical_not(hd_is_inv)
+					chk_uw : std.u1 = std.logical_and(has_fn, has_hd)
+					do_uw : block = {
+						may_t : std.u1 = callee_may_throw(callee, fn_t)
+						rec_t : block = {
+							_ : void = record_throwing_call(active_fn, stmt, cur_head)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(may_t, rec_t, skip_ct)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(chk_uw, do_uw, skip_ct)
 					_ : _ = std.block_result(std.nothing)
 				}
 				_ : void = std.if(is_ct, skip_ct, desc_args)
@@ -1222,8 +1780,8 @@ passes : namespace = {
 		_ : _ = std.return(out)
 	}
 
-	// Walks statements of `child_block` iteratively under `caller_block` and `initial_head`.
-	enter_block_defers_t : type = (child_block: compiler.entity, caller_block: compiler.entity, initial_head: compiler.entity) -> void
+	// Walks statements of `child_block` iteratively under `caller_block`, `initial_head`, and `active_fn`.
+	enter_block_defers_t : type = (child_block: compiler.entity, caller_block: compiler.entity, initial_head: compiler.entity, active_fn: compiler.entity) -> void
 	_ : type = compiler.always_comptime(enter_block_defers_t)
 	_ : type = std.functions.never_inline(enter_block_defers_t)
 	enter_block_defers : enter_block_defers_t = {
@@ -1296,7 +1854,7 @@ passes : namespace = {
 			stmt : compiler.entity = compiler.builder.statement_at(child_block, cur)
 			is_call : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
 			call_b : block = {
-				next_i : compiler.pointer_sized = lower_defer_call(child_block, stmt, cur)
+				next_i : compiler.pointer_sized = lower_defer_call(child_block, stmt, cur, active_fn)
 				_ : compiler.pointer_sized = std.pointers.store(idx_slot, next_i)
 				_ : _ = std.block_result(std.nothing)
 			}
@@ -1305,7 +1863,7 @@ passes : namespace = {
 				check_decl : block = {
 					is_ns : std.u1 = has_flag(stmt, compiler.attributes.flag_bits.namespace_flag)
 					enter_ns : block = {
-						_ : void = enter_block_defers(stmt, compiler.invalid_entity, compiler.invalid_entity)
+						_ : void = enter_block_defers(stmt, compiler.invalid_entity, compiler.invalid_entity, compiler.invalid_entity)
 						_ : _ = std.block_result(std.nothing)
 					}
 					chk_fn : block = {
@@ -1315,7 +1873,11 @@ passes : namespace = {
 						chk_sig : block = {
 							is_fn : std.u1 = compiler.attributes.has(st_ty, compiler.attributes.core.id_function_signature)
 							enter_fn : block = {
-								_ : void = enter_block_defers(stmt, compiler.invalid_entity, compiler.invalid_entity)
+								is_ct_fn : std.u1 = has_flag(st_ty, compiler.attributes.flag_bits.always_comptime)
+								ct_fn_arg : block = { _ : _ = std.block_result(compiler.invalid_entity) ; }
+								rt_fn_arg : block = { _ : _ = std.block_result(stmt) ; }
+								fn_owner : compiler.entity = std.if(is_ct_fn, ct_fn_arg, rt_fn_arg)
+								_ : void = enter_block_defers(stmt, compiler.invalid_entity, compiler.invalid_entity, fn_owner)
 								_ : _ = std.block_result(std.nothing)
 							}
 							_ : void = std.if(is_fn, enter_fn, no_op)
@@ -1337,6 +1899,13 @@ passes : namespace = {
 		}
 		_ : void = std.while(has_more, step)
 
+		is_fn_root : std.u1 = compiler.handle_equal(child_block, active_fn)
+		emit_uw_b : block = {
+			_ : void = emit_fn_unwind_pads(child_block)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_fn_root, emit_uw_b, no_op)
+
 		now_s : std.u1 = compiler.attributes.has(child_block, sid)
 		rest_s : block = {
 			_ : compiler.entity = compiler.attributes.set(child_block, sid, saved_s)
@@ -1352,9 +1921,9 @@ passes : namespace = {
 		_ : _ = std.return(std.nothing)
 	}
 
-	// Rewrites `std.defer(cleanup)` into LIFO-ordered clones of `std.run_block(cleanup)` before exiting terminators (`B-Defer`, `WF-Term`, `IR-Clone`).
+	// Rewrites `std.defer(cleanup)` into LIFO-ordered clones of `std.run_block(cleanup)` before exiting terminators and synthesizes chained unwind cleanup landing pads (`B-Defer`, `WF-Term`, `IR-Clone`).
 	export lower_defers : pass_t = {
-		_ : void = enter_block_defers(root, compiler.invalid_entity, compiler.invalid_entity)
+		_ : void = enter_block_defers(root, compiler.invalid_entity, compiler.invalid_entity, root)
 		_ : _ = std.return(std.nothing)
 	}
 

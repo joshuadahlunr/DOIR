@@ -1,0 +1,914 @@
+// Opt-in freestanding ASCII, UTF-8, numeric parsing/formatting, and fat-pointer string helpers (`fp.string`).
+// Keeps Unicode character tables strictly separate in `std/fp/unicode.doir` so ASCII/UTF-8 users pay zero table bloat.
+
+export fp : namespace = {
+	export string : namespace = {
+		internal ps_ptr : type = std.types.pointer(std.pointer_sized)
+		internal u64_ptr : type = std.types.pointer(std.u64)
+		internal u8_ptr : type = std.types.pointer(std.u8)
+		internal u1_ptr : type = std.types.pointer(std.u1)
+
+		// Decoded UTF-8 scalar value and consumed byte count (`0` bytes on invalid sequence).
+		export utf8_decode_result : type = {
+			codepoint : std.u32
+			bytes : std.u8
+		}
+
+		// Result of decimal unsigned integer parsing (`ok == 1` when valid and non-overflowing).
+		export parse_u64_result : type = {
+			value : std.u64
+			ok : std.u1
+		}
+
+		// Result of decimal signed integer parsing (`ok == 1` when valid and non-overflowing).
+		export parse_i64_result : type = {
+			value : std.i64
+			ok : std.u1
+		}
+
+		// Returns `1` if `ch` is an ASCII decimal digit (`'0'..'9'`).
+		export is_ascii_digit : (ch: std.u8) -> std.u1 = {
+			lo_c : std.u8 = 48
+			hi_c : std.u8 = 57
+			lo : std.u8 = std.comptime_to_runtime_if_needed(lo_c)
+			hi : std.u8 = std.comptime_to_runtime_if_needed(hi_c)
+			ge : std.u1 = std.integer.is_greater_equal(ch, lo)
+			le : std.u1 = std.integer.is_less_equal(ch, hi)
+			out : std.u1 = std.logical_and(ge, le)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` if `ch` is an ASCII letter (`'A'..'Z'` or `'a'..'z'`).
+		export is_ascii_alpha : (ch: std.u8) -> std.u1 = {
+			a_lo_c : std.u8 = 65
+			a_hi_c : std.u8 = 90
+			l_lo_c : std.u8 = 97
+			l_hi_c : std.u8 = 122
+			a_lo : std.u8 = std.comptime_to_runtime_if_needed(a_lo_c)
+			a_hi : std.u8 = std.comptime_to_runtime_if_needed(a_hi_c)
+			l_lo : std.u8 = std.comptime_to_runtime_if_needed(l_lo_c)
+			l_hi : std.u8 = std.comptime_to_runtime_if_needed(l_hi_c)
+			u1_a : std.u1 = std.integer.is_greater_equal(ch, a_lo)
+			u1_b : std.u1 = std.integer.is_less_equal(ch, a_hi)
+			is_up : std.u1 = std.logical_and(u1_a, u1_b)
+			l1_a : std.u1 = std.integer.is_greater_equal(ch, l_lo)
+			l1_b : std.u1 = std.integer.is_less_equal(ch, l_hi)
+			is_lo : std.u1 = std.logical_and(l1_a, l1_b)
+			out : std.u1 = std.logical_or(is_up, is_lo)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` if `ch` is an ASCII whitespace byte (`' '`, `'\t'`, `'\n'`, `'\r'`, `'\v'`, `'\f'`).
+		export is_ascii_space : (ch: std.u8) -> std.u1 = {
+			sp_c : std.u8 = 32
+			tb_c : std.u8 = 9
+			cr_c : std.u8 = 13
+			sp : std.u8 = std.comptime_to_runtime_if_needed(sp_c)
+			tb : std.u8 = std.comptime_to_runtime_if_needed(tb_c)
+			cr : std.u8 = std.comptime_to_runtime_if_needed(cr_c)
+			eq_sp : std.u1 = std.integer.is_equal(ch, sp)
+			ge_tb : std.u1 = std.integer.is_greater_equal(ch, tb)
+			le_cr : std.u1 = std.integer.is_less_equal(ch, cr)
+			in_ctl : std.u1 = std.logical_and(ge_tb, le_cr)
+			out : std.u1 = std.logical_or(eq_sp, in_ctl)
+			_ : _ = std.return(out)
+		}
+
+		// Lowercases ASCII `'A'..'Z'` and leaves all other bytes unchanged.
+		export to_ascii_lower : (ch: std.u8) -> std.u8 = {
+			lo_c : std.u8 = 65
+			hi_c : std.u8 = 90
+			d_c : std.u8 = 32
+			lo : std.u8 = std.comptime_to_runtime_if_needed(lo_c)
+			hi : std.u8 = std.comptime_to_runtime_if_needed(hi_c)
+			d : std.u8 = std.comptime_to_runtime_if_needed(d_c)
+			ge : std.u1 = std.integer.is_greater_equal(ch, lo)
+			le : std.u1 = std.integer.is_less_equal(ch, hi)
+			is_up : std.u1 = std.logical_and(ge, le)
+			conv_b : block = {
+				v : std.u8 = std.integer.add(ch, d)
+				_ : _ = std.block_result(v)
+			}
+			keep_b : block = { _ : _ = std.block_result(ch) }
+			out : std.u8 = std.if(is_up, conv_b, keep_b)
+			_ : _ = std.return(out)
+		}
+
+		// Uppercases ASCII `'a'..'z'` and leaves all other bytes unchanged.
+		export to_ascii_upper : (ch: std.u8) -> std.u8 = {
+			lo_c : std.u8 = 97
+			hi_c : std.u8 = 122
+			d_c : std.u8 = 32
+			lo : std.u8 = std.comptime_to_runtime_if_needed(lo_c)
+			hi : std.u8 = std.comptime_to_runtime_if_needed(hi_c)
+			d : std.u8 = std.comptime_to_runtime_if_needed(d_c)
+			ge : std.u1 = std.integer.is_greater_equal(ch, lo)
+			le : std.u1 = std.integer.is_less_equal(ch, hi)
+			is_lo : std.u1 = std.logical_and(ge, le)
+			conv_b : block = {
+				v : std.u8 = std.integer.subtract(ch, d)
+				_ : _ = std.block_result(v)
+			}
+			keep_b : block = { _ : _ = std.block_result(ch) }
+			out : std.u8 = std.if(is_lo, conv_b, keep_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the byte length of a NUL-terminated string, or `0` if `text` is null.
+		export c_length : (text: std.byte_pointer) -> std.pointer_sized = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			z8_c : std.u8 = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			z8 : std.u8 = std.comptime_to_runtime_if_needed(z8_c)
+			is_nil : std.u1 = std.pointers.is_null(text)
+			nil_b : block = { _ : _ = std.block_result(zero) }
+			scan_b : block = {
+				i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+				cond : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					off : std.pointer_difference = std.reinterpret_bits(idx)
+					p : std.byte_pointer = std.pointers.offset(text, off)
+					b : std.u8 = std.pointers.load(p)
+					nz : std.u1 = std.integer.is_not_equal(b, z8)
+					_ : _ = std.block_result(nz)
+				}
+				body : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					nxt : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				r : std.pointer_sized = std.pointers.load(i_cell)
+				_ : _ = std.block_result(r)
+			}
+			out : std.pointer_sized = std.if(is_nil, nil_b, scan_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` when byte slices `(a, a_len)` and `(b, b_len)` have identical length and bytes.
+		export equal : (a: std.byte_pointer, a_len: std.pointer_sized, b: std.byte_pointer, b_len: std.pointer_sized) -> std.u1 = {
+			same_len : std.u1 = std.integer.is_equal(a_len, b_len)
+			eq_b : block = {
+				zpd_c : std.pointer_difference = 0
+				zpd : std.pointer_difference = std.comptime_to_runtime_if_needed(zpd_c)
+				ord : std.pointer_difference = std.memory.compare(a, b, a_len)
+				ok : std.u1 = std.integer.is_equal(ord, zpd)
+				_ : _ = std.block_result(ok)
+			}
+			no_b : block = {
+				f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+				_ : _ = std.block_result(f_rt)
+			}
+			out : std.u1 = std.if(same_len, eq_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Lexicographically compares byte slices `(a, a_len)` and `(b, b_len)`, returning `< 0`, `0`, or `> 0`.
+		export compare : (a: std.byte_pointer, a_len: std.pointer_sized, b: std.byte_pointer, b_len: std.pointer_sized) -> std.i32 = {
+			z32_c : std.i32 = 0
+			p1_c : std.i32 = 1
+			m1_c : std.i32 = -1
+			z32 : std.i32 = std.comptime_to_runtime_if_needed(z32_c)
+			p1 : std.i32 = std.comptime_to_runtime_if_needed(p1_c)
+			m1 : std.i32 = std.comptime_to_runtime_if_needed(m1_c)
+			zpd_c : std.pointer_difference = 0
+			zpd : std.pointer_difference = std.comptime_to_runtime_if_needed(zpd_c)
+			common : std.pointer_sized = std.integer.minimum(a_len, b_len)
+			ord : std.pointer_difference = std.memory.compare(a, b, common)
+			diff : std.u1 = std.integer.is_not_equal(ord, zpd)
+			ret_ord : block = {
+				is_lt : std.u1 = std.integer.is_less(ord, zpd)
+				o_lt : block = { _ : _ = std.block_result(m1) }
+				o_gt : block = { _ : _ = std.block_result(p1) }
+				r : std.i32 = std.if(is_lt, o_lt, o_gt)
+				_ : _ = std.block_result(r)
+			}
+			cmp_len : block = {
+				lt : std.u1 = std.integer.is_less(a_len, b_len)
+				lt_b : block = { _ : _ = std.block_result(m1) }
+				ge_b : block = {
+					gt : std.u1 = std.integer.is_greater(a_len, b_len)
+					gt_b : block = { _ : _ = std.block_result(p1) }
+					eq_b : block = { _ : _ = std.block_result(z32) }
+					r : std.i32 = std.if(gt, gt_b, eq_b)
+					_ : _ = std.block_result(r)
+				}
+				r : std.i32 = std.if(lt, lt_b, ge_b)
+				_ : _ = std.block_result(r)
+			}
+			out : std.i32 = std.if(diff, ret_ord, cmp_len)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` when `(haystack, h_len)` starts with `(prefix, p_len)`.
+		export starts_with : (haystack: std.byte_pointer, h_len: std.pointer_sized, prefix: std.byte_pointer, p_len: std.pointer_sized) -> std.u1 = {
+			fits : std.u1 = std.integer.is_less_equal(p_len, h_len)
+			yes_b : block = {
+				ok : std.u1 = equal(haystack, p_len, prefix, p_len)
+				_ : _ = std.block_result(ok)
+			}
+			no_b : block = {
+				f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+				_ : _ = std.block_result(f_rt)
+			}
+			out : std.u1 = std.if(fits, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` when `(haystack, h_len)` ends with `(suffix, s_len)`.
+		export ends_with : (haystack: std.byte_pointer, h_len: std.pointer_sized, suffix: std.byte_pointer, s_len: std.pointer_sized) -> std.u1 = {
+			fits : std.u1 = std.integer.is_less_equal(s_len, h_len)
+			yes_b : block = {
+				start : std.pointer_sized = std.integer.subtract(h_len, s_len)
+				off : std.pointer_difference = std.reinterpret_bits(start)
+				tail_p : std.byte_pointer = std.pointers.offset(haystack, off)
+				ok : std.u1 = equal(tail_p, s_len, suffix, s_len)
+				_ : _ = std.block_result(ok)
+			}
+			no_b : block = {
+				f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+				_ : _ = std.block_result(f_rt)
+			}
+			out : std.u1 = std.if(fits, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Finds the first occurrence of `needle` in `(haystack, h_len)`, or returns `std.fat_pointers.not_found`.
+		export find_byte : (haystack: std.byte_pointer, h_len: std.pointer_sized, needle: std.u8) -> std.pointer_sized = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.not_found)
+			i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+			res_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+			_ : std.pointer_sized = std.pointers.store(res_cell, nf)
+			cond : block = {
+				cur : std.pointer_sized = std.pointers.load(res_cell)
+				not_yet : std.u1 = std.integer.is_equal(cur, nf)
+				idx : std.pointer_sized = std.pointers.load(i_cell)
+				in_b : std.u1 = std.integer.is_less(idx, h_len)
+				go : std.u1 = std.logical_and(not_yet, in_b)
+				_ : _ = std.block_result(go)
+			}
+			body : block = {
+				idx : std.pointer_sized = std.pointers.load(i_cell)
+				off : std.pointer_difference = std.reinterpret_bits(idx)
+				p : std.byte_pointer = std.pointers.offset(haystack, off)
+				b : std.u8 = std.pointers.load(p)
+				hit : std.u1 = std.integer.is_equal(b, needle)
+				set_b : block = {
+					_ : std.pointer_sized = std.pointers.store(res_cell, idx)
+					_ : _ = std.block_result(std.nothing)
+				}
+				skip_b : block = { _ : _ = std.block_result(std.nothing) }
+				_ : void = std.if(hit, set_b, skip_b)
+				nxt : std.pointer_sized = std.integer.add(idx, one)
+				_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : std.pointer_sized = std.pointers.load(res_cell)
+			_ : _ = std.return(out)
+		}
+
+		// Finds the first occurrence of `(needle, n_len)` in `(haystack, h_len)`, or returns `std.fat_pointers.not_found`.
+		export find_substring : (haystack: std.byte_pointer, h_len: std.pointer_sized, needle: std.byte_pointer, n_len: std.pointer_sized) -> std.pointer_sized = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			nf : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.not_found)
+			is_empty : std.u1 = std.integer.is_equal(n_len, zero)
+			empty_b : block = { _ : _ = std.block_result(zero) }
+			non_empty_b : block = {
+				fits : std.u1 = std.integer.is_less_equal(n_len, h_len)
+				no_fit : block = { _ : _ = std.block_result(nf) }
+				scan_b : block = {
+					limit_m1 : std.pointer_sized = std.integer.subtract(h_len, n_len)
+					limit : std.pointer_sized = std.integer.add(limit_m1, one)
+					i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+					res_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+					_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+					_ : std.pointer_sized = std.pointers.store(res_cell, nf)
+					cond : block = {
+						cur : std.pointer_sized = std.pointers.load(res_cell)
+						not_yet : std.u1 = std.integer.is_equal(cur, nf)
+						idx : std.pointer_sized = std.pointers.load(i_cell)
+						in_b : std.u1 = std.integer.is_less(idx, limit)
+						go : std.u1 = std.logical_and(not_yet, in_b)
+						_ : _ = std.block_result(go)
+					}
+					body : block = {
+						idx : std.pointer_sized = std.pointers.load(i_cell)
+						off : std.pointer_difference = std.reinterpret_bits(idx)
+						p : std.byte_pointer = std.pointers.offset(haystack, off)
+						hit : std.u1 = equal(p, n_len, needle, n_len)
+						set_b : block = {
+							_ : std.pointer_sized = std.pointers.store(res_cell, idx)
+							_ : _ = std.block_result(std.nothing)
+						}
+						skip_b : block = { _ : _ = std.block_result(std.nothing) }
+						_ : void = std.if(hit, set_b, skip_b)
+						nxt : std.pointer_sized = std.integer.add(idx, one)
+						_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(cond, body)
+					r : std.pointer_sized = std.pointers.load(res_cell)
+					_ : _ = std.block_result(r)
+				}
+				r : std.pointer_sized = std.if(fits, scan_b, no_fit)
+				_ : _ = std.block_result(r)
+			}
+			out : std.pointer_sized = std.if(is_empty, empty_b, non_empty_b)
+			_ : _ = std.return(out)
+		}
+
+		// Decodes one UTF-8 scalar value from `(data, len)`, rejecting overlong encodings and surrogates.
+		export utf8_decode : (data: std.byte_pointer, len: std.pointer_sized) -> utf8_decode_result = {
+			z_c : std.pointer_sized = 0
+			c2_c : std.pointer_sized = 2
+			c3_c : std.pointer_sized = 3
+			c4_c : std.pointer_sized = 4
+			z32_c : std.u32 = 0
+			z8_c : std.u8 = 0
+			b1_c : std.u8 = 1
+			b2_c : std.u8 = 2
+			b3_c : std.u8 = 3
+			b4_c : std.u8 = 4
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			c2 : std.pointer_sized = std.comptime_to_runtime_if_needed(c2_c)
+			c3 : std.pointer_sized = std.comptime_to_runtime_if_needed(c3_c)
+			c4 : std.pointer_sized = std.comptime_to_runtime_if_needed(c4_c)
+			z32 : std.u32 = std.comptime_to_runtime_if_needed(z32_c)
+			z8 : std.u8 = std.comptime_to_runtime_if_needed(z8_c)
+			b1 : std.u8 = std.comptime_to_runtime_if_needed(b1_c)
+			b2 : std.u8 = std.comptime_to_runtime_if_needed(b2_c)
+			b3 : std.u8 = std.comptime_to_runtime_if_needed(b3_c)
+			b4 : std.u8 = std.comptime_to_runtime_if_needed(b4_c)
+			bad : utf8_decode_result = utf8_decode_result(z32, z8)
+
+			empty : std.u1 = std.integer.is_equal(len, zero)
+			ret_bad : block = { _ : _ = std.block_result(bad) }
+			decode_b : block = {
+				m80_c : std.u8 = 0x80
+				mC0_c : std.u8 = 0xC0
+				mE0_c : std.u8 = 0xE0
+				mF0_c : std.u8 = 0xF0
+				mF8_c : std.u8 = 0xF8
+				m3F_c : std.u8 = 0x3F
+				m1F_c : std.u8 = 0x1F
+				m0F_c : std.u8 = 0x0F
+				m07_c : std.u8 = 0x07
+				m80 : std.u8 = std.comptime_to_runtime_if_needed(m80_c)
+				mC0 : std.u8 = std.comptime_to_runtime_if_needed(mC0_c)
+				mE0 : std.u8 = std.comptime_to_runtime_if_needed(mE0_c)
+				mF0 : std.u8 = std.comptime_to_runtime_if_needed(mF0_c)
+				mF8 : std.u8 = std.comptime_to_runtime_if_needed(mF8_c)
+				m3F : std.u8 = std.comptime_to_runtime_if_needed(m3F_c)
+				m1F : std.u8 = std.comptime_to_runtime_if_needed(m1F_c)
+				m0F : std.u8 = std.comptime_to_runtime_if_needed(m0F_c)
+				m07 : std.u8 = std.comptime_to_runtime_if_needed(m07_c)
+				s6_c : std.u32 = 6
+				s12_c : std.u32 = 12
+				s18_c : std.u32 = 18
+				s6 : std.u32 = std.comptime_to_runtime_if_needed(s6_c)
+				s12 : std.u32 = std.comptime_to_runtime_if_needed(s12_c)
+				s18 : std.u32 = std.comptime_to_runtime_if_needed(s18_c)
+
+				x0 : std.u8 = std.pointers.load(data)
+				is_1 : std.u1 = std.integer.is_less(x0, m80)
+				dec1 : block = {
+					cp : std.u32 = std.numbers.widen(x0)
+					r : utf8_decode_result = utf8_decode_result(cp, b1)
+					_ : _ = std.block_result(r)
+				}
+				dec_multi : block = {
+					t2 : std.u8 = std.bitwise_and(x0, mE0)
+					is_2 : std.u1 = std.integer.is_equal(t2, mC0)
+					dec2 : block = {
+						ok_l : std.u1 = std.integer.is_greater_equal(len, c2)
+						do2 : block = {
+							d1_c : std.pointer_difference = 1
+							d1 : std.pointer_difference = std.comptime_to_runtime_if_needed(d1_c)
+							p1 : std.byte_pointer = std.pointers.offset(data, d1)
+							x1 : std.u8 = std.pointers.load(p1)
+							c1_m : std.u8 = std.bitwise_and(x1, mC0)
+							c1_ok : std.u1 = std.integer.is_equal(c1_m, m80)
+							lo0 : std.u8 = std.bitwise_and(x0, m1F)
+							lo1 : std.u8 = std.bitwise_and(x1, m3F)
+							w0 : std.u32 = std.numbers.widen(lo0)
+							w1 : std.u32 = std.numbers.widen(lo1)
+							sh0 : std.u32 = std.shift_left(w0, s6)
+							cp : std.u32 = std.bitwise_or(sh0, w1)
+							min2_c : std.u32 = 0x80
+							min2 : std.u32 = std.comptime_to_runtime_if_needed(min2_c)
+							ge_min : std.u1 = std.integer.is_greater_equal(cp, min2)
+							good : std.u1 = std.logical_and(c1_ok, ge_min)
+							ok_b : block = {
+								r : utf8_decode_result = utf8_decode_result(cp, b2)
+								_ : _ = std.block_result(r)
+							}
+							r : utf8_decode_result = std.if(good, ok_b, ret_bad)
+							_ : _ = std.block_result(r)
+						}
+						r : utf8_decode_result = std.if(ok_l, do2, ret_bad)
+						_ : _ = std.block_result(r)
+					}
+					dec34 : block = {
+						t3 : std.u8 = std.bitwise_and(x0, mF0)
+						is_3 : std.u1 = std.integer.is_equal(t3, mE0)
+						dec3 : block = {
+							ok_l : std.u1 = std.integer.is_greater_equal(len, c3)
+							do3 : block = {
+								d1_c : std.pointer_difference = 1
+								d2_c : std.pointer_difference = 2
+								d1 : std.pointer_difference = std.comptime_to_runtime_if_needed(d1_c)
+								d2 : std.pointer_difference = std.comptime_to_runtime_if_needed(d2_c)
+								p1 : std.byte_pointer = std.pointers.offset(data, d1)
+								p2 : std.byte_pointer = std.pointers.offset(data, d2)
+								x1 : std.u8 = std.pointers.load(p1)
+								x2 : std.u8 = std.pointers.load(p2)
+								c1_m : std.u8 = std.bitwise_and(x1, mC0)
+								c2_m : std.u8 = std.bitwise_and(x2, mC0)
+								c1_ok : std.u1 = std.integer.is_equal(c1_m, m80)
+								c2_ok : std.u1 = std.integer.is_equal(c2_m, m80)
+								cont_ok : std.u1 = std.logical_and(c1_ok, c2_ok)
+								lo0 : std.u8 = std.bitwise_and(x0, m0F)
+								lo1 : std.u8 = std.bitwise_and(x1, m3F)
+								lo2 : std.u8 = std.bitwise_and(x2, m3F)
+								w0 : std.u32 = std.numbers.widen(lo0)
+								w1 : std.u32 = std.numbers.widen(lo1)
+								w2 : std.u32 = std.numbers.widen(lo2)
+								sh0 : std.u32 = std.shift_left(w0, s12)
+								sh1 : std.u32 = std.shift_left(w1, s6)
+								cp01 : std.u32 = std.bitwise_or(sh0, sh1)
+								cp : std.u32 = std.bitwise_or(cp01, w2)
+								min3_c : std.u32 = 0x800
+								sur_lo_c : std.u32 = 0xD800
+								sur_hi_c : std.u32 = 0xDFFF
+								min3 : std.u32 = std.comptime_to_runtime_if_needed(min3_c)
+								sur_lo : std.u32 = std.comptime_to_runtime_if_needed(sur_lo_c)
+								sur_hi : std.u32 = std.comptime_to_runtime_if_needed(sur_hi_c)
+								ge_min : std.u1 = std.integer.is_greater_equal(cp, min3)
+								s_ge : std.u1 = std.integer.is_greater_equal(cp, sur_lo)
+								s_le : std.u1 = std.integer.is_less_equal(cp, sur_hi)
+								is_sur : std.u1 = std.logical_and(s_ge, s_le)
+								not_sur : std.u1 = std.logical_not(is_sur)
+								ok1 : std.u1 = std.logical_and(cont_ok, ge_min)
+								good : std.u1 = std.logical_and(ok1, not_sur)
+								ok_b : block = {
+									r : utf8_decode_result = utf8_decode_result(cp, b3)
+									_ : _ = std.block_result(r)
+								}
+								r : utf8_decode_result = std.if(good, ok_b, ret_bad)
+								_ : _ = std.block_result(r)
+							}
+							r : utf8_decode_result = std.if(ok_l, do3, ret_bad)
+							_ : _ = std.block_result(r)
+						}
+						dec4 : block = {
+							t4 : std.u8 = std.bitwise_and(x0, mF8)
+							is_4 : std.u1 = std.integer.is_equal(t4, mF0)
+							ok_l : std.u1 = std.integer.is_greater_equal(len, c4)
+							can4 : std.u1 = std.logical_and(is_4, ok_l)
+							do4 : block = {
+								d1_c : std.pointer_difference = 1
+								d2_c : std.pointer_difference = 2
+								d3_c : std.pointer_difference = 3
+								d1 : std.pointer_difference = std.comptime_to_runtime_if_needed(d1_c)
+								d2 : std.pointer_difference = std.comptime_to_runtime_if_needed(d2_c)
+								d3 : std.pointer_difference = std.comptime_to_runtime_if_needed(d3_c)
+								p1 : std.byte_pointer = std.pointers.offset(data, d1)
+								p2 : std.byte_pointer = std.pointers.offset(data, d2)
+								p3 : std.byte_pointer = std.pointers.offset(data, d3)
+								x1 : std.u8 = std.pointers.load(p1)
+								x2 : std.u8 = std.pointers.load(p2)
+								x3 : std.u8 = std.pointers.load(p3)
+								c1_m : std.u8 = std.bitwise_and(x1, mC0)
+								c2_m : std.u8 = std.bitwise_and(x2, mC0)
+								c3_m : std.u8 = std.bitwise_and(x3, mC0)
+								c1_ok : std.u1 = std.integer.is_equal(c1_m, m80)
+								c2_ok : std.u1 = std.integer.is_equal(c2_m, m80)
+								c3_ok : std.u1 = std.integer.is_equal(c3_m, m80)
+								c12 : std.u1 = std.logical_and(c1_ok, c2_ok)
+								cont_ok : std.u1 = std.logical_and(c12, c3_ok)
+								lo0 : std.u8 = std.bitwise_and(x0, m07)
+								lo1 : std.u8 = std.bitwise_and(x1, m3F)
+								lo2 : std.u8 = std.bitwise_and(x2, m3F)
+								lo3 : std.u8 = std.bitwise_and(x3, m3F)
+								w0 : std.u32 = std.numbers.widen(lo0)
+								w1 : std.u32 = std.numbers.widen(lo1)
+								w2 : std.u32 = std.numbers.widen(lo2)
+								w3 : std.u32 = std.numbers.widen(lo3)
+								sh0 : std.u32 = std.shift_left(w0, s18)
+								sh1 : std.u32 = std.shift_left(w1, s12)
+								sh2 : std.u32 = std.shift_left(w2, s6)
+								cp01 : std.u32 = std.bitwise_or(sh0, sh1)
+								cp23 : std.u32 = std.bitwise_or(sh2, w3)
+								cp : std.u32 = std.bitwise_or(cp01, cp23)
+								min4_c : std.u32 = 0x10000
+								max4_c : std.u32 = 0x10FFFF
+								min4 : std.u32 = std.comptime_to_runtime_if_needed(min4_c)
+								max4 : std.u32 = std.comptime_to_runtime_if_needed(max4_c)
+								ge_min : std.u1 = std.integer.is_greater_equal(cp, min4)
+								le_max : std.u1 = std.integer.is_less_equal(cp, max4)
+								ok1 : std.u1 = std.logical_and(cont_ok, ge_min)
+								good : std.u1 = std.logical_and(ok1, le_max)
+								ok_b : block = {
+									r : utf8_decode_result = utf8_decode_result(cp, b4)
+									_ : _ = std.block_result(r)
+								}
+								r : utf8_decode_result = std.if(good, ok_b, ret_bad)
+								_ : _ = std.block_result(r)
+							}
+							r : utf8_decode_result = std.if(can4, do4, ret_bad)
+							_ : _ = std.block_result(r)
+						}
+						r : utf8_decode_result = std.if(is_3, dec3, dec4)
+						_ : _ = std.block_result(r)
+					}
+					r : utf8_decode_result = std.if(is_2, dec2, dec34)
+					_ : _ = std.block_result(r)
+				}
+				r : utf8_decode_result = std.if(is_1, dec1, dec_multi)
+				_ : _ = std.block_result(r)
+			}
+			out : utf8_decode_result = std.if(empty, ret_bad, decode_b)
+			_ : _ = std.return(out)
+		}
+
+		// Encodes Unicode scalar `cp` as 1..4 UTF-8 bytes into `out_buf` (caller provides >= 4 bytes), returning byte count or `0` if invalid.
+		export utf8_encode : (cp: std.u32, out_buf: std.byte_pointer) -> std.u8 = {
+			z8_c : std.u8 = 0
+			b1_c : std.u8 = 1
+			b2_c : std.u8 = 2
+			b3_c : std.u8 = 3
+			b4_c : std.u8 = 4
+			z8 : std.u8 = std.comptime_to_runtime_if_needed(z8_c)
+			b1 : std.u8 = std.comptime_to_runtime_if_needed(b1_c)
+			b2 : std.u8 = std.comptime_to_runtime_if_needed(b2_c)
+			b3 : std.u8 = std.comptime_to_runtime_if_needed(b3_c)
+			b4 : std.u8 = std.comptime_to_runtime_if_needed(b4_c)
+			m3F_c : std.u32 = 0x3F
+			s6_c : std.u32 = 6
+			s12_c : std.u32 = 12
+			s18_c : std.u32 = 18
+			m80_c : std.u8 = 0x80
+			mC0_c : std.u8 = 0xC0
+			mE0_c : std.u8 = 0xE0
+			mF0_c : std.u8 = 0xF0
+			m3F : std.u32 = std.comptime_to_runtime_if_needed(m3F_c)
+			s6 : std.u32 = std.comptime_to_runtime_if_needed(s6_c)
+			s12 : std.u32 = std.comptime_to_runtime_if_needed(s12_c)
+			s18 : std.u32 = std.comptime_to_runtime_if_needed(s18_c)
+			m80 : std.u8 = std.comptime_to_runtime_if_needed(m80_c)
+			mC0 : std.u8 = std.comptime_to_runtime_if_needed(mC0_c)
+			mE0 : std.u8 = std.comptime_to_runtime_if_needed(mE0_c)
+			mF0 : std.u8 = std.comptime_to_runtime_if_needed(mF0_c)
+			d1_c : std.pointer_difference = 1
+			d2_c : std.pointer_difference = 2
+			d3_c : std.pointer_difference = 3
+			d1 : std.pointer_difference = std.comptime_to_runtime_if_needed(d1_c)
+			d2 : std.pointer_difference = std.comptime_to_runtime_if_needed(d2_c)
+			d3 : std.pointer_difference = std.comptime_to_runtime_if_needed(d3_c)
+
+			l1_c : std.u32 = 0x80
+			l2_c : std.u32 = 0x800
+			l3_c : std.u32 = 0x10000
+			max_c : std.u32 = 0x10FFFF
+			sur_lo_c : std.u32 = 0xD800
+			sur_hi_c : std.u32 = 0xDFFF
+			l1 : std.u32 = std.comptime_to_runtime_if_needed(l1_c)
+			l2 : std.u32 = std.comptime_to_runtime_if_needed(l2_c)
+			l3 : std.u32 = std.comptime_to_runtime_if_needed(l3_c)
+			max_cp : std.u32 = std.comptime_to_runtime_if_needed(max_c)
+			sur_lo : std.u32 = std.comptime_to_runtime_if_needed(sur_lo_c)
+			sur_hi : std.u32 = std.comptime_to_runtime_if_needed(sur_hi_c)
+
+			is_1 : std.u1 = std.integer.is_less(cp, l1)
+			enc1 : block = {
+				v0 : std.u8 = std.numbers.truncate(cp)
+				_ : std.u8 = std.pointers.store(out_buf, v0)
+				_ : _ = std.block_result(b1)
+			}
+			enc234 : block = {
+				is_2 : std.u1 = std.integer.is_less(cp, l2)
+				enc2 : block = {
+					hi_u : std.u32 = std.shift_right(cp, s6)
+					hi_b : std.u8 = std.numbers.truncate(hi_u)
+					v0 : std.u8 = std.bitwise_or(mC0, hi_b)
+					lo_u : std.u32 = std.bitwise_and(cp, m3F)
+					lo_b : std.u8 = std.numbers.truncate(lo_u)
+					v1 : std.u8 = std.bitwise_or(m80, lo_b)
+					p1 : std.byte_pointer = std.pointers.offset(out_buf, d1)
+					_ : std.u8 = std.pointers.store(out_buf, v0)
+					_ : std.u8 = std.pointers.store(p1, v1)
+					_ : _ = std.block_result(b2)
+				}
+				enc34 : block = {
+					is_3 : std.u1 = std.integer.is_less(cp, l3)
+					enc3 : block = {
+						s_ge : std.u1 = std.integer.is_greater_equal(cp, sur_lo)
+						s_le : std.u1 = std.integer.is_less_equal(cp, sur_hi)
+						is_sur : std.u1 = std.logical_and(s_ge, s_le)
+						bad_b : block = { _ : _ = std.block_result(z8) }
+						ok_b : block = {
+							u0 : std.u32 = std.shift_right(cp, s12)
+							t0 : std.u8 = std.numbers.truncate(u0)
+							v0 : std.u8 = std.bitwise_or(mE0, t0)
+							u1_s : std.u32 = std.shift_right(cp, s6)
+							u1 : std.u32 = std.bitwise_and(u1_s, m3F)
+							t1 : std.u8 = std.numbers.truncate(u1)
+							v1 : std.u8 = std.bitwise_or(m80, t1)
+							u2 : std.u32 = std.bitwise_and(cp, m3F)
+							t2 : std.u8 = std.numbers.truncate(u2)
+							v2 : std.u8 = std.bitwise_or(m80, t2)
+							p1 : std.byte_pointer = std.pointers.offset(out_buf, d1)
+							p2 : std.byte_pointer = std.pointers.offset(out_buf, d2)
+							_ : std.u8 = std.pointers.store(out_buf, v0)
+							_ : std.u8 = std.pointers.store(p1, v1)
+							_ : std.u8 = std.pointers.store(p2, v2)
+							_ : _ = std.block_result(b3)
+						}
+						r : std.u8 = std.if(is_sur, bad_b, ok_b)
+						_ : _ = std.block_result(r)
+					}
+					enc4 : block = {
+						valid : std.u1 = std.integer.is_less_equal(cp, max_cp)
+						bad_b : block = { _ : _ = std.block_result(z8) }
+						ok_b : block = {
+							u0 : std.u32 = std.shift_right(cp, s18)
+							t0 : std.u8 = std.numbers.truncate(u0)
+							v0 : std.u8 = std.bitwise_or(mF0, t0)
+							u1_s : std.u32 = std.shift_right(cp, s12)
+							u1 : std.u32 = std.bitwise_and(u1_s, m3F)
+							t1 : std.u8 = std.numbers.truncate(u1)
+							v1 : std.u8 = std.bitwise_or(m80, t1)
+							u2_s : std.u32 = std.shift_right(cp, s6)
+							u2 : std.u32 = std.bitwise_and(u2_s, m3F)
+							t2 : std.u8 = std.numbers.truncate(u2)
+							v2 : std.u8 = std.bitwise_or(m80, t2)
+							u3 : std.u32 = std.bitwise_and(cp, m3F)
+							t3 : std.u8 = std.numbers.truncate(u3)
+							v3 : std.u8 = std.bitwise_or(m80, t3)
+							p1 : std.byte_pointer = std.pointers.offset(out_buf, d1)
+							p2 : std.byte_pointer = std.pointers.offset(out_buf, d2)
+							p3 : std.byte_pointer = std.pointers.offset(out_buf, d3)
+							_ : std.u8 = std.pointers.store(out_buf, v0)
+							_ : std.u8 = std.pointers.store(p1, v1)
+							_ : std.u8 = std.pointers.store(p2, v2)
+							_ : std.u8 = std.pointers.store(p3, v3)
+							_ : _ = std.block_result(b4)
+						}
+						r : std.u8 = std.if(valid, ok_b, bad_b)
+						_ : _ = std.block_result(r)
+					}
+					r : std.u8 = std.if(is_3, enc3, enc4)
+					_ : _ = std.block_result(r)
+				}
+				r : std.u8 = std.if(is_2, enc2, enc34)
+				_ : _ = std.block_result(r)
+			}
+			out : std.u8 = std.if(is_1, enc1, enc234)
+			_ : _ = std.return(out)
+		}
+
+		// Parses an unsigned base-10 integer from `(data, len)`, rejecting empty inputs, non-digits, and `u64` overflow.
+		export parse_u64 : (data: std.byte_pointer, len: std.pointer_sized) -> parse_u64_result = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			z64_c : std.u64 = 0
+			ten_c : std.u64 = 10
+			zero8_c : std.u8 = 48
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			z64 : std.u64 = std.comptime_to_runtime_if_needed(z64_c)
+			ten : std.u64 = std.comptime_to_runtime_if_needed(ten_c)
+			zero8 : std.u8 = std.comptime_to_runtime_if_needed(zero8_c)
+			t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+			f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+
+			is_empty : std.u1 = std.integer.is_equal(len, zero)
+			empty_b : block = {
+				r : parse_u64_result = parse_u64_result(z64, f_rt)
+				_ : _ = std.block_result(r)
+			}
+			parse_b : block = {
+				i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				acc_cell : u64_ptr = std.stack.allocate(std.u64)
+				ok_cell : u1_ptr = std.stack.allocate(std.u1)
+				_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+				_ : std.u64 = std.pointers.store(acc_cell, z64)
+				_ : std.u1 = std.pointers.store(ok_cell, t_rt)
+				cond : block = {
+					ok : std.u1 = std.pointers.load(ok_cell)
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					in_b : std.u1 = std.integer.is_less(idx, len)
+					go : std.u1 = std.logical_and(ok, in_b)
+					_ : _ = std.block_result(go)
+				}
+				body : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					off : std.pointer_difference = std.reinterpret_bits(idx)
+					p : std.byte_pointer = std.pointers.offset(data, off)
+					ch : std.u8 = std.pointers.load(p)
+					is_d : std.u1 = is_ascii_digit(ch)
+					step_b : block = {
+						d8 : std.u8 = std.integer.subtract(ch, zero8)
+						d64 : std.u64 = std.numbers.widen(d8)
+						cur : std.u64 = std.pointers.load(acc_cell)
+						ov1 : std.u1 = std.would_overflow.multiply(cur, ten)
+						mul : std.u64 = std.integer.multiply(cur, ten)
+						ov2 : std.u1 = std.would_overflow.add(mul, d64)
+						sum : std.u64 = std.integer.add(mul, d64)
+						ov : std.u1 = std.logical_or(ov1, ov2)
+						bad_ov : block = {
+							_ : std.u1 = std.pointers.store(ok_cell, f_rt)
+							_ : _ = std.block_result(std.nothing)
+						}
+						save_v : block = {
+							_ : std.u64 = std.pointers.store(acc_cell, sum)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(ov, bad_ov, save_v)
+						_ : _ = std.block_result(std.nothing)
+					}
+					fail_b : block = {
+						_ : std.u1 = std.pointers.store(ok_cell, f_rt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_d, step_b, fail_b)
+					nxt : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				acc : std.u64 = std.pointers.load(acc_cell)
+				ok : std.u1 = std.pointers.load(ok_cell)
+				r : parse_u64_result = parse_u64_result(acc, ok)
+				_ : _ = std.block_result(r)
+			}
+			out : parse_u64_result = std.if(is_empty, empty_b, parse_b)
+			_ : _ = std.return(out)
+		}
+
+		// Formats `value` as base-10 ASCII into `(out_buf, cap)`, returning bytes written or `0` if `cap` is too small.
+		export format_u64 : (value: std.u64, out_buf: std.byte_pointer, cap: std.pointer_sized) -> std.pointer_sized = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			z64_c : std.u64 = 0
+			ten_c : std.u64 = 10
+			zero8_c : std.u8 = 48
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			z64 : std.u64 = std.comptime_to_runtime_if_needed(z64_c)
+			ten : std.u64 = std.comptime_to_runtime_if_needed(ten_c)
+			zero8 : std.u8 = std.comptime_to_runtime_if_needed(zero8_c)
+
+			tmp_len : std.pointer_sized = 24
+			tmp_arr_t : type = std.types.array(std.u8, tmp_len)
+			tmp_ptr_t : type = std.types.pointer(tmp_arr_t)
+			tmp_arr : tmp_ptr_t = std.stack.allocate(tmp_arr_t)
+			tmp : std.byte_pointer = std.reinterpret_bits(tmp_arr)
+
+			v_cell : u64_ptr = std.stack.allocate(std.u64)
+			n_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.u64 = std.pointers.store(v_cell, value)
+			_ : std.pointer_sized = std.pointers.store(n_cell, zero)
+
+			is_z : std.u1 = std.integer.is_equal(value, z64)
+			emit_z : block = {
+				_ : std.u8 = std.pointers.store(tmp, zero8)
+				_ : std.pointer_sized = std.pointers.store(n_cell, one)
+				_ : _ = std.block_result(std.nothing)
+			}
+			emit_nz : block = {
+				cond : block = {
+					cur : std.u64 = std.pointers.load(v_cell)
+					more : std.u1 = std.integer.is_greater(cur, z64)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					cur : std.u64 = std.pointers.load(v_cell)
+					rem : std.u64 = std.integer.remainder(cur, ten)
+					q : std.u64 = std.integer.divide(cur, ten)
+					rem8 : std.u8 = std.numbers.truncate(rem)
+					ch : std.u8 = std.integer.add(rem8, zero8)
+					n : std.pointer_sized = std.pointers.load(n_cell)
+					off : std.pointer_difference = std.reinterpret_bits(n)
+					p : std.byte_pointer = std.pointers.offset(tmp, off)
+					_ : std.u8 = std.pointers.store(p, ch)
+					nn : std.pointer_sized = std.integer.add(n, one)
+					_ : std.pointer_sized = std.pointers.store(n_cell, nn)
+					_ : std.u64 = std.pointers.store(v_cell, q)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_z, emit_z, emit_nz)
+
+			count : std.pointer_sized = std.pointers.load(n_cell)
+			fits : std.u1 = std.integer.is_less_equal(count, cap)
+			no_fit : block = { _ : _ = std.block_result(zero) }
+			copy_b : block = {
+				i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+				ccond : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					more : std.u1 = std.integer.is_less(idx, count)
+					_ : _ = std.block_result(more)
+				}
+				cbody : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					rev_m1 : std.pointer_sized = std.integer.subtract(count, one)
+					rev : std.pointer_sized = std.integer.subtract(rev_m1, idx)
+					src_off : std.pointer_difference = std.reinterpret_bits(rev)
+					dst_off : std.pointer_difference = std.reinterpret_bits(idx)
+					psrc : std.byte_pointer = std.pointers.offset(tmp, src_off)
+					pdst : std.byte_pointer = std.pointers.offset(out_buf, dst_off)
+					ch : std.u8 = std.pointers.load(psrc)
+					_ : std.u8 = std.pointers.store(pdst, ch)
+					nxt : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(ccond, cbody)
+				_ : _ = std.block_result(count)
+			}
+			out : std.pointer_sized = std.if(fits, copy_b, no_fit)
+			_ : _ = std.return(out)
+		}
+
+		// Allocates a NUL-terminated fat `byte_pointer` copying `(data, len)` via pluggable `alloc`.
+		export from_bytes_with : (data: std.byte_pointer, len: std.pointer_sized, alloc: std.fat_pointers.allocator_fn) -> std.byte_pointer = {
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			null_c : std.byte_pointer = std.pointers.null()
+			null_bp : std.byte_pointer = std.comptime_to_runtime_if_needed(null_c)
+			is_empty : std.u1 = std.integer.is_equal(len, zero)
+			empty_b : block = { _ : _ = std.block_result(null_bp) }
+			alloc_b : block = {
+				buf : std.byte_pointer = std.fat_pointers.allocate_with(len, alloc)
+				nil : std.u1 = std.pointers.is_null(buf)
+				skip_b : block = { _ : _ = std.block_result(std.nothing) }
+				copy_b : block = {
+					_ : std.byte_pointer = std.memory.copy(buf, data, len)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(nil, skip_b, copy_b)
+				_ : _ = std.block_result(buf)
+			}
+			out : std.byte_pointer = std.if(is_empty, empty_b, alloc_b)
+			_ : _ = std.return(out)
+		}
+
+		// Allocates a NUL-terminated fat `byte_pointer` copying `(data, len)` using `std.os.heap`.
+		export from_bytes : (data: std.byte_pointer, len: std.pointer_sized) -> std.byte_pointer = {
+			def_c : std.fat_pointers.allocator_fn = std.functions.address(std.fat_pointers.default_allocator)
+			def : std.fat_pointers.allocator_fn = std.comptime_to_runtime_if_needed(def_c)
+			out : std.byte_pointer = from_bytes_with(data, len, def)
+			_ : _ = std.return(out)
+		}
+
+		// Concatenates `(a, a_len)` and `(b, b_len)` into a new NUL-terminated fat `byte_pointer` via `alloc`.
+		export concat_with : (a: std.byte_pointer, a_len: std.pointer_sized, b: std.byte_pointer, b_len: std.pointer_sized, alloc: std.fat_pointers.allocator_fn) -> std.byte_pointer = {
+			null_c : std.byte_pointer = std.pointers.null()
+			null_bp : std.byte_pointer = std.comptime_to_runtime_if_needed(null_c)
+			ov : std.u1 = std.would_overflow.add(a_len, b_len)
+			total : std.pointer_sized = std.integer.add(a_len, b_len)
+			bad_b : block = { _ : _ = std.block_result(null_bp) }
+			ok_b : block = {
+				buf : std.byte_pointer = std.fat_pointers.allocate_with(total, alloc)
+				nil : std.u1 = std.pointers.is_null(buf)
+				skip_b : block = { _ : _ = std.block_result(std.nothing) }
+				fill_b : block = {
+					_ : std.byte_pointer = std.memory.copy(buf, a, a_len)
+					off : std.pointer_difference = std.reinterpret_bits(a_len)
+					dst_b : std.byte_pointer = std.pointers.offset(buf, off)
+					_ : std.byte_pointer = std.memory.copy(dst_b, b, b_len)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(nil, skip_b, fill_b)
+				_ : _ = std.block_result(buf)
+			}
+			out : std.byte_pointer = std.if(ov, bad_b, ok_b)
+			_ : _ = std.return(out)
+		}
+
+		// Concatenates `(a, a_len)` and `(b, b_len)` into a new NUL-terminated fat `byte_pointer` via `std.os.heap`.
+		export concat : (a: std.byte_pointer, a_len: std.pointer_sized, b: std.byte_pointer, b_len: std.pointer_sized) -> std.byte_pointer = {
+			def_c : std.fat_pointers.allocator_fn = std.functions.address(std.fat_pointers.default_allocator)
+			def : std.fat_pointers.allocator_fn = std.comptime_to_runtime_if_needed(def_c)
+			out : std.byte_pointer = concat_with(a, a_len, b, b_len, def)
+			_ : _ = std.return(out)
+		}
+	}
+}

@@ -2,6 +2,24 @@
 
 Query-driven incremental compiler, formatter, printer, and LSP server for DOIR, built in `-betterC` D on top of `doir-core`, `libECRS`, `libdiagnose`, `bc-threads`, `bc-fetch`, and `libfp`.
 
+## Philosophy
+
+DOIR is designed to be **small, simple, and fast**:
+
+- **Everything lives in the ECRS.**
+  Source files, CSTs, AST declarations, semantic facts, query memos, dependencies, diagnostics, and lowering IR live in one `ecrs.context.Context` rather than parallel trees.
+- **Libraries, not compiler forks.**
+  Targets, ISAs, ABIs, object formats, debug info, OS bindings, runtimes, frontends, and optimization passes are ordinary imported DOIR libraries.
+- **Eight declaration forms; everything else is a function.**
+  Control flow (`std.if`, `std.while`, `std.for`), modifiers, attributes, and symbol/section metadata are ordinary calls rather than special syntax or keywords.
+- **No hidden magic or hidden allocations.**
+  Stage crossings (`std.comptime_to_runtime`), memory effects, and heap allocations (`std.collect_while`, `std.fat_pointers`) are explicit.
+- **1-to-1 backend architecture files are inline assembly.**
+  Low-level machine emitters live directly in architecture libraries with explicit register/clobber contracts instead of a separate inline-assembly mini-language.
+
+New to DOIR?
+Start with the hands-on [DOIR Tutorial](TUTORIAL.md), or read the formal language specification in [doir.spec.md](doir.spec.md).
+
 ## Architecture
 
 DOIR stores source files, AST declarations, query memos, dependencies, and diagnostics as entities and components in a single `ecrs.context.Context`:
@@ -31,7 +49,7 @@ dub build --config=simulate --build=unittest --compiler=ldc2 && bin/doir-simulat
 
 | Path | Role |
 | --- | --- |
-| `source/main.d` | CLI entry point (`check`, `format`, `print`, `bench`, `--lsp`) |
+| `source/main.d` | CLI entry point (`check`, `format`, `print`, `bench`, `--lsp`, `--emit-ir`, `--trace-comptime`) |
 | `source/doir/query/package.d` | Public re-export of the query engine |
 | `source/doir/query/types.d` | `QueryEngine`, thread state, gate sharing, `initialize`/`create`/`free`, `validateInvariants` |
 | `source/doir/query/runtime.d` | Active-query reads, outputs, diagnostics, inputs, change log, renumbering |
@@ -54,6 +72,7 @@ dub build --config=simulate --build=unittest --compiler=ldc2 && bin/doir-simulat
 | `source/doir/simulation.d` | Randomized property-based simulation harness |
 | `source/doir/lsp/` | LSP server (`server.d`, `session.d`, `store.d`, `positions.d`, `tokens.d`) and 14 feature handlers under `features/` |
 | `core/` | `doir-core`: embeddable waterfall JIT, lexer, parser, and standard library |
+| `TUTORIAL.md` | Hands-on guide to DOIR philosophy, syntax, staging, memoized types, fat pointers, inline assembly, and tooling |
 | `docs/` | Profiling guide (`profiling.md`) and companion minimal-core blueprint (`minimal-core-spec.md`) |
 | `mizu/` | Mizu VM submodule (with 32 × 128-bit SIMD `mizu.vector.*` and scalar `f16`/`bf16`) |
 | `tests/` | Unit test runner (`runner.d`), doctest runner, conformance, differential parse, float, and LSP integration suites |

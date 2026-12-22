@@ -294,6 +294,8 @@ size_t evictTargetDependent(ref Semantics semantics, const(ecrs.registry.EntityI
 	if (semantics.engine is null || levelRoots.length == 0) return 0;
 	fp.dynarray.free(semantics.evaluation.layouts);
 	fp.dynarray.free(semantics.evaluation.states);
+	doir.core.evaluation.clearLocalTypeMemos(semantics.evaluation);
+	semantics.evaluation.useIndex.valid = false;
 	auto store = semantics.engine.store;
 	immutable keyId = ecrs.registry.componentId!(doir.components.query.QueryKey!Evaluate)();
 	auto storage = keyId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, keyId);
@@ -713,7 +715,7 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 	auto evaluation = &semantics.evaluation;
 	auto engine = semantics.engine;
 	// A pre-evaluated declaration from a frozen `.bin.doir` module or IR synthesis (`markAnswered`) is already final; never re-run side-effecting builtins on it.
-	if (doir.core.evaluation.stateOf(*evaluation, declaration, doir.core.evaluation.Question.value) == doir.core.evaluation.State.answered) {
+	if (doir.core.evaluation.persistentStateOf(*evaluation, declaration, doir.core.evaluation.Question.value) == doir.core.evaluation.State.answered) {
 		cast(void) doir.query.read(*engine, declaration);
 		return Evaluated([ecrs.registry.invalidEntity], Outcome.answered);
 	}
@@ -722,9 +724,11 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 		fp.dynarray.free(evaluation.layouts);
 		semantics.revision = engine.revision;
 	}
-	// Moved out and back, not copied: the run's own states and log replace them meanwhile.
-	typeof(evaluation.states) outerStates;
-	std.algorithm.mutation.swap(outerStates, evaluation.states);
+	// Stack-resident sparse state frame isolates this query in O(1) memory instead of reallocating dense `evaluation.states`.
+	doir.core.evaluation.QueryStateFrame queryStates;
+	doir.core.evaluation.QueryStateFrame* outerQueryStates;
+	outerQueryStates = evaluation.activeQueryStates;
+	evaluation.activeQueryStates = &queryStates;
 	doir.core.evaluation.WriteLog* outerWrites = null;
 	std.algorithm.mutation.swap(outerWrites, evaluation.writes);
 	immutable outerOwner = evaluation.logOwner, outerPendingAt = evaluation.pendingAt;
@@ -742,8 +746,8 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 		}
 		doir.core.evaluation.free(writes);
 		doir.core.evaluation.free(reads);
-		fp.dynarray.free(evaluation.states);
-		std.algorithm.mutation.swap(outerStates, evaluation.states);
+		evaluation.activeQueryStates = outerQueryStates;
+		doir.core.evaluation.free(queryStates);
 		std.algorithm.mutation.swap(outerWrites, evaluation.writes);
 		evaluation.logOwner = outerOwner;
 		evaluation.pendingAt = outerPendingAt;
@@ -751,17 +755,19 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 		evaluation.targetSensitivity = cast(doir.core.evaluation.TargetSensitivity) (outerSensitivity | evaluation.targetSensitivity);
 		semantics.childTargetDependent = outerChildDep;
 	}
-	evaluation.writes = &writes;
+	immutable track = engine.trackDependencies || semantics.targetEntityHook !is null;
+	evaluation.writes = engine.trackDependencies ? &writes : null;
 	evaluation.logOwner = doir.query.currentQuery(*engine);
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
 	semantics.childTargetDependent = false;
-	immutable answered = doir.core.semantics.evaluate(*evaluation, declaration, &reads);
+	immutable answered = doir.core.semantics.evaluate(*evaluation, declaration, track ? &reads : null);
 	immutable isTargetDep = semantics.childTargetDependent
 		|| evaluation.targetSensitivity != doir.core.evaluation.TargetSensitivity.none
-		|| readsTargetEntity(semantics, fp.dynarray.slice(reads.entities));
+		|| (track && readsTargetEntity(semantics, fp.dynarray.slice(reads.entities)));
 	Evaluated result = Evaluated([ecrs.registry.invalidEntity], answered ? Outcome.answered : Outcome.failed, null, isTargetDep);
 	if (evaluation.pendingAt != ecrs.registry.invalidEntity) result = Evaluated([evaluation.pendingAt], Outcome.pending, evaluation.pendingReason, isTargetDep);
+	if (!engine.trackDependencies) return result;
 	// What it wrote is recorded even when it failed, so a re-run strips it.
 	foreach (ref item; fp.dynarray.slice(writes.items))
 		if (!doir.query.recordOutput(*engine, doir.components.query.Output(item.component, item.strip, item.hash, [item.entity]), doir.query.OutputUniqueness.shared_)) return result;
@@ -849,7 +855,7 @@ private ecrs.registry.EntityId createOwned(void* context, ecrs.registry.EntityId
 private bool indexBlockOwned(ref Semantics semantics, ecrs.registry.EntityId block) {
 	auto evaluation = &semantics.evaluation;
 	auto engine = semantics.engine;
-	if (!doir.query.read(*engine, block)) return false;
+	if (engine.trackDependencies && !doir.query.read(*engine, block)) return false;
 	doir.core.evaluation.WriteLog* outerWrites = null;
 	std.algorithm.mutation.swap(outerWrites, evaluation.writes);
 	immutable outerOwner = evaluation.logOwner;
@@ -865,14 +871,16 @@ private bool indexBlockOwned(ref Semantics semantics, ecrs.registry.EntityId blo
 		std.algorithm.mutation.swap(outerWrites, evaluation.writes);
 		evaluation.logOwner = outerOwner;
 	}
-	evaluation.writes = &writes;
+	evaluation.writes = engine.trackDependencies ? &writes : null;
 	evaluation.logOwner = doir.query.currentQuery(*engine);
 	immutable indexed = doir.core.resolution.buildBlockIndex(*evaluation, block, semantics.indexDepth);
-	foreach (ref item; fp.dynarray.slice(writes.items))
-		if (!doir.query.recordOutput(*engine, doir.components.query.Output(item.component, item.strip, item.hash, [item.entity]), doir.query.OutputUniqueness.shared_)) {
-			cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*engine.store, block);
-			return false;
-		}
+	if (engine.trackDependencies) {
+		foreach (ref item; fp.dynarray.slice(writes.items))
+			if (!doir.query.recordOutput(*engine, doir.components.query.Output(item.component, item.strip, item.hash, [item.entity]), doir.query.OutputUniqueness.shared_)) {
+				cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*engine.store, block);
+				return false;
+			}
+	}
 	return !evaluation.refused && indexed;
 }
 
@@ -915,10 +923,12 @@ private bool checkBlockTermOwned(ref Semantics semantics, ecrs.registry.EntityId
 		}
 		doir.core.evaluation.free(reads);
 	}
-	immutable valid = doir.core.semantics.checkBlockTermination(*evaluation, block, &reads);
-	foreach (entity; fp.dynarray.slice(reads.entities))
-		if (entity != block && !doir.query.read(*engine, entity)) return false;
-	if (!doir.query.read(*engine, block)) return false;
+	immutable valid = doir.core.semantics.checkBlockTermination(*evaluation, block, engine.trackDependencies ? &reads : null);
+	if (engine.trackDependencies) {
+		foreach (entity; fp.dynarray.slice(reads.entities))
+			if (entity != block && !doir.query.read(*engine, entity)) return false;
+		if (!doir.query.read(*engine, block)) return false;
+	}
 	return !evaluation.refused && valid;
 }
 

@@ -1,7 +1,7 @@
 // C-Specialize: `check` is specialized on its comptime parameter `T`, so its assertion folds and fails while compiling.
 check : (T: type, v: std.u8) -> std.u8 = {
-	wide : std.u1 = std.types.is_same_type(T, std.numbers.u16)
-	message : std.c_string = "C-Specialize: T is bound to std.u8 in this specialization, so this assertion fails while compiling"
+	wide : std.u1 = std.types.is_same_type(T, std.u16)
+	message : std.null_terminated_string = "C-Specialize: T is bound to std.u8 in this specialization, so this assertion fails while compiling"
 	_ : void = std.diagnostics.assert(wide, message)
 	_ : _ = std.return(v)
 }

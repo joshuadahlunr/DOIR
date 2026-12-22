@@ -5,8 +5,9 @@
 host_services : namespace = {
 	revision : compiler.pointer_sized = 9
 
-	// Module imports and native dynamic library loading (`I-Import`, `FP-Library`).
-	import : (path: std.c_string) -> std.pointer_sized
+	// Module imports, enclosing file-scope reflection, and native dynamic library loading (`I-Import`, `AT-Inherit`, `FP-Library`).
+	import : (path: std.null_terminated_string) -> std.pointer_sized
+	this_file : () -> compiler.entity
 	load_library : (paths: compiler.entity) -> compiler.library
 
 	// Direct ECRS attribute access, comptime aggregate field projection, and zero-allocation flat-slice store queries backing `compiler.attributes` (`AT-Query`, `AT-Core`).
@@ -80,11 +81,14 @@ host_services : namespace = {
 
 		functions : namespace = {
 			address : (function: compiler.entity) -> compiler.entity
-			set_symbol_name : (function: compiler.entity, new_name: std.c_string) -> compiler.entity
 			bind_arguments : (function: compiler.entity, arguments: compiler.entity) -> compiler.entity
 			load_from_library : (source: compiler.entity, function_prototype: compiler.entity) -> compiler.entity
 			create_overload_set : () -> compiler.entity
 			add_overload : (overloads: compiler.entity, function_member: compiler.entity) -> compiler.entity
+		}
+
+		symbols : namespace = {
+			set_symbol_name : (symbol: compiler.entity, new_name: std.null_terminated_string) -> compiler.entity
 		}
 
 		static : namespace = {
@@ -146,22 +150,20 @@ host_services : namespace = {
 
 	// Diagnostics and assertions (`DG-Assert`, `DG-Report`).
 	diagnostics : namespace = {
-		assert : (condition: std.u1, message: std.c_string)
-		info : (message: std.c_string, help: std.c_string, location: compiler.attributes.core.location)
-		warning : (message: std.c_string, help: std.c_string, location: compiler.attributes.core.location)
-		error : (message: std.c_string, help: std.c_string, location: compiler.attributes.core.location)
+		assert : (condition: std.u1, message: std.null_terminated_string)
+		info : (message: std.null_terminated_string, help: std.null_terminated_string, location: compiler.attributes.core.location)
+		warning : (message: std.null_terminated_string, help: std.null_terminated_string, location: compiler.attributes.core.location)
+		error : (message: std.null_terminated_string, help: std.null_terminated_string, location: compiler.attributes.core.location)
 	}
 
 	is_comptime_evaluation : () -> std.u1
 
 	// Static storage slots (`MEM-Static`, `MEM-String`, `MEM-TLS`).
 	static : namespace = {
-		allocate : (T: compiler.entity) -> std.byte_pointer
-		allocate_aligned : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
+		allocate : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
 		allocate_read_only : (T: compiler.entity, value: compiler.entity) -> std.byte_pointer
 		freeze_read_only : (Tptr: compiler.entity, slot: std.byte_pointer) -> std.byte_pointer
-		allocate_thread_local : (T: compiler.entity) -> std.byte_pointer
-		allocate_thread_local_aligned : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
+		allocate_thread_local : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
 	}
 
 	// Comptime stack and heap memory (`MEM-Comptime`, `MEM-Heap`).
@@ -169,9 +171,8 @@ host_services : namespace = {
 		load : (T: compiler.entity, stack_offset: std.pointer_sized, result: compiler.byte_pointer)
 		store : (T: compiler.entity, value: compiler.byte_pointer, stack_offset: std.pointer_sized, result: compiler.byte_pointer)
 		push : (amount: std.pointer_sized, alignment: std.pointer_sized) -> std.byte_pointer
-		pop : (amount: std.pointer_sized) -> std.byte_pointer
-		allocate : (T: compiler.entity) -> std.byte_pointer
-		allocate_aligned : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
+		restore : (pointer: std.byte_pointer) -> void
+		allocate : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
 		top : () -> std.byte_pointer
 	}
 	os : namespace = {
@@ -217,7 +218,11 @@ host_services : namespace = {
 		shift_left : (vector_type: compiler.entity, value: compiler.byte_pointer, shift_amount: std.pointer_sized, result: compiler.byte_pointer)
 		shift_right : (vector_type: compiler.entity, value: compiler.byte_pointer, shift_amount: std.pointer_sized, result: compiler.byte_pointer)
 		is_equal : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		is_not_equal : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
 		is_less : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		is_greater : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		is_less_equal : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		is_greater_equal : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
 		add_would_overflow : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
 		subtract_would_overflow : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
 		multiply_would_overflow : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
@@ -229,6 +234,10 @@ host_services : namespace = {
 
 	reinterpret_bits : (Tin: compiler.entity, in: compiler.byte_pointer, Tout: compiler.entity, result: compiler.byte_pointer)
 	copy : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
+	extract_field : (Tagg: compiler.entity, Tfield: compiler.entity, value: compiler.byte_pointer, field: compiler.entity, result: compiler.byte_pointer)
+	insert_field : (Tagg: compiler.entity, Tfield: compiler.entity, value: compiler.byte_pointer, field: compiler.entity, new_value: compiler.byte_pointer, result: compiler.byte_pointer)
+	extract_element : (Tarr: compiler.entity, Telem: compiler.entity, value: compiler.byte_pointer, index: std.pointer_sized, result: compiler.byte_pointer)
+	insert_element : (Tarr: compiler.entity, Telem: compiler.entity, value: compiler.byte_pointer, index: std.pointer_sized, new_value: compiler.byte_pointer, result: compiler.byte_pointer)
 
 	// Comptime arithmetic and comparison primitives (`N-Kind`, `N-Wrap`, `N-Float`).
 	integer : namespace = {
@@ -244,10 +253,25 @@ host_services : namespace = {
 		multiply : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
 		remainder : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
 		negate : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
-		max : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
-		min : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
+		maximum : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
+		minimum : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
 		is_negative : (T: compiler.entity, v: compiler.byte_pointer) -> std.u1
 		is_positive : (T: compiler.entity, v: compiler.byte_pointer) -> std.u1
+		leading_zeros : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
+		trailing_zeros : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
+		count_ones : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
+		byte_swap : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
+		rotate_left : (T: compiler.entity, v: compiler.byte_pointer, amount: compiler.byte_pointer, result: compiler.byte_pointer)
+		rotate_right : (T: compiler.entity, v: compiler.byte_pointer, amount: compiler.byte_pointer, result: compiler.byte_pointer)
+		multiply_high : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
+		add_with_carry : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, carry_in: std.u1, carry_out: compiler.byte_pointer, result: compiler.byte_pointer)
+		subtract_with_borrow : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, borrow_in: std.u1, borrow_out: compiler.byte_pointer, result: compiler.byte_pointer)
+		shift_left : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
+		shift_right : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
+		bitwise_xor : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
+		bitwise_or : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
+		bitwise_and : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
+		bitwise_not : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
 	}
 	float : namespace = {
 		is_equal : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer) -> std.u1
@@ -262,11 +286,28 @@ host_services : namespace = {
 		multiply : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
 		remainder : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
 		negate : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
-		max : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
-		min : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
+		maximum : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
+		minimum : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, result: compiler.byte_pointer)
 		is_negative : (T: compiler.entity, v: compiler.byte_pointer) -> std.u1
 		is_positive : (T: compiler.entity, v: compiler.byte_pointer) -> std.u1
+		fused_multiply_add : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer, c: compiler.byte_pointer, result: compiler.byte_pointer)
+		abs : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
+		copysign : (T: compiler.entity, magnitude: compiler.byte_pointer, sign: compiler.byte_pointer, result: compiler.byte_pointer)
+		floor : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
+		ceil : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
+		trunc : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
+		round : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
 	}
+	memory : namespace = {
+		copy : (destination: compiler.byte_pointer, source: compiler.byte_pointer, count: std.pointer_sized) -> compiler.byte_pointer
+		move : (destination: compiler.byte_pointer, source: compiler.byte_pointer, count: std.pointer_sized) -> compiler.byte_pointer
+		set : (destination: compiler.byte_pointer, value: std.u8, count: std.pointer_sized) -> compiler.byte_pointer
+		compare : (left: compiler.byte_pointer, right: compiler.byte_pointer, count: std.pointer_sized) -> std.pointer_difference
+	}
+	unreachable : () -> void
+	assume : (condition: std.u1) -> void
+	expect : (T: compiler.entity, value: compiler.byte_pointer, expected: compiler.byte_pointer, result: compiler.byte_pointer)
+	prefetch : (Tptr: compiler.entity, pointer: compiler.byte_pointer, write: std.u1, locality: std.u8) -> void
 
 	square_root : (T: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
 	is_infinite : (T: compiler.entity, v: compiler.byte_pointer) -> std.u1

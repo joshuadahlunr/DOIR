@@ -1,0 +1,377 @@
+// backends: backends.linux_elf.doir
+// End-to-end comptime + runtime test for Slice 4C:
+// - `std.integer.{leading_zeros, trailing_zeros, count_ones, byte_swap, rotate_left, rotate_right, multiply_high, add_with_carry, subtract_with_borrow}`
+// - `std.memory.{copy, move, set, compare}`
+// - `std.float.{fused_multiply_add, abs, copysign, floor, ceil, trunc, round}`
+// - `std.unreachable`, `std.assume`, `std.expect`, `std.prefetch`
+
+// --- Comptime checks ---
+
+ct_u64_val : std.u64 = 0x0010_0000_0000_1000
+ct_clz64 : std.u64 = std.integer.leading_zeros(ct_u64_val)
+ct_ctz64 : std.u64 = std.integer.trailing_zeros(ct_u64_val)
+ct_pop64 : std.u64 = std.integer.count_ones(ct_u64_val)
+ct_u64_zero : std.u64 = 0
+ct_clz0 : std.u64 = std.integer.leading_zeros(ct_u64_zero)
+ct_ctz0 : std.u64 = std.integer.trailing_zeros(ct_u64_zero)
+ct_bswap_in : std.u64 = 0x0102_0304_0506_0708
+ct_bswap_out : std.u64 = std.integer.byte_swap(ct_bswap_in)
+ct_bswap_exp : std.u64 = 0x0807_0605_0403_0201
+ct_rol_in : std.u16 = 0x8001
+ct_rot1 : std.u16 = 1
+ct_rol_out : std.u16 = std.integer.rotate_left(ct_rol_in, ct_rot1)
+ct_ror_out : std.u16 = std.integer.rotate_right(ct_rol_in, ct_rot1)
+ct_rol_exp : std.u16 = 0x0003
+ct_ror_exp : std.u16 = 0xC000
+ct_umax : std.u64 = 0xFFFF_FFFF_FFFF_FFFF
+ct_umulhi : std.u64 = std.integer.multiply_high(ct_umax, ct_umax)
+ct_umulhi_exp : std.u64 = 0xFFFF_FFFF_FFFF_FFFE
+ct_i64_neg2 : std.i64 = -2
+ct_i64_pos3 : std.i64 = 3
+ct_imulhi : std.i64 = std.integer.multiply_high(ct_i64_neg2, ct_i64_pos3)
+ct_i64_neg1 : std.i64 = -1
+
+e11 : std.u64 = 11
+e12 : std.u64 = 12
+e2 : std.u64 = 2
+e64 : std.u64 = 64
+ok_c1 : std.u1 = std.integer.is_equal(ct_clz64, e11)
+ok_c2 : std.u1 = std.integer.is_equal(ct_ctz64, e12)
+ok_c3 : std.u1 = std.integer.is_equal(ct_pop64, e2)
+ok_c4 : std.u1 = std.integer.is_equal(ct_clz0, e64)
+ok_c5 : std.u1 = std.integer.is_equal(ct_ctz0, e64)
+ok_c6 : std.u1 = std.integer.is_equal(ct_bswap_out, ct_bswap_exp)
+ok_c7 : std.u1 = std.integer.is_equal(ct_rol_out, ct_rol_exp)
+ok_c8 : std.u1 = std.integer.is_equal(ct_ror_out, ct_ror_exp)
+ok_c9 : std.u1 = std.integer.is_equal(ct_umulhi, ct_umulhi_exp)
+ok_c10 : std.u1 = std.integer.is_equal(ct_imulhi, ct_i64_neg1)
+m_ct_int : std.null_terminated_string = "comptime integer bit-ops mismatch"
+_ : void = std.diagnostics.assert(ok_c1, m_ct_int)
+_ : void = std.diagnostics.assert(ok_c2, m_ct_int)
+_ : void = std.diagnostics.assert(ok_c3, m_ct_int)
+_ : void = std.diagnostics.assert(ok_c4, m_ct_int)
+_ : void = std.diagnostics.assert(ok_c5, m_ct_int)
+_ : void = std.diagnostics.assert(ok_c6, m_ct_int)
+_ : void = std.diagnostics.assert(ok_c7, m_ct_int)
+_ : void = std.diagnostics.assert(ok_c8, m_ct_int)
+_ : void = std.diagnostics.assert(ok_c9, m_ct_int)
+_ : void = std.diagnostics.assert(ok_c10, m_ct_int)
+
+ct_neg25 : std.f64 = -2.5
+ct_pos25 : std.f64 = 2.5
+ct_neg3 : std.f64 = -3.0
+ct_neg2 : std.f64 = -2.0
+ct_pos3 : std.f64 = 3.0
+ct_pos2 : std.f64 = 2.0
+ct_abs : std.f64 = std.float.abs(ct_neg25)
+ct_cs : std.f64 = std.float.copysign(ct_pos25, ct_neg25)
+ct_fl : std.f64 = std.float.floor(ct_neg25)
+ct_ce : std.f64 = std.float.ceil(ct_neg25)
+ct_tr : std.f64 = std.float.trunc(ct_neg25)
+ct_rn_n : std.f64 = std.float.round(ct_neg25)
+ct_rn_p : std.f64 = std.float.round(ct_pos25)
+ct_fma_a : std.f64 = 1.0000000000000002
+ct_fma_c : std.f64 = -1.0000000000000004
+ct_fma_out : std.f64 = std.float.fused_multiply_add(ct_fma_a, ct_fma_a, ct_fma_c)
+ct_zero_f : std.f64 = 0.0
+
+ok_f1 : std.u1 = std.float.is_equal(ct_abs, ct_pos25)
+ok_f2 : std.u1 = std.float.is_equal(ct_cs, ct_neg25)
+ok_f3 : std.u1 = std.float.is_equal(ct_fl, ct_neg3)
+ok_f4 : std.u1 = std.float.is_equal(ct_ce, ct_neg2)
+ok_f5 : std.u1 = std.float.is_equal(ct_tr, ct_neg2)
+ok_f6 : std.u1 = std.float.is_equal(ct_rn_n, ct_neg3)
+ok_f7 : std.u1 = std.float.is_equal(ct_rn_p, ct_pos3)
+ok_f8 : std.u1 = std.float.is_greater(ct_fma_out, ct_zero_f)
+m_ct_flt : std.null_terminated_string = "comptime float extra ops mismatch"
+_ : void = std.diagnostics.assert(ok_f1, m_ct_flt)
+_ : void = std.diagnostics.assert(ok_f2, m_ct_flt)
+_ : void = std.diagnostics.assert(ok_f3, m_ct_flt)
+_ : void = std.diagnostics.assert(ok_f4, m_ct_flt)
+_ : void = std.diagnostics.assert(ok_f5, m_ct_flt)
+_ : void = std.diagnostics.assert(ok_f6, m_ct_flt)
+_ : void = std.diagnostics.assert(ok_f7, m_ct_flt)
+_ : void = std.diagnostics.assert(ok_f8, m_ct_flt)
+
+// Comptime memory + carry/borrow + hints check inside an interpreted function.
+ct_check_mem_and_carry : () -> std.u64 = {
+	len8 : std.pointer_sized = 8
+	arr8 : type = std.types.array(std.u8, len8)
+	arr8_p : type = std.types.pointer(arr8)
+	buf : arr8_p = std.stack.allocate(arr8)
+	bptr : std.byte_pointer = std.reinterpret_bits(buf)
+	fill_val : std.u8 = 65
+	_ : std.byte_pointer = std.memory.set(bptr, fill_val, len8)
+	v66 : std.u8 = 66
+	off1 : std.pointer_difference = 1
+	p1 : std.byte_pointer = std.pointers.offset(bptr, off1)
+	_ : std.u8 = std.pointers.store(p1, v66)
+	off2 : std.pointer_difference = 2
+	p2 : std.byte_pointer = std.pointers.offset(bptr, off2)
+	cnt4 : std.pointer_sized = 4
+	_ : std.byte_pointer = std.memory.move(p2, bptr, cnt4)
+	off3 : std.pointer_difference = 3
+	p3 : std.byte_pointer = std.pointers.offset(bptr, off3)
+	b3 : std.u8 = std.pointers.load(p3)
+	cnt2 : std.pointer_sized = 2
+	cmp_eq : std.pointer_difference = std.memory.compare(bptr, p2, cnt2)
+	c_out : std.u1_pointer = std.stack.allocate(std.u1)
+	max64 : std.u64 = 0xFFFF_FFFF_FFFF_FFFF
+	z64 : std.u64 = 0
+	s_adc : std.u64 = std.integer.add_with_carry(max64, z64, std.true, c_out)
+	cf : std.u1 = std.pointers.load(c_out)
+	s_sbb : std.u64 = std.integer.subtract_with_borrow(z64, z64, std.true, c_out)
+	bf : std.u1 = std.pointers.load(c_out)
+	_ : void = std.assume(cf)
+	_ : void = std.assume(bf)
+	_ : void = std.prefetch(bptr)
+	exp66 : std.u8 = std.expect(b3, v66)
+	ok_b3 : std.u1 = std.integer.is_equal(exp66, v66)
+	ok_s1 : std.u1 = std.integer.is_equal(s_adc, z64)
+	ok_s2 : std.u1 = std.integer.is_equal(s_sbb, max64)
+	zero_d : std.pointer_difference = 0
+	ok_cmp : std.u1 = std.integer.is_equal(cmp_eq, zero_d)
+	a0 : std.u1 = std.logical_and(ok_b3, ok_s1)
+	a1 : std.u1 = std.logical_and(ok_s2, ok_cmp)
+	ok : std.u1 = std.logical_and(a0, a1)
+	c1 : std.u64 = 1
+	c0 : std.u64 = 0
+	yes_b : block = { _ : _ = std.block_result(c1) ; }
+	no_b : block = { _ : _ = std.block_result(c0) ; }
+	res : std.u64 = std.if(ok, yes_b, no_b)
+	_ : _ = std.return(res)
+}
+ct_mem_ok : std.u64 = ct_check_mem_and_carry()
+c1_u64 : std.u64 = 1
+ct_mem_eq : std.u1 = std.integer.is_equal(ct_mem_ok, c1_u64)
+m_ct_mem : std.null_terminated_string = "comptime memory/carry/hints mismatch"
+_ : void = std.diagnostics.assert(ct_mem_eq, m_ct_mem)
+
+// --- Runtime checks ---
+
+test_int_ops : (x64: std.u64, x16: std.u16, rot: std.u16, sa: std.i64, sb: std.i64) -> std.u1 = {
+	clz : std.u64 = std.integer.leading_zeros(x64)
+	ctz : std.u64 = std.integer.trailing_zeros(x64)
+	pop : std.u64 = std.integer.count_ones(x64)
+	z64_c : std.u64 = 0
+	z64 : std.u64 = std.comptime_to_runtime(z64_c)
+	clz0 : std.u64 = std.integer.leading_zeros(z64)
+	ctz0 : std.u64 = std.integer.trailing_zeros(z64)
+	sw64 : std.u64 = std.integer.byte_swap(x64)
+	sw16 : std.u16 = std.integer.byte_swap(x16)
+	rl16 : std.u16 = std.integer.rotate_left(x16, rot)
+	rr16 : std.u16 = std.integer.rotate_right(x16, rot)
+	umax_c : std.u64 = 0xFFFF_FFFF_FFFF_FFFF
+	umax : std.u64 = std.comptime_to_runtime(umax_c)
+	umhi : std.u64 = std.integer.multiply_high(umax, umax)
+	imhi : std.i64 = std.integer.multiply_high(sa, sb)
+	flag_cell : std.u1_pointer = std.stack.allocate(std.u1)
+	t_rt : std.u1 = std.comptime_to_runtime(std.true)
+	adc_v : std.u64 = std.integer.add_with_carry(umax, z64, t_rt, flag_cell)
+	adc_c : std.u1 = std.pointers.load(flag_cell)
+	sbb_v : std.u64 = std.integer.subtract_with_borrow(z64, z64, t_rt, flag_cell)
+	sbb_b : std.u1 = std.pointers.load(flag_cell)
+
+	e11_r : std.u64 = std.comptime_to_runtime(e11)
+	e12_r : std.u64 = std.comptime_to_runtime(e12)
+	e2_r : std.u64 = std.comptime_to_runtime(e2)
+	e64_r : std.u64 = std.comptime_to_runtime(e64)
+	sw64_exp_c : std.u64 = 0x0010_0000_0000_1000
+	sw64_exp_b : std.u64 = std.integer.byte_swap(sw64_exp_c)
+	sw64_exp : std.u64 = std.comptime_to_runtime(sw64_exp_b)
+	sw16_exp_c : std.u16 = 0x0180
+	sw16_exp : std.u16 = std.comptime_to_runtime(sw16_exp_c)
+	rl_exp : std.u16 = std.comptime_to_runtime(ct_rol_exp)
+	rr_exp : std.u16 = std.comptime_to_runtime(ct_ror_exp)
+	umhi_exp : std.u64 = std.comptime_to_runtime(ct_umulhi_exp)
+	imhi_exp : std.i64 = std.comptime_to_runtime(ct_i64_neg1)
+
+	k0 : std.u1 = std.integer.is_equal(clz, e11_r)
+	k1 : std.u1 = std.integer.is_equal(ctz, e12_r)
+	k2 : std.u1 = std.integer.is_equal(pop, e2_r)
+	k3 : std.u1 = std.integer.is_equal(clz0, e64_r)
+	k4 : std.u1 = std.integer.is_equal(ctz0, e64_r)
+	k5 : std.u1 = std.integer.is_equal(sw64, sw64_exp)
+	k6 : std.u1 = std.integer.is_equal(sw16, sw16_exp)
+	k7 : std.u1 = std.integer.is_equal(rl16, rl_exp)
+	k8 : std.u1 = std.integer.is_equal(rr16, rr_exp)
+	k9 : std.u1 = std.integer.is_equal(umhi, umhi_exp)
+	k10 : std.u1 = std.integer.is_equal(imhi, imhi_exp)
+	k11 : std.u1 = std.integer.is_equal(adc_v, z64)
+	k12 : std.u1 = std.integer.is_equal(sbb_v, umax)
+
+	p0 : std.u1 = std.logical_and(k0, k1)
+	p1 : std.u1 = std.logical_and(p0, k2)
+	p2 : std.u1 = std.logical_and(p1, k3)
+	p3 : std.u1 = std.logical_and(p2, k4)
+	p4 : std.u1 = std.logical_and(p3, k5)
+	p5 : std.u1 = std.logical_and(p4, k6)
+	p6 : std.u1 = std.logical_and(p5, k7)
+	p7 : std.u1 = std.logical_and(p6, k8)
+	p8 : std.u1 = std.logical_and(p7, k9)
+	p9 : std.u1 = std.logical_and(p8, k10)
+	p10 : std.u1 = std.logical_and(p9, k11)
+	p11 : std.u1 = std.logical_and(p10, adc_c)
+	p12 : std.u1 = std.logical_and(p11, k12)
+	all : std.u1 = std.logical_and(p12, sbb_b)
+	_ : _ = std.return(all)
+}
+
+test_mem_and_hints : (seed: std.u8) -> std.u1 = {
+	len16_c : std.pointer_sized = 16
+	arr16 : type = std.types.array(std.u8, len16_c)
+	arr16_p : type = std.types.pointer(arr16)
+	a_buf : arr16_p = std.stack.allocate(arr16)
+	b_buf : arr16_p = std.stack.allocate(arr16)
+	ap : std.byte_pointer = std.reinterpret_bits(a_buf)
+	bp : std.byte_pointer = std.reinterpret_bits(b_buf)
+	_ : void = std.prefetch(ap)
+	w0_c : std.u1 = 0
+	loc2_c : std.u8 = 2
+	w0 : std.u1 = std.comptime_to_runtime(w0_c)
+	loc2 : std.u8 = std.comptime_to_runtime(loc2_c)
+	_ : void = std.prefetch(bp, w0, loc2)
+
+	len16 : std.pointer_sized = std.comptime_to_runtime(len16_c)
+	_ : std.byte_pointer = std.memory.set(ap, seed, len16)
+	_ : std.byte_pointer = std.memory.copy(bp, ap, len16)
+	cmp0 : std.pointer_difference = std.memory.compare(ap, bp, len16)
+
+	// Overlapping backward move (`dst > src`) and forward move (`dst < src`).
+	c1_u8 : std.u8 = 1
+	c2_u8 : std.u8 = 2
+	c3_u8 : std.u8 = 3
+	u8_1 : std.u8 = std.comptime_to_runtime(c1_u8)
+	u8_2 : std.u8 = std.comptime_to_runtime(c2_u8)
+	u8_3 : std.u8 = std.comptime_to_runtime(c3_u8)
+	off1_c : std.pointer_difference = 1
+	off2_c : std.pointer_difference = 2
+	off3_c : std.pointer_difference = 3
+	off1 : std.pointer_difference = std.comptime_to_runtime(off1_c)
+	off2 : std.pointer_difference = std.comptime_to_runtime(off2_c)
+	off3 : std.pointer_difference = std.comptime_to_runtime(off3_c)
+	a1 : std.byte_pointer = std.pointers.offset(ap, off1)
+	a2 : std.byte_pointer = std.pointers.offset(ap, off2)
+	a3 : std.byte_pointer = std.pointers.offset(ap, off3)
+	_ : std.u8 = std.pointers.store(ap, u8_1)
+	_ : std.u8 = std.pointers.store(a1, u8_2)
+	_ : std.u8 = std.pointers.store(a2, u8_3)
+	cnt3_c : std.pointer_sized = 3
+	cnt3 : std.pointer_sized = std.comptime_to_runtime(cnt3_c)
+	// Move ap[0..3] = {1,2,3} to ap[1..4]: should become {1,1,2,3}.
+	_ : std.byte_pointer = std.memory.move(a1, ap, cnt3)
+	v3 : std.u8 = std.pointers.load(a3)
+	// Move ap[1..4] = {1,2,3} back to ap[0..3]: should become {1,2,3,3}.
+	_ : std.byte_pointer = std.memory.move(ap, a1, cnt3)
+	v0 : std.u8 = std.pointers.load(ap)
+	v1 : std.u8 = std.pointers.load(a1)
+	v2 : std.u8 = std.pointers.load(a2)
+	// Compare `ap` ({1,2,3}) vs `bp` ({42,42,42}): should be `< 0`.
+	cmp_lt : std.pointer_difference = std.memory.compare(ap, bp, cnt3)
+	cmp_gt : std.pointer_difference = std.memory.compare(bp, ap, cnt3)
+
+	zd_c : std.pointer_difference = 0
+	zd : std.pointer_difference = std.comptime_to_runtime(zd_c)
+	k_eq : std.u1 = std.integer.is_equal(cmp0, zd)
+	k_lt : std.u1 = std.integer.is_less(cmp_lt, zd)
+	k_gt : std.u1 = std.integer.is_greater(cmp_gt, zd)
+	k_v3 : std.u1 = std.integer.is_equal(v3, u8_3)
+	k_v0 : std.u1 = std.integer.is_equal(v0, u8_1)
+	k_v1 : std.u1 = std.integer.is_equal(v1, u8_2)
+	k_v2 : std.u1 = std.integer.is_equal(v2, u8_3)
+
+	_ : void = std.assume(k_eq)
+	exp_v1 : std.u8 = std.expect(v1, u8_2)
+	k_exp : std.u1 = std.integer.is_equal(exp_v1, u8_2)
+	ok_b : block = { _ : _ = std.block_result(std.nothing) ; }
+	dead_b : block = {
+		_ : void = std.unreachable()
+	}
+	_ : void = std.if(k_v0, ok_b, dead_b)
+	res_hint : std.u1 = std.logical_and(k_v0, k_exp)
+
+	m0 : std.u1 = std.logical_and(k_eq, k_lt)
+	m1 : std.u1 = std.logical_and(m0, k_gt)
+	m2 : std.u1 = std.logical_and(m1, k_v3)
+	m3 : std.u1 = std.logical_and(m2, k_v1)
+	m4 : std.u1 = std.logical_and(m3, k_v2)
+	all : std.u1 = std.logical_and(m4, res_hint)
+	_ : _ = std.return(all)
+}
+
+test_float_ops : (neg25: std.f64, pos25: std.f64, fa: std.f64, fc: std.f64) -> std.u1 = {
+	r_abs : std.f64 = std.float.abs(neg25)
+	r_cs : std.f64 = std.float.copysign(pos25, neg25)
+	r_fl : std.f64 = std.float.floor(neg25)
+	r_ce : std.f64 = std.float.ceil(neg25)
+	r_tr : std.f64 = std.float.trunc(neg25)
+	r_rn_n : std.f64 = std.float.round(neg25)
+	r_rn_p : std.f64 = std.float.round(pos25)
+	r_fma : std.f64 = std.float.fused_multiply_add(fa, fa, fc)
+
+	e_n3 : std.f64 = std.comptime_to_runtime(ct_neg3)
+	e_n2 : std.f64 = std.comptime_to_runtime(ct_neg2)
+	e_p3 : std.f64 = std.comptime_to_runtime(ct_pos3)
+	e_fma : std.f64 = std.comptime_to_runtime(ct_fma_out)
+
+	f0 : std.u1 = std.float.is_equal(r_abs, pos25)
+	f1 : std.u1 = std.float.is_equal(r_cs, neg25)
+	f2 : std.u1 = std.float.is_equal(r_fl, e_n3)
+	f3 : std.u1 = std.float.is_equal(r_ce, e_n2)
+	f4 : std.u1 = std.float.is_equal(r_tr, e_n2)
+	f5 : std.u1 = std.float.is_equal(r_rn_n, e_n3)
+	f6 : std.u1 = std.float.is_equal(r_rn_p, e_p3)
+	f7 : std.u1 = std.float.is_equal(r_fma, e_fma)
+	a0 : std.u1 = std.logical_and(f0, f1)
+	a1 : std.u1 = std.logical_and(a0, f2)
+	a2 : std.u1 = std.logical_and(a1, f3)
+	a3 : std.u1 = std.logical_and(a2, f4)
+	a4 : std.u1 = std.logical_and(a3, f5)
+	a5 : std.u1 = std.logical_and(a4, f6)
+	all : std.u1 = std.logical_and(a5, f7)
+	_ : _ = std.return(all)
+}
+
+rt_x64 : std.u64 = std.comptime_to_runtime(ct_u64_val)
+rt_x16 : std.u16 = std.comptime_to_runtime(ct_rol_in)
+rt_rot : std.u16 = std.comptime_to_runtime(ct_rot1)
+rt_sa : std.i64 = std.comptime_to_runtime(ct_i64_neg2)
+rt_sb : std.i64 = std.comptime_to_runtime(ct_i64_pos3)
+seed_c : std.u8 = 42
+rt_seed : std.u8 = std.comptime_to_runtime(seed_c)
+rt_n25 : std.f64 = std.comptime_to_runtime(ct_neg25)
+rt_p25 : std.f64 = std.comptime_to_runtime(ct_pos25)
+rt_fa : std.f64 = std.comptime_to_runtime(ct_fma_a)
+rt_fc : std.f64 = std.comptime_to_runtime(ct_fma_c)
+
+r_int : std.u1 = test_int_ops(rt_x64, rt_x16, rt_rot, rt_sa, rt_sb)
+r_mem : std.u1 = test_mem_and_hints(rt_seed)
+r_flt : std.u1 = test_float_ops(rt_n25, rt_p25, rt_fa, rt_fc)
+ok01 : std.u1 = std.logical_and(r_int, r_mem)
+all_ok : std.u1 = std.logical_and(ok01, r_flt)
+
+ok_lit : std.byte_pointer = "lowlevel_primitives ok\n"
+ok_static : std.byte_pointer = std.static.allocate_read_only(ok_lit)
+bad_lit : std.byte_pointer = "lowlevel_primitives FAIL\n"
+bad_static : std.byte_pointer = std.static.allocate_read_only(bad_lit)
+ok_len_c : std.pointer_sized = 23
+bad_len_c : std.pointer_sized = 25
+stdout : std.pointer_difference = std.os.files.standard_output()
+pass_blk : block = {
+	msg : std.byte_pointer = std.comptime_to_runtime(ok_static)
+	len : std.pointer_sized = std.comptime_to_runtime(ok_len_c)
+	_ : std.pointer_difference = std.os.files.write(stdout, msg, len)
+	c0 : std.u8 = 0
+	code0 : std.u8 = std.comptime_to_runtime(c0)
+	_ : _ = std.block_result(code0)
+}
+fail_blk : block = {
+	msg : std.byte_pointer = std.comptime_to_runtime(bad_static)
+	len : std.pointer_sized = std.comptime_to_runtime(bad_len_c)
+	_ : std.pointer_difference = std.os.files.write(stdout, msg, len)
+	c1 : std.u8 = 1
+	code1 : std.u8 = std.comptime_to_runtime(c1)
+	_ : _ = std.block_result(code1)
+}
+exit_code : std.u8 = std.if(all_ok, pass_blk, fail_blk)
+_ : void = std.os.process.exit(exit_code)

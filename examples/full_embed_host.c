@@ -136,12 +136,12 @@ static doir_status_t mini_c_frontend(
 		char type_name[80];
 		snprintf(type_name, sizeof(type_name), "%s_t", fn_name);
 		doir_entity_t fn_ty = doir_builder_create_lookup_function_type(
-			ctx, target_block, insert_before, type_name, "std.numbers.u64"
+			ctx, target_block, insert_before, type_name, "std.u64"
 		);
 		if (fn_ty == DOIR_INVALID_ENTITY) {
 			return DOIR_ERR_COMPILE;
 		}
-		if (doir_builder_create_lookup_parameter(ctx, fn_ty, "x", "std.numbers.u64", NULL) == DOIR_INVALID_ENTITY) {
+		if (doir_builder_create_lookup_parameter(ctx, fn_ty, "x", "std.u64", NULL) == DOIR_INVALID_ENTITY) {
 			return DOIR_ERR_COMPILE;
 		}
 		doir_entity_t fn_blk = doir_builder_create_lookup_block(
@@ -150,17 +150,17 @@ static doir_status_t mini_c_frontend(
 		if (fn_blk == DOIR_INVALID_ENTITY) {
 			return DOIR_ERR_COMPILE;
 		}
-		if (doir_builder_create_lookup_literal(ctx, fn_blk, DOIR_INVALID_ENTITY, "k", "std.numbers.u64", lit_buf) == DOIR_INVALID_ENTITY) {
+		if (doir_builder_create_lookup_literal(ctx, fn_blk, DOIR_INVALID_ENTITY, "k", "std.u64", lit_buf) == DOIR_INVALID_ENTITY) {
 			return DOIR_ERR_COMPILE;
 		}
 		doir_entity_t c2r = doir_builder_create_lookup_call(
-			ctx, fn_blk, DOIR_INVALID_ENTITY, "kr", "std.numbers.u64", "std.comptime_to_runtime"
+			ctx, fn_blk, DOIR_INVALID_ENTITY, "kr", "std.u64", "std.comptime_to_runtime"
 		);
 		if (c2r == DOIR_INVALID_ENTITY || doir_builder_append_lookup_argument(ctx, c2r, "k") == DOIR_INVALID_ENTITY) {
 			return DOIR_ERR_COMPILE;
 		}
 		doir_entity_t add_call = doir_builder_create_lookup_call(
-			ctx, fn_blk, DOIR_INVALID_ENTITY, "sum", "std.numbers.u64", "std.integer.add"
+			ctx, fn_blk, DOIR_INVALID_ENTITY, "sum", "std.u64", "std.integer.add"
 		);
 		if (add_call == DOIR_INVALID_ENTITY
 			|| doir_builder_append_lookup_argument(ctx, add_call, "x") == DOIR_INVALID_ENTITY
@@ -178,77 +178,77 @@ static doir_status_t mini_c_frontend(
 }
 
 static const char INCREMENTAL_SCRIPT[] =
-	"c_bonus : (x: std.numbers.u64) -> std.numbers.u64\n"
-	"c_mul : (x: std.numbers.u64) -> std.numbers.u64\n"
-	"alpha : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tk : std.numbers.u64 = 10\n"
-	"\tkr : std.numbers.u64 = std.comptime_to_runtime(k)\n"
-	"\tsum : std.numbers.u64 = std.integer.add(x, kr)\n"
+	"c_bonus : (x: std.u64) -> std.u64\n"
+	"c_mul : (x: std.u64) -> std.u64\n"
+	"alpha : (x: std.u64) -> std.u64 = {\n"
+	"\tk : std.u64 = 10\n"
+	"\tkr : std.u64 = std.comptime_to_runtime(k)\n"
+	"\tsum : std.u64 = std.integer.add(x, kr)\n"
 	"\t_ : _ = std.return(sum)\n"
 	"}\n"
-	"beta : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\ta : std.numbers.u64 = alpha(x)\n"
-	"\tb : std.numbers.u64 = c_bonus(a)\n"
-	"\tc : std.numbers.u64 = c_mul(b)\n"
+	"beta : (x: std.u64) -> std.u64 = {\n"
+	"\ta : std.u64 = alpha(x)\n"
+	"\tb : std.u64 = c_bonus(a)\n"
+	"\tc : std.u64 = c_mul(b)\n"
 	"\t_ : _ = std.return(c)\n"
 	"}\n"
-	"fib : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tone_c : std.numbers.u64 = 1\n"
-	"\ttwo_c : std.numbers.u64 = 2\n"
-	"\tone : std.numbers.u64 = std.comptime_to_runtime(one_c)\n"
-	"\ttwo : std.numbers.u64 = std.comptime_to_runtime(two_c)\n"
+	"fib : (n: std.u64) -> std.u64 = {\n"
+	"\tone_c : std.u64 = 1\n"
+	"\ttwo_c : std.u64 = 2\n"
+	"\tone : std.u64 = std.comptime_to_runtime(one_c)\n"
+	"\ttwo : std.u64 = std.comptime_to_runtime(two_c)\n"
 	"\tbase : std.u1 = std.integer.is_less_equal(n, one)\n"
 	"\tbase_b : block = {\n"
 	"\t\t_ : _ = std.block_result(n)\n"
 	"\t}\n"
 	"\trec_b : block = {\n"
-	"\t\tn1 : std.numbers.u64 = std.integer.subtract(n, one)\n"
-	"\t\tn2 : std.numbers.u64 = std.integer.subtract(n, two)\n"
-	"\t\tf1 : std.numbers.u64 = fib(n1)\n"
-	"\t\tf2 : std.numbers.u64 = fib(n2)\n"
-	"\t\tsum : std.numbers.u64 = std.integer.add(f1, f2)\n"
+	"\t\tn1 : std.u64 = std.integer.subtract(n, one)\n"
+	"\t\tn2 : std.u64 = std.integer.subtract(n, two)\n"
+	"\t\tf1 : std.u64 = fib(n1)\n"
+	"\t\tf2 : std.u64 = fib(n2)\n"
+	"\t\tsum : std.u64 = std.integer.add(f1, f2)\n"
 	"\t\t_ : _ = std.block_result(sum)\n"
 	"\t}\n"
-	"\tout : std.numbers.u64 = std.if(base, base_b, rec_b)\n"
+	"\tout : std.u64 = std.if(base, base_b, rec_b)\n"
 	"\t_ : _ = std.return(out)\n"
 	"}\n";
 
 static const char DSL_TOWER_SCRIPT[] =
 	"dsl : namespace = {\n"
-	"\tadd_ten : (x: std.numbers.u64) -> std.numbers.u64\n"
-	"\tadd_twenty : (x: std.numbers.u64) -> std.numbers.u64\n"
+	"\tadd_ten : (x: std.u64) -> std.u64\n"
+	"\tadd_twenty : (x: std.u64) -> std.u64\n"
 	"\tlower_step : (entity: std.meta.entity) -> void = {\n"
-	"\t\tis_c : std.u1 = std.meta.ir.is_call(entity)\n"
+	"\t\tis_c : std.u1 = std.meta.builder.is_call(entity)\n"
 	"\t\tcheck_call : block = {\n"
-	"\t\t\tcallee : std.meta.entity = std.meta.ir.callee(entity)\n"
+	"\t\t\tcallee : std.meta.entity = std.meta.builder.callee(entity)\n"
 	"\t\t\ttarget20 : std.meta.entity = std.meta.entity_of(add_twenty)\n"
 	"\t\t\tis20 : std.u1 = std.integer.is_equal(callee, target20)\n"
 	"\t\t\tstep20 : block = {\n"
-	"\t\t\t\tblk : std.meta.entity = std.meta.ir.parent(entity)\n"
-	"\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
+	"\t\t\t\tblk : std.meta.entity = std.meta.builder.parent(entity)\n"
+	"\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.u64)\n"
 	"\t\t\t\ta10 : std.meta.entity = std.meta.entity_of(add_ten)\n"
-	"\t\t\t\tzero_idx : std.numbers.u64 = 0\n"
+	"\t\t\t\tzero_idx : std.u64 = 0\n"
 	"\t\t\t\torig_arg : std.meta.entity = std.meta.argument(entity, zero_idx)\n"
-	"\t\t\t\tinner : std.meta.entity = std.meta.ir.create_call(blk, entity, u64_t, a10)\n"
-	"\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(inner, orig_arg)\n"
-	"\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, a10)\n"
-	"\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_argument(entity, zero_idx, inner)\n"
+	"\t\t\t\tinner : std.meta.entity = std.meta.builder.create_call(blk, entity, u64_t, a10)\n"
+	"\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(inner, orig_arg)\n"
+	"\t\t\t\t_ : std.meta.entity = std.meta.builder.replace_callee(entity, a10)\n"
+	"\t\t\t\t_ : std.meta.entity = std.meta.builder.replace_argument(entity, zero_idx, inner)\n"
 	"\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
 	"\t\t\t}\n"
 	"\t\t\tcheck10 : block = {\n"
 	"\t\t\t\ttarget10 : std.meta.entity = std.meta.entity_of(add_ten)\n"
 	"\t\t\t\tis10 : std.u1 = std.integer.is_equal(callee, target10)\n"
 	"\t\t\t\tstep10 : block = {\n"
-	"\t\t\t\t\tblk : std.meta.entity = std.meta.ir.parent(entity)\n"
-	"\t\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
-	"\t\t\t\t\tten_val : std.numbers.u64 = 10\n"
-	"\t\t\t\t\tten_c : std.meta.entity = std.meta.ir.create_constant(blk, entity, u64_t, ten_val)\n"
+	"\t\t\t\t\tblk : std.meta.entity = std.meta.builder.parent(entity)\n"
+	"\t\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.u64)\n"
+	"\t\t\t\t\tten_val : std.u64 = 10\n"
+	"\t\t\t\t\tten_c : std.meta.entity = std.meta.builder.create_integer_constant(blk, entity, u64_t, ten_val)\n"
 	"\t\t\t\t\tc2r : std.meta.entity = std.meta.entity_of(std.comptime_to_runtime)\n"
-	"\t\t\t\t\tten_rt : std.meta.entity = std.meta.ir.create_call(blk, entity, u64_t, c2r)\n"
-	"\t\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(ten_rt, ten_c)\n"
+	"\t\t\t\t\tten_rt : std.meta.entity = std.meta.builder.create_call(blk, entity, u64_t, c2r)\n"
+	"\t\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(ten_rt, ten_c)\n"
 	"\t\t\t\t\tstd_add : std.meta.entity = std.meta.entity_of(std.integer.add)\n"
-	"\t\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, std_add)\n"
-	"\t\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(entity, ten_rt)\n"
+	"\t\t\t\t\t_ : std.meta.entity = std.meta.builder.replace_callee(entity, std_add)\n"
+	"\t\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(entity, ten_rt)\n"
 	"\t\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
 	"\t\t\t\t}\n"
 	"\t\t\t\tskip10 : block = { _ : _ = std.block_result(std.nothing) ; }\n"
@@ -271,31 +271,31 @@ static const char DSL_TOWER_SCRIPT[] =
 	"empty_sched : compiler.byte_pointer = \"\"\n"
 	"_ : compiler.level = compiler.levels.lower_to(prog_level, dsl_level, dsl.sched)\n"
 	"_ : compiler.level = compiler.levels.lower_to(dsl_level, std.level, empty_sched)\n"
-	"run_dsl : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tr : std.numbers.u64 = dsl.add_twenty(x)\n"
+	"run_dsl : (x: std.u64) -> std.u64 = {\n"
+	"\tr : std.u64 = dsl.add_twenty(x)\n"
 	"\t_ : _ = std.return(r)\n"
 	"}\n";
 
 static const char MIZU_OVERRIDE_SCRIPT[] =
 	"_ : compiler.level = compiler.jit_backend(targets.mizu)\n"
-	"fib : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
-	"\tone_c : std.numbers.u64 = 1\n"
-	"\ttwo_c : std.numbers.u64 = 2\n"
-	"\tone : std.numbers.u64 = std.comptime_to_runtime(one_c)\n"
-	"\ttwo : std.numbers.u64 = std.comptime_to_runtime(two_c)\n"
+	"fib : (n: std.u64) -> std.u64 = {\n"
+	"\tone_c : std.u64 = 1\n"
+	"\ttwo_c : std.u64 = 2\n"
+	"\tone : std.u64 = std.comptime_to_runtime(one_c)\n"
+	"\ttwo : std.u64 = std.comptime_to_runtime(two_c)\n"
 	"\tbase : std.u1 = std.integer.is_less_equal(n, one)\n"
 	"\tbase_b : block = {\n"
 	"\t\t_ : _ = std.block_result(n)\n"
 	"\t}\n"
 	"\trec_b : block = {\n"
-	"\t\tn1 : std.numbers.u64 = std.integer.subtract(n, one)\n"
-	"\t\tn2 : std.numbers.u64 = std.integer.subtract(n, two)\n"
-	"\t\tf1 : std.numbers.u64 = fib(n1)\n"
-	"\t\tf2 : std.numbers.u64 = fib(n2)\n"
-	"\t\tsum : std.numbers.u64 = std.integer.add(f1, f2)\n"
+	"\t\tn1 : std.u64 = std.integer.subtract(n, one)\n"
+	"\t\tn2 : std.u64 = std.integer.subtract(n, two)\n"
+	"\t\tf1 : std.u64 = fib(n1)\n"
+	"\t\tf2 : std.u64 = fib(n2)\n"
+	"\t\tsum : std.u64 = std.integer.add(f1, f2)\n"
 	"\t\t_ : _ = std.block_result(sum)\n"
 	"\t}\n"
-	"\tout : std.numbers.u64 = std.if(base, base_b, rec_b)\n"
+	"\tout : std.u64 = std.if(base, base_b, rec_b)\n"
 	"\t_ : _ = std.return(out)\n"
 	"}\n";
 
@@ -355,10 +355,10 @@ int main(int argc, char** argv) {
 
 	/* 2. Full-file doir_reload_source */
 	static const char RELOADED[] =
-		"answer : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-		"\tseven_c : std.numbers.u64 = 7\n"
-		"\tseven : std.numbers.u64 = std.comptime_to_runtime(seven_c)\n"
-		"\tr : std.numbers.u64 = std.integer.multiply(x, seven)\n"
+		"answer : (x: std.u64) -> std.u64 = {\n"
+		"\tseven_c : std.u64 = 7\n"
+		"\tseven : std.u64 = std.comptime_to_runtime(seven_c)\n"
+		"\tr : std.u64 = std.integer.multiply(x, seven)\n"
 		"\t_ : _ = std.return(r)\n"
 		"}\n";
 	CHECK(doir_reload_source(ctx, "app.doir", RELOADED, sizeof(RELOADED) - 1u) == DOIR_OK, "doir_reload_source");
@@ -392,8 +392,8 @@ int main(int argc, char** argv) {
 
 	static const char EMBEDDED_MINI_C[] =
 		"language \"mini_c\" { fn add_seven(x) = x + 7; }\n"
-		"call_mini : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-		"\tr : std.numbers.u64 = add_seven(x)\n"
+		"call_mini : (x: std.u64) -> std.u64 = {\n"
+		"\tr : std.u64 = add_seven(x)\n"
 		"\t_ : _ = std.return(r)\n"
 		"}\n";
 	CHECK(doir_load_source(ctx, "mixed.doir", EMBEDDED_MINI_C, sizeof(EMBEDDED_MINI_C) - 1u) == DOIR_OK, "load embedded language \"mini_c\"");

@@ -28,25 +28,25 @@ export aegraph : namespace = {
 	// Internal acyclic e-graph data structures, rewrites, cost-based extraction, and O(1) def-use DCE.
 	detail : namespace = {
 		ps_ptr : type = std.types.pointer(compiler.pointer_sized)
-		u64_ptr : type = std.types.pointer(std.numbers.u64)
-		u8_ptr : type = std.types.pointer(std.numbers.u8)
+		u64_ptr : type = std.types.pointer(std.u64)
+		u8_ptr : type = std.types.pointer(std.u8)
 		ent_ptr : type = std.types.pointer(compiler.entity)
 
 		// E-node opcodes.
-		op_opaque : std.numbers.u8 = 0
-		op_const : std.numbers.u8 = 1
-		op_add : std.numbers.u8 = 2
-		op_sub : std.numbers.u8 = 3
-		op_mul : std.numbers.u8 = 4
-		op_div : std.numbers.u8 = 5
-		op_rem : std.numbers.u8 = 6
-		op_and : std.numbers.u8 = 7
-		op_or : std.numbers.u8 = 8
-		op_xor : std.numbers.u8 = 9
-		op_shl : std.numbers.u8 = 10
-		op_shr : std.numbers.u8 = 11
-		op_eq : std.numbers.u8 = 12
-		op_ne : std.numbers.u8 = 13
+		op_opaque : std.u8 = 0
+		op_const : std.u8 = 1
+		op_add : std.u8 = 2
+		op_sub : std.u8 = 3
+		op_mul : std.u8 = 4
+		op_div : std.u8 = 5
+		op_rem : std.u8 = 6
+		op_and : std.u8 = 7
+		op_or : std.u8 = 8
+		op_xor : std.u8 = 9
+		op_shl : std.u8 = 10
+		op_shr : std.u8 = 11
+		op_eq : std.u8 = 12
+		op_ne : std.u8 = 13
 
 		invalid_id : compiler.pointer_sized = 18446744073709551615
 
@@ -241,25 +241,25 @@ export aegraph : namespace = {
 		}
 
 		// Returns low `bits`-wide mask (`1..64`).
-		mask_for_bits_t : type = (bits: compiler.pointer_sized) -> std.numbers.u64
+		mask_for_bits_t : type = (bits: compiler.pointer_sized) -> std.u64
 		_ : type = compiler.always_comptime(mask_for_bits_t)
 		_ : type = std.functions.never_inline(mask_for_bits_t)
 		mask_for_bits : mask_for_bits_t = {
 			%64 : compiler.pointer_sized = 64
 			wide : std.u1 = std.integer.is_greater_equal(bits, %64)
 			all_b : block = {
-				zero : std.numbers.u64 = 0
-				all : std.numbers.u64 = std.bitwise_not(zero)
+				zero : std.u64 = 0
+				all : std.u64 = std.bitwise_not(zero)
 				_ : _ = std.block_result(all)
 			}
 			narrow_b : block = {
-				one : std.numbers.u64 = 1
-				shift_u64 : std.numbers.u64 = std.numbers.widen(bits)
-				hi : std.numbers.u64 = std.shift_left(one, shift_u64)
-				m : std.numbers.u64 = std.integer.subtract(hi, one)
+				one : std.u64 = 1
+				shift_u64 : std.u64 = std.numbers.widen(bits)
+				hi : std.u64 = std.shift_left(one, shift_u64)
+				m : std.u64 = std.integer.subtract(hi, one)
 				_ : _ = std.block_result(m)
 			}
-			out : std.numbers.u64 = std.if(wide, all_b, narrow_b)
+			out : std.u64 = std.if(wide, all_b, narrow_b)
 			_ : _ = std.return(out)
 		}
 
@@ -277,7 +277,7 @@ export aegraph : namespace = {
 				take_b : block = {
 					bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
 					bits : compiler.u64 = compiler.field_of(cv, bf)
-					_ : std.numbers.u64 = std.pointers.store(out_bits, bits)
+					_ : std.u64 = std.pointers.store(out_bits, bits)
 					_ : _ = std.block_result(std.true)
 				}
 				miss_b : block = { _ : _ = std.block_result(std.false) ; }
@@ -304,7 +304,7 @@ export aegraph : namespace = {
 						take_i : block = {
 							bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
 							bits : compiler.u64 = compiler.field_of(cv, bf)
-							_ : std.numbers.u64 = std.pointers.store(out_bits, bits)
+							_ : std.u64 = std.pointers.store(out_bits, bits)
 							_ : _ = std.block_result(std.true)
 						}
 						miss_i : block = { _ : _ = std.block_result(std.false) ; }
@@ -324,7 +324,7 @@ export aegraph : namespace = {
 		}
 
 		// Maps a pure binary `std` callee entity to an e-node opcode (`op_add..op_ne`), or `op_opaque` if unsupported.
-		opcode_of_callee_t : type = (callee: compiler.entity) -> std.numbers.u8
+		opcode_of_callee_t : type = (callee: compiler.entity) -> std.u8
 		_ : type = compiler.always_comptime(opcode_of_callee_t)
 		_ : type = std.functions.never_inline(opcode_of_callee_t)
 		opcode_of_callee : opcode_of_callee_t = {
@@ -354,27 +354,27 @@ export aegraph : namespace = {
 			r_rem : block = { _ : _ = std.return(op_rem) ; }
 			_ : void = std.if(m_rem, r_rem, noop_b)
 
-			c_and : compiler.entity = compiler.entity_of(std.bitwise_and)
+			c_and : compiler.entity = compiler.entity_of(std.integer.bitwise_and)
 			m_and : std.u1 = compiler.handle_equal(callee, c_and)
 			r_and : block = { _ : _ = std.return(op_and) ; }
 			_ : void = std.if(m_and, r_and, noop_b)
 
-			c_or : compiler.entity = compiler.entity_of(std.bitwise_or)
+			c_or : compiler.entity = compiler.entity_of(std.integer.bitwise_or)
 			m_or : std.u1 = compiler.handle_equal(callee, c_or)
 			r_or : block = { _ : _ = std.return(op_or) ; }
 			_ : void = std.if(m_or, r_or, noop_b)
 
-			c_xor : compiler.entity = compiler.entity_of(std.bitwise_xor)
+			c_xor : compiler.entity = compiler.entity_of(std.integer.bitwise_xor)
 			m_xor : std.u1 = compiler.handle_equal(callee, c_xor)
 			r_xor : block = { _ : _ = std.return(op_xor) ; }
 			_ : void = std.if(m_xor, r_xor, noop_b)
 
-			c_shl : compiler.entity = compiler.entity_of(std.shift_left)
+			c_shl : compiler.entity = compiler.entity_of(std.integer.shift_left)
 			m_shl : std.u1 = compiler.handle_equal(callee, c_shl)
 			r_shl : block = { _ : _ = std.return(op_shl) ; }
 			_ : void = std.if(m_shl, r_shl, noop_b)
 
-			c_shr : compiler.entity = compiler.entity_of(std.shift_right)
+			c_shr : compiler.entity = compiler.entity_of(std.integer.shift_right)
 			m_shr : std.u1 = compiler.handle_equal(callee, c_shr)
 			r_shr : block = { _ : _ = std.return(op_shr) ; }
 			_ : void = std.if(m_shr, r_shr, noop_b)
@@ -393,7 +393,7 @@ export aegraph : namespace = {
 		}
 
 		// Maps an e-node opcode back to its `std` callee entity.
-		callee_for_opcode_t : type = (code: std.numbers.u8) -> compiler.entity
+		callee_for_opcode_t : type = (code: std.u8) -> compiler.entity
 		_ : type = compiler.always_comptime(callee_for_opcode_t)
 		_ : type = std.functions.never_inline(callee_for_opcode_t)
 		callee_for_opcode : callee_for_opcode_t = {
@@ -418,31 +418,31 @@ export aegraph : namespace = {
 			_ : void = std.if(m_mul, r_mul, noop_b)
 			m_and : std.u1 = std.integer.is_equal(code, op_and)
 			r_and : block = {
-				e : compiler.entity = compiler.entity_of(std.bitwise_and)
+				e : compiler.entity = compiler.entity_of(std.integer.bitwise_and)
 				_ : _ = std.return(e)
 			}
 			_ : void = std.if(m_and, r_and, noop_b)
 			m_or : std.u1 = std.integer.is_equal(code, op_or)
 			r_or : block = {
-				e : compiler.entity = compiler.entity_of(std.bitwise_or)
+				e : compiler.entity = compiler.entity_of(std.integer.bitwise_or)
 				_ : _ = std.return(e)
 			}
 			_ : void = std.if(m_or, r_or, noop_b)
 			m_xor : std.u1 = std.integer.is_equal(code, op_xor)
 			r_xor : block = {
-				e : compiler.entity = compiler.entity_of(std.bitwise_xor)
+				e : compiler.entity = compiler.entity_of(std.integer.bitwise_xor)
 				_ : _ = std.return(e)
 			}
 			_ : void = std.if(m_xor, r_xor, noop_b)
 			m_shl : std.u1 = std.integer.is_equal(code, op_shl)
 			r_shl : block = {
-				e : compiler.entity = compiler.entity_of(std.shift_left)
+				e : compiler.entity = compiler.entity_of(std.integer.shift_left)
 				_ : _ = std.return(e)
 			}
 			_ : void = std.if(m_shl, r_shl, noop_b)
 			m_shr : std.u1 = std.integer.is_equal(code, op_shr)
 			r_shr : block = {
-				e : compiler.entity = compiler.entity_of(std.shift_right)
+				e : compiler.entity = compiler.entity_of(std.integer.shift_right)
 				_ : _ = std.return(e)
 			}
 			_ : void = std.if(m_shr, r_shr, noop_b)
@@ -450,7 +450,7 @@ export aegraph : namespace = {
 		}
 
 		// Cost model for cost-based extraction from e-classes.
-		cost_of_opcode_t : type = (code: std.numbers.u8) -> compiler.pointer_sized
+		cost_of_opcode_t : type = (code: std.u8) -> compiler.pointer_sized
 		_ : type = compiler.always_comptime(cost_of_opcode_t)
 		_ : type = std.functions.never_inline(cost_of_opcode_t)
 		cost_of_opcode : cost_of_opcode_t = {
@@ -474,7 +474,7 @@ export aegraph : namespace = {
 		}
 
 		// Returns `true` when `code` is commutative (`add`, `mul`, `and`, `or`, `xor`, `eq`, `ne`).
-		is_commutative_t : type = (code: std.numbers.u8) -> std.u1
+		is_commutative_t : type = (code: std.u8) -> std.u1
 		_ : type = compiler.always_comptime(is_commutative_t)
 		_ : type = std.functions.never_inline(is_commutative_t)
 		is_commutative : is_commutative_t = {
@@ -495,38 +495,38 @@ export aegraph : namespace = {
 		}
 
 		// Returns `k` (`1..63`) if `v == 2^k` and `k < bits`, else 0.
-		power_of_two_shift_t : type = (v: std.numbers.u64, bits: compiler.pointer_sized) -> compiler.pointer_sized
+		power_of_two_shift_t : type = (v: std.u64, bits: compiler.pointer_sized) -> compiler.pointer_sized
 		_ : type = compiler.always_comptime(power_of_two_shift_t)
 		_ : type = std.functions.never_inline(power_of_two_shift_t)
 		power_of_two_shift : power_of_two_shift_t = {
 			z : compiler.pointer_sized = 0
 			one : compiler.pointer_sized = 1
-			z64 : std.numbers.u64 = 0
-			one64 : std.numbers.u64 = 1
-			two64 : std.numbers.u64 = 2
+			z64 : std.u64 = 0
+			one64 : std.u64 = 1
+			two64 : std.u64 = 2
 			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
 			lt2 : std.u1 = std.integer.is_less(v, two64)
 			ret_z : block = { _ : _ = std.return(z) ; }
 			_ : void = std.if(lt2, ret_z, noop_b)
 
-			vm1 : std.numbers.u64 = std.integer.subtract(v, one64)
-			and_v : std.numbers.u64 = std.bitwise_and(v, vm1)
+			vm1 : std.u64 = std.integer.subtract(v, one64)
+			and_v : std.u64 = std.bitwise_and(v, vm1)
 			not_pow2 : std.u1 = std.integer.is_not_equal(and_v, z64)
 			_ : void = std.if(not_pow2, ret_z, noop_b)
 
 			k_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
-			cur_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+			cur_s : u64_ptr = std.stack.allocate(std.u64)
 			_ : compiler.pointer_sized = std.pointers.store(k_s, z)
-			_ : std.numbers.u64 = std.pointers.store(cur_s, v)
+			_ : std.u64 = std.pointers.store(cur_s, v)
 			more : block = {
-				cur : std.numbers.u64 = std.pointers.load(cur_s)
+				cur : std.u64 = std.pointers.load(cur_s)
 				gt1 : std.u1 = std.integer.is_greater(cur, one64)
 				_ : _ = std.block_result(gt1)
 			}
 			step : block = {
-				cur : std.numbers.u64 = std.pointers.load(cur_s)
-				ncur : std.numbers.u64 = std.shift_right(cur, one64)
-				_ : std.numbers.u64 = std.pointers.store(cur_s, ncur)
+				cur : std.u64 = std.pointers.load(cur_s)
+				ncur : std.u64 = std.shift_right(cur, one64)
+				_ : std.u64 = std.pointers.store(cur_s, ncur)
 				k : compiler.pointer_sized = std.pointers.load(k_s)
 				nk : compiler.pointer_sized = std.integer.add(k, one)
 				_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
@@ -542,41 +542,41 @@ export aegraph : namespace = {
 		}
 
 		// Evaluates pure constant binary opcode `(code, lhs, rhs)` at `bits` width (`is_signed` for div/rem/shr).
-		eval_const_bin_t : type = (code: std.numbers.u8, lhs: std.numbers.u64, rhs: std.numbers.u64, bits: compiler.pointer_sized, is_signed: std.u1, out: u64_ptr) -> std.u1
+		eval_const_bin_t : type = (code: std.u8, lhs: std.u64, rhs: std.u64, bits: compiler.pointer_sized, is_signed: std.u1, out: u64_ptr) -> std.u1
 		_ : type = compiler.always_comptime(eval_const_bin_t)
 		_ : type = std.functions.never_inline(eval_const_bin_t)
 		eval_const_bin : eval_const_bin_t = {
-			z64 : std.numbers.u64 = 0
-			one64 : std.numbers.u64 = 1
-			mask : std.numbers.u64 = mask_for_bits(bits)
-			a : std.numbers.u64 = std.bitwise_and(lhs, mask)
-			b : std.numbers.u64 = std.bitwise_and(rhs, mask)
-			bits64 : std.numbers.u64 = std.numbers.widen(bits)
+			z64 : std.u64 = 0
+			one64 : std.u64 = 1
+			mask : std.u64 = mask_for_bits(bits)
+			a : std.u64 = std.bitwise_and(lhs, mask)
+			b : std.u64 = std.bitwise_and(rhs, mask)
+			bits64 : std.u64 = std.numbers.widen(bits)
 			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
 
 			is_add : std.u1 = std.integer.is_equal(code, op_add)
 			do_add : block = {
-				s : std.numbers.u64 = std.integer.add(a, b)
-				ms : std.numbers.u64 = std.bitwise_and(s, mask)
-				_ : std.numbers.u64 = std.pointers.store(out, ms)
+				s : std.u64 = std.integer.add(a, b)
+				ms : std.u64 = std.bitwise_and(s, mask)
+				_ : std.u64 = std.pointers.store(out, ms)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(is_add, do_add, noop_b)
 
 			is_sub : std.u1 = std.integer.is_equal(code, op_sub)
 			do_sub : block = {
-				d : std.numbers.u64 = std.integer.subtract(a, b)
-				md : std.numbers.u64 = std.bitwise_and(d, mask)
-				_ : std.numbers.u64 = std.pointers.store(out, md)
+				d : std.u64 = std.integer.subtract(a, b)
+				md : std.u64 = std.bitwise_and(d, mask)
+				_ : std.u64 = std.pointers.store(out, md)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(is_sub, do_sub, noop_b)
 
 			is_mul : std.u1 = std.integer.is_equal(code, op_mul)
 			do_mul : block = {
-				p : std.numbers.u64 = std.integer.multiply(a, b)
-				mp : std.numbers.u64 = std.bitwise_and(p, mask)
-				_ : std.numbers.u64 = std.pointers.store(out, mp)
+				p : std.u64 = std.integer.multiply(a, b)
+				mp : std.u64 = std.bitwise_and(p, mask)
+				_ : std.u64 = std.pointers.store(out, mp)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(is_mul, do_mul, noop_b)
@@ -587,9 +587,9 @@ export aegraph : namespace = {
 			is_div : std.u1 = std.integer.is_equal(code, op_div)
 			ok_div : std.u1 = std.logical_and(is_div, can_udiv)
 			do_div : block = {
-				q : std.numbers.u64 = std.integer.divide(a, b)
-				mq : std.numbers.u64 = std.bitwise_and(q, mask)
-				_ : std.numbers.u64 = std.pointers.store(out, mq)
+				q : std.u64 = std.integer.divide(a, b)
+				mq : std.u64 = std.bitwise_and(q, mask)
+				_ : std.u64 = std.pointers.store(out, mq)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(ok_div, do_div, noop_b)
@@ -597,35 +597,35 @@ export aegraph : namespace = {
 			is_rem : std.u1 = std.integer.is_equal(code, op_rem)
 			ok_rem : std.u1 = std.logical_and(is_rem, can_udiv)
 			do_rem : block = {
-				r : std.numbers.u64 = std.integer.remainder(a, b)
-				mr : std.numbers.u64 = std.bitwise_and(r, mask)
-				_ : std.numbers.u64 = std.pointers.store(out, mr)
+				r : std.u64 = std.integer.remainder(a, b)
+				mr : std.u64 = std.bitwise_and(r, mask)
+				_ : std.u64 = std.pointers.store(out, mr)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(ok_rem, do_rem, noop_b)
 
 			is_and : std.u1 = std.integer.is_equal(code, op_and)
 			do_and : block = {
-				v : std.numbers.u64 = std.bitwise_and(a, b)
-				_ : std.numbers.u64 = std.pointers.store(out, v)
+				v : std.u64 = std.bitwise_and(a, b)
+				_ : std.u64 = std.pointers.store(out, v)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(is_and, do_and, noop_b)
 
 			is_or : std.u1 = std.integer.is_equal(code, op_or)
 			do_or : block = {
-				v : std.numbers.u64 = std.bitwise_or(a, b)
-				mv : std.numbers.u64 = std.bitwise_and(v, mask)
-				_ : std.numbers.u64 = std.pointers.store(out, mv)
+				v : std.u64 = std.bitwise_or(a, b)
+				mv : std.u64 = std.bitwise_and(v, mask)
+				_ : std.u64 = std.pointers.store(out, mv)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(is_or, do_or, noop_b)
 
 			is_xor : std.u1 = std.integer.is_equal(code, op_xor)
 			do_xor : block = {
-				v : std.numbers.u64 = std.bitwise_xor(a, b)
-				mv : std.numbers.u64 = std.bitwise_and(v, mask)
-				_ : std.numbers.u64 = std.pointers.store(out, mv)
+				v : std.u64 = std.bitwise_xor(a, b)
+				mv : std.u64 = std.bitwise_and(v, mask)
+				_ : std.u64 = std.pointers.store(out, mv)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(is_xor, do_xor, noop_b)
@@ -634,9 +634,9 @@ export aegraph : namespace = {
 			is_shl : std.u1 = std.integer.is_equal(code, op_shl)
 			ok_shl : std.u1 = std.logical_and(is_shl, in_sh)
 			do_shl : block = {
-				v : std.numbers.u64 = std.shift_left(a, b)
-				mv : std.numbers.u64 = std.bitwise_and(v, mask)
-				_ : std.numbers.u64 = std.pointers.store(out, mv)
+				v : std.u64 = std.shift_left(a, b)
+				mv : std.u64 = std.bitwise_and(v, mask)
+				_ : std.u64 = std.pointers.store(out, mv)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(ok_shl, do_shl, noop_b)
@@ -645,9 +645,9 @@ export aegraph : namespace = {
 			ok_shr0 : std.u1 = std.logical_and(is_shr, in_sh)
 			ok_shr : std.u1 = std.logical_and(ok_shr0, not_signed)
 			do_shr : block = {
-				v : std.numbers.u64 = std.shift_right(a, b)
-				mv : std.numbers.u64 = std.bitwise_and(v, mask)
-				_ : std.numbers.u64 = std.pointers.store(out, mv)
+				v : std.u64 = std.shift_right(a, b)
+				mv : std.u64 = std.bitwise_and(v, mask)
+				_ : std.u64 = std.pointers.store(out, mv)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(ok_shr, do_shr, noop_b)
@@ -657,8 +657,8 @@ export aegraph : namespace = {
 				eq : std.u1 = std.integer.is_equal(a, b)
 				b1 : block = { _ : _ = std.block_result(one64) ; }
 				b0 : block = { _ : _ = std.block_result(z64) ; }
-				v : std.numbers.u64 = std.if(eq, b1, b0)
-				_ : std.numbers.u64 = std.pointers.store(out, v)
+				v : std.u64 = std.if(eq, b1, b0)
+				_ : std.u64 = std.pointers.store(out, v)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(is_eq, do_eq, noop_b)
@@ -668,8 +668,8 @@ export aegraph : namespace = {
 				ne : std.u1 = std.integer.is_not_equal(a, b)
 				b1 : block = { _ : _ = std.block_result(one64) ; }
 				b0 : block = { _ : _ = std.block_result(z64) ; }
-				v : std.numbers.u64 = std.if(ne, b1, b0)
-				_ : std.numbers.u64 = std.pointers.store(out, v)
+				v : std.u64 = std.if(ne, b1, b0)
+				_ : std.u64 = std.pointers.store(out, v)
 				_ : _ = std.return(std.true)
 			}
 			_ : void = std.if(is_ne, do_ne, noop_b)
@@ -899,40 +899,40 @@ export aegraph : namespace = {
 		}
 
 		// Computes deterministic hash for an e-node key `(op, ty, lhs, rhs, cval, ent)`.
-		hash_key_t : type = (code: std.numbers.u8, ty: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, cv: std.numbers.u64, ent: compiler.entity) -> compiler.pointer_sized
+		hash_key_t : type = (code: std.u8, ty: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, cv: std.u64, ent: compiler.entity) -> compiler.pointer_sized
 		_ : type = compiler.always_comptime(hash_key_t)
 		_ : type = std.functions.never_inline(hash_key_t)
 		hash_key : hash_key_t = {
-			m1 : std.numbers.u64 = 11400714819323198485
-			m2 : std.numbers.u64 = 14029467366897019727
-			c64 : std.numbers.u64 = std.numbers.widen(code)
-			ty64 : std.numbers.u64 = std.reinterpret_bits(ty)
-			l64 : std.numbers.u64 = std.numbers.widen(l)
-			r64 : std.numbers.u64 = std.numbers.widen(r)
-			e64 : std.numbers.u64 = std.reinterpret_bits(ent)
-			h0 : std.numbers.u64 = std.integer.multiply(c64, m1)
-			h1 : std.numbers.u64 = std.bitwise_xor(h0, ty64)
-			h2 : std.numbers.u64 = std.integer.multiply(h1, m2)
-			h3 : std.numbers.u64 = std.bitwise_xor(h2, l64)
-			h4 : std.numbers.u64 = std.integer.multiply(h3, m1)
-			h5 : std.numbers.u64 = std.bitwise_xor(h4, r64)
-			h6 : std.numbers.u64 = std.integer.multiply(h5, m2)
-			h7 : std.numbers.u64 = std.bitwise_xor(h6, cv)
-			h8 : std.numbers.u64 = std.integer.multiply(h7, m1)
-			h9 : std.numbers.u64 = std.bitwise_xor(h8, e64)
-			s17 : std.numbers.u64 = 17
-			shr : std.numbers.u64 = std.shift_right(h9, s17)
-			hf : std.numbers.u64 = std.bitwise_xor(h9, shr)
+			m1 : std.u64 = 11400714819323198485
+			m2 : std.u64 = 14029467366897019727
+			c64 : std.u64 = std.numbers.widen(code)
+			ty64 : std.u64 = std.reinterpret_bits(ty)
+			l64 : std.u64 = std.numbers.widen(l)
+			r64 : std.u64 = std.numbers.widen(r)
+			e64 : std.u64 = std.reinterpret_bits(ent)
+			h0 : std.u64 = std.integer.multiply(c64, m1)
+			h1 : std.u64 = std.bitwise_xor(h0, ty64)
+			h2 : std.u64 = std.integer.multiply(h1, m2)
+			h3 : std.u64 = std.bitwise_xor(h2, l64)
+			h4 : std.u64 = std.integer.multiply(h3, m1)
+			h5 : std.u64 = std.bitwise_xor(h4, r64)
+			h6 : std.u64 = std.integer.multiply(h5, m2)
+			h7 : std.u64 = std.bitwise_xor(h6, cv)
+			h8 : std.u64 = std.integer.multiply(h7, m1)
+			h9 : std.u64 = std.bitwise_xor(h8, e64)
+			s17 : std.u64 = 17
+			shr : std.u64 = std.shift_right(h9, s17)
+			hf : std.u64 = std.bitwise_xor(h9, shr)
 			out : compiler.pointer_sized = std.numbers.truncate(hf)
 			_ : _ = std.return(out)
 		}
 
 		// Checks if hash-cons entry `nid` matches key `(code, ty, l, r, cv, ent)` in the active dominance scope (`cur_in_entry`).
-		enode_matches_t : type = (eg: eg_ptr, nid: compiler.pointer_sized, code: std.numbers.u8, ty: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, cv: std.numbers.u64, ent: compiler.entity, cur_in_entry: std.numbers.u8) -> std.u1
+		enode_matches_t : type = (eg: eg_ptr, nid: compiler.pointer_sized, code: std.u8, ty: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, cv: std.u64, ent: compiler.entity, cur_in_entry: std.u8) -> std.u1
 		_ : type = compiler.always_comptime(enode_matches_t)
 		_ : type = std.functions.never_inline(enode_matches_t)
 		enode_matches : enode_matches_t = {
-			z8 : std.numbers.u8 = 0
+			z8 : std.u8 = 0
 			op_p : u8_ptr = std.pointers.load_field(eg, fld_op)
 			ty_p : ent_ptr = std.pointers.load_field(eg, fld_ty)
 			lhs_p : ps_ptr = std.pointers.load_field(eg, fld_lhs)
@@ -942,7 +942,7 @@ export aegraph : namespace = {
 			ie_p : u8_ptr = std.pointers.load_field(eg, fld_is_entry)
 
 			nop_p : u8_ptr = std.pointers.element_pointer(op_p, nid)
-			nop : std.numbers.u8 = std.pointers.load(nop_p)
+			nop : std.u8 = std.pointers.load(nop_p)
 			same_op : std.u1 = std.integer.is_equal(nop, code)
 			no_b : block = { _ : _ = std.return(std.false) ; }
 			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
@@ -969,7 +969,7 @@ export aegraph : namespace = {
 			is_c : std.u1 = std.integer.is_equal(code, op_const)
 			chk_c : block = {
 				ncp : u64_ptr = std.pointers.element_pointer(cval_p, nid)
-				nc : std.numbers.u64 = std.pointers.load(ncp)
+				nc : std.u64 = std.pointers.load(ncp)
 				eq_c : std.u1 = std.integer.is_equal(nc, cv)
 				_ : _ = std.return(eq_c)
 			}
@@ -977,7 +977,7 @@ export aegraph : namespace = {
 
 			// Binary ops match by canonical (lhs, rhs) e-classes AND dominance visibility.
 			nie_p : u8_ptr = std.pointers.element_pointer(ie_p, nid)
-			nie : std.numbers.u8 = std.pointers.load(nie_p)
+			nie : std.u8 = std.pointers.load(nie_p)
 			vis_ok : std.u1 = std.integer.is_not_equal(nie, z8)
 			not_vis : std.u1 = std.logical_not(vis_ok)
 			_ : void = std.if(not_vis, no_b, noop_b)
@@ -1001,8 +1001,8 @@ export aegraph : namespace = {
 		egraph_reset_local_scope : egraph_reset_local_scope_t = {
 			z : compiler.pointer_sized = 0
 			one : compiler.pointer_sized = 1
-			z8 : std.numbers.u8 = 0
-			two8 : std.numbers.u8 = 2
+			z8 : std.u8 = 0
+			two8 : std.u8 = 2
 			cnt : compiler.pointer_sized = std.pointers.load_field(eg, fld_count)
 			ie_p : u8_ptr = std.pointers.load_field(eg, fld_is_entry)
 			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
@@ -1016,11 +1016,11 @@ export aegraph : namespace = {
 			istep : block = {
 				i : compiler.pointer_sized = std.pointers.load(i_s)
 				p : u8_ptr = std.pointers.element_pointer(ie_p, i)
-				v : std.numbers.u8 = std.pointers.load(p)
+				v : std.u8 = std.pointers.load(p)
 				// Scope tag: 2 = dominates whole block (entry bb 0), 1 = current local bb, 0 = expired.
 				is_local : std.u1 = std.integer.is_not_equal(v, two8)
 				clr_b : block = {
-					_ : std.numbers.u8 = std.pointers.store(p, z8)
+					_ : std.u8 = std.pointers.store(p, z8)
 					_ : _ = std.block_result(std.nothing)
 				}
 				_ : void = std.if(is_local, clr_b, noop_b)
@@ -1033,13 +1033,13 @@ export aegraph : namespace = {
 		}
 
 		// Interns an e-node in `eg` via O(1) open-addressing hash-consing, returning its canonical e-class id.
-		egraph_intern_t : type = (eg: eg_ptr, code: std.numbers.u8, ty: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, cv: std.numbers.u64, ent: compiler.entity, scope_tag: std.numbers.u8) -> compiler.pointer_sized
+		egraph_intern_t : type = (eg: eg_ptr, code: std.u8, ty: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, cv: std.u64, ent: compiler.entity, scope_tag: std.u8) -> compiler.pointer_sized
 		_ : type = compiler.always_comptime(egraph_intern_t)
 		_ : type = std.functions.never_inline(egraph_intern_t)
 		egraph_intern : egraph_intern_t = {
 			z : compiler.pointer_sized = 0
 			one : compiler.pointer_sized = 1
-			z64 : std.numbers.u64 = 0
+			z64 : std.u64 = 0
 			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
 
 			// Key entity is only hashed for opaque leaves; key cval only for constants.
@@ -1051,7 +1051,7 @@ export aegraph : namespace = {
 			is_c : std.u1 = std.integer.is_equal(code, op_const)
 			kc_yes : block = { _ : _ = std.block_result(cv) ; }
 			kc_no : block = { _ : _ = std.block_result(z64) ; }
-			key_cv : std.numbers.u64 = std.if(is_c, kc_yes, kc_no)
+			key_cv : std.u64 = std.if(is_c, kc_yes, kc_no)
 
 			ht_cap : compiler.pointer_sized = std.pointers.load_field(eg, fld_ht_cap)
 			ht_mask : compiler.pointer_sized = std.integer.subtract(ht_cap, one)
@@ -1104,16 +1104,16 @@ export aegraph : namespace = {
 					ep_ie : u8_ptr = std.pointers.element_pointer(ie_p, cnt)
 
 					c_cost : compiler.pointer_sized = cost_of_opcode(code)
-					_ : std.numbers.u8 = std.pointers.store(ep_op, code)
+					_ : std.u8 = std.pointers.store(ep_op, code)
 					_ : compiler.entity = std.pointers.store(ep_ty, ty)
 					_ : compiler.pointer_sized = std.pointers.store(ep_l, l)
 					_ : compiler.pointer_sized = std.pointers.store(ep_r, r)
-					_ : std.numbers.u64 = std.pointers.store(ep_cv, cv)
+					_ : std.u64 = std.pointers.store(ep_cv, cv)
 					_ : compiler.entity = std.pointers.store(ep_ent, ent)
 					_ : compiler.pointer_sized = std.pointers.store(ep_par, cnt)
 					_ : compiler.pointer_sized = std.pointers.store(ep_best, cnt)
 					_ : compiler.pointer_sized = std.pointers.store(ep_cost, c_cost)
-					_ : std.numbers.u8 = std.pointers.store(ep_ie, scope_tag)
+					_ : std.u8 = std.pointers.store(ep_ie, scope_tag)
 					_ : compiler.pointer_sized = std.pointers.store(sp, cnt)
 					ncnt : compiler.pointer_sized = std.integer.add(cnt, one)
 					_ : compiler.pointer_sized = std.pointers.store_field(eg, fld_count, ncnt)
@@ -1142,26 +1142,26 @@ export aegraph : namespace = {
 		}
 
 		// Interns an operand entity `operand` as either a constant e-node or an opaque SSA leaf e-node.
-		intern_operand_t : type = (eg: eg_ptr, operand: compiler.entity, scope_tag: std.numbers.u8) -> compiler.pointer_sized
+		intern_operand_t : type = (eg: eg_ptr, operand: compiler.entity, scope_tag: std.u8) -> compiler.pointer_sized
 		_ : type = compiler.always_comptime(intern_operand_t)
 		_ : type = std.functions.never_inline(intern_operand_t)
 		intern_operand : intern_operand_t = {
 			z : compiler.pointer_sized = 0
-			z64 : std.numbers.u64 = 0
+			z64 : std.u64 = 0
 			ty : compiler.entity = safe_type_of(operand)
-			cv_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+			cv_s : u64_ptr = std.stack.allocate(std.u64)
 			is_c : std.u1 = const_int_of(operand, cv_s)
 			c_b : block = {
-				cv : std.numbers.u64 = std.pointers.load(cv_s)
+				cv : std.u64 = std.pointers.load(cv_s)
 				bits : compiler.pointer_sized = integer_bits_of(ty)
 				has_b : std.u1 = std.integer.is_greater(bits, z)
 				m_b : block = {
-					m : std.numbers.u64 = mask_for_bits(bits)
-					mv : std.numbers.u64 = std.bitwise_and(cv, m)
+					m : std.u64 = mask_for_bits(bits)
+					mv : std.u64 = std.bitwise_and(cv, m)
 					_ : _ = std.block_result(mv)
 				}
 				k_b : block = { _ : _ = std.block_result(cv) ; }
-				masked : std.numbers.u64 = std.if(has_b, m_b, k_b)
+				masked : std.u64 = std.if(has_b, m_b, k_b)
 				id : compiler.pointer_sized = egraph_intern(eg, op_const, ty, z, z, masked, operand, scope_tag)
 				_ : _ = std.block_result(id)
 			}
@@ -1174,7 +1174,7 @@ export aegraph : namespace = {
 		}
 
 		// Replaces `stmt` in `blk` with a constant runtime integer `bits` of type `res_ty`, returning the new runtime entity.
-		replace_with_rt_const_t : type = (blk: compiler.entity, stmt: compiler.entity, res_ty: compiler.entity, bits: std.numbers.u64) -> compiler.entity
+		replace_with_rt_const_t : type = (blk: compiler.entity, stmt: compiler.entity, res_ty: compiler.entity, bits: std.u64) -> compiler.entity
 		_ : type = compiler.always_comptime(replace_with_rt_const_t)
 		_ : type = std.functions.never_inline(replace_with_rt_const_t)
 		replace_with_rt_const : replace_with_rt_const_t = {
@@ -1188,7 +1188,7 @@ export aegraph : namespace = {
 		}
 
 		// Replaces `stmt` in `blk` with binary call `new_op(lhs_ent, rt_const(res_ty, rhs_bits))`.
-		replace_with_bin_const_t : type = (blk: compiler.entity, stmt: compiler.entity, res_ty: compiler.entity, new_op: std.numbers.u8, lhs_ent: compiler.entity, rhs_bits: std.numbers.u64) -> compiler.entity
+		replace_with_bin_const_t : type = (blk: compiler.entity, stmt: compiler.entity, res_ty: compiler.entity, new_op: std.u8, lhs_ent: compiler.entity, rhs_bits: std.u64) -> compiler.entity
 		_ : type = compiler.always_comptime(replace_with_bin_const_t)
 		_ : type = std.functions.never_inline(replace_with_bin_const_t)
 		replace_with_bin_const : replace_with_bin_const_t = {
@@ -1248,7 +1248,7 @@ export aegraph : namespace = {
 						has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
 						chk_cal : block = {
 							cal : compiler.entity = callee_of(stmt)
-							code : std.numbers.u8 = opcode_of_callee(cal)
+							code : std.u8 = opcode_of_callee(cal)
 							is_bin : std.u1 = std.integer.is_not_equal(code, op_opaque)
 							// Never eliminate div/rem since they may trap on division by zero.
 							is_div : std.u1 = std.integer.is_equal(code, op_div)
@@ -1295,10 +1295,10 @@ export aegraph : namespace = {
 			z : compiler.pointer_sized = 0
 			one : compiler.pointer_sized = 1
 			two : compiler.pointer_sized = 2
-			z64 : std.numbers.u64 = 0
-			one64 : std.numbers.u64 = 1
-			one8 : std.numbers.u8 = 1
-			two8 : std.numbers.u8 = 2
+			z64 : std.u64 = 0
+			one64 : std.u64 = 1
+			one8 : std.u8 = 1
+			two8 : std.u8 = 2
 			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
 
 			n0 : compiler.pointer_sized = block_count(blk)
@@ -1309,8 +1309,8 @@ export aegraph : namespace = {
 			cp_fn : compiler.entity = compiler.entity_of(std.copy)
 
 			// Scope tag starts at 2 (entry BB 0 dominates all later BBs); after first label it becomes 1 (local BB).
-			scope_s : u8_ptr = std.stack.allocate(std.numbers.u8)
-			_ : std.numbers.u8 = std.pointers.store(scope_s, two8)
+			scope_s : u8_ptr = std.stack.allocate(std.u8)
+			_ : std.u8 = std.pointers.store(scope_s, two8)
 
 			idx_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
 			_ : compiler.pointer_sized = std.pointers.store(idx_s, z)
@@ -1339,7 +1339,7 @@ export aegraph : namespace = {
 						is_lbl : std.u1 = compiler.handle_equal(cal, lbl_fn)
 						on_lbl : block = {
 							_ : void = egraph_reset_local_scope(eg_slot)
-							_ : std.numbers.u8 = std.pointers.store(scope_s, one8)
+							_ : std.u8 = std.pointers.store(scope_s, one8)
 							ni : compiler.pointer_sized = std.integer.add(i, one)
 							_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
 							_ : _ = std.block_result(std.nothing)
@@ -1354,7 +1354,7 @@ export aegraph : namespace = {
 								_ : _ = std.block_result(std.nothing)
 							}
 							process_pure : block = {
-								scope_tag : std.numbers.u8 = std.pointers.load(scope_s)
+								scope_tag : std.u8 = std.pointers.load(scope_s)
 								argc : compiler.pointer_sized = arg_count_of(stmt)
 
 								// Handle `std.copy(x)` -> union directly with `x` and replace uses!
@@ -1378,7 +1378,7 @@ export aegraph : namespace = {
 									_ : _ = std.block_result(std.nothing)
 								}
 								do_other : block = {
-									code : std.numbers.u8 = opcode_of_callee(cal)
+									code : std.u8 = opcode_of_callee(cal)
 									res_ty : compiler.entity = safe_type_of(stmt)
 									res_bits : compiler.pointer_sized = integer_bits_of(res_ty)
 									ok0 : std.u1 = std.integer.is_not_equal(code, op_opaque)
@@ -1392,7 +1392,7 @@ export aegraph : namespace = {
 										op_ty : compiler.entity = safe_type_of(a0)
 										op_bits : compiler.pointer_sized = integer_bits_of(op_ty)
 										op_signed : std.u1 = has_flag(op_ty, compiler.attributes.flag_bits.signed_flag)
-										mask_op : std.numbers.u64 = mask_for_bits(op_bits)
+										mask_op : std.u64 = mask_for_bits(op_bits)
 
 										c0_raw : compiler.pointer_sized = intern_operand(eg_slot, a0, scope_tag)
 										c1_raw : compiler.pointer_sized = intern_operand(eg_slot, a1, scope_tag)
@@ -1425,9 +1425,9 @@ export aegraph : namespace = {
 												rb0 : compiler.pointer_sized = std.pointers.load(rb0_p)
 												lop_p : u8_ptr = std.pointers.element_pointer(op_p, lb0)
 												rop_p : u8_ptr = std.pointers.element_pointer(op_p, rb0)
-												l_is_c_v : std.numbers.u8 = std.pointers.load(lop_p)
+												l_is_c_v : std.u8 = std.pointers.load(lop_p)
 												l_is_c : std.u1 = std.integer.is_equal(l_is_c_v, op_const)
-												r_is_c_v : std.numbers.u8 = std.pointers.load(rop_p)
+												r_is_c_v : std.u8 = std.pointers.load(rop_p)
 												r_is_c : std.u1 = std.integer.is_equal(r_is_c_v, op_const)
 												not_r_c : std.u1 = std.logical_not(r_is_c)
 												not_l_c : std.u1 = std.logical_not(l_is_c)
@@ -1454,14 +1454,14 @@ export aegraph : namespace = {
 											rb : compiler.pointer_sized = std.pointers.load(rb_p)
 											lb_op_p : u8_ptr = std.pointers.element_pointer(op_p, lb)
 											rb_op_p : u8_ptr = std.pointers.element_pointer(op_p, rb)
-											lb_op : std.numbers.u8 = std.pointers.load(lb_op_p)
-											rb_op : std.numbers.u8 = std.pointers.load(rb_op_p)
+											lb_op : std.u8 = std.pointers.load(lb_op_p)
+											rb_op : std.u8 = std.pointers.load(rb_op_p)
 											l_const : std.u1 = std.integer.is_equal(lb_op, op_const)
 											r_const : std.u1 = std.integer.is_equal(rb_op, op_const)
 											l_cv_p : u64_ptr = std.pointers.element_pointer(cval_p, lb)
 											r_cv_p : u64_ptr = std.pointers.element_pointer(cval_p, rb)
-											l_cv : std.numbers.u64 = std.pointers.load(l_cv_p)
-											r_cv : std.numbers.u64 = std.pointers.load(r_cv_p)
+											l_cv : std.u64 = std.pointers.load(l_cv_p)
+											r_cv : std.u64 = std.pointers.load(r_cv_p)
 											l_ent_p : ent_ptr = std.pointers.element_pointer(ent_p, lb)
 											l_ent : compiler.entity = std.pointers.load(l_ent_p)
 
@@ -1471,10 +1471,10 @@ export aegraph : namespace = {
 											// 2. Constant folding: both operands constant -> cost-0 constant e-class.
 											both_c : std.u1 = std.logical_and(l_const, r_const)
 											try_cfold : block = {
-												out_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+												out_s : u64_ptr = std.stack.allocate(std.u64)
 												folded : std.u1 = eval_const_bin(code, l_cv, r_cv, op_bits, op_signed, out_s)
 												apply_cf : block = {
-													fv : std.numbers.u64 = std.pointers.load(out_s)
+													fv : std.u64 = std.pointers.load(out_s)
 													rt_e : compiler.entity = replace_with_rt_const(blk, stmt, res_ty, fv)
 													c_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_const, res_ty, z, z, fv, rt_e, scope_tag)
 													o_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_opaque, res_ty, z, z, z64, rt_e, scope_tag)
@@ -1628,15 +1628,15 @@ export aegraph : namespace = {
 													lrb_p : ps_ptr = std.pointers.element_pointer(best_p, lr_cls)
 													lrb : compiler.pointer_sized = std.pointers.load(lrb_p)
 													lrb_op_p : u8_ptr = std.pointers.element_pointer(op_p, lrb)
-													lr_is_c_v : std.numbers.u8 = std.pointers.load(lrb_op_p)
+													lr_is_c_v : std.u8 = std.pointers.load(lrb_op_p)
 													lr_is_c : std.u1 = std.integer.is_equal(lr_is_c_v, op_const)
 													apply_ra : block = {
 														c1_p : u64_ptr = std.pointers.element_pointer(cval_p, lrb)
-														c1 : std.numbers.u64 = std.pointers.load(c1_p)
-														comb_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+														c1 : std.u64 = std.pointers.load(c1_p)
+														comb_s : u64_ptr = std.stack.allocate(std.u64)
 														ok_cb : std.u1 = eval_const_bin(code, c1, r_cv, res_bits, op_signed, comb_s)
 														emit_ra : block = {
-															comb : std.numbers.u64 = std.pointers.load(comb_s)
+															comb : std.u64 = std.pointers.load(comb_s)
 															llb_p : ps_ptr = std.pointers.element_pointer(best_p, ll_cls)
 															llb : compiler.pointer_sized = std.pointers.load(llb_p)
 															x_ep : ent_ptr = std.pointers.element_pointer(ent_p, llb)
@@ -1671,7 +1671,7 @@ export aegraph : namespace = {
 												has_pow2 : std.u1 = std.integer.is_greater(sh_k, z)
 												try_sr_c : std.u1 = std.logical_and(still_4, has_pow2)
 												do_sr : block = {
-													sh_u64 : std.numbers.u64 = std.numbers.widen(sh_k)
+													sh_u64 : std.u64 = std.numbers.widen(sh_k)
 													not_s : std.u1 = std.logical_not(op_signed)
 													sr_mul : block = {
 														new_c : compiler.entity = replace_with_bin_const(blk, stmt, res_ty, op_shl, l_ent, sh_u64)
@@ -1716,7 +1716,7 @@ export aegraph : namespace = {
 													urem_op : std.u1 = std.logical_and(k_rem, not_s)
 													ok_urem : std.u1 = std.logical_and(still_6, urem_op)
 													sr_rem : block = {
-														rem_mask : std.numbers.u64 = std.integer.subtract(r_cv, one64)
+														rem_mask : std.u64 = std.integer.subtract(r_cv, one64)
 														new_c : compiler.entity = replace_with_bin_const(blk, stmt, res_ty, op_and, l_ent, rem_mask)
 														rt_arg : compiler.entity = compiler.builder.argument_at(new_c, one)
 														m_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_const, res_ty, z, z, rem_mask, rt_arg, scope_tag)

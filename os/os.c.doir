@@ -1,5 +1,5 @@
 // Portable C11 operating-system layer (`OS-Sig`, `OS-Target`): all 43 `std.os` primitives kept flat for `format.c.doir`.
-// `format.c.doir` emits portable POSIX and Windows C11 runtime helpers implementing each `std.os.*` call.
+// `format.c.doir` emits portable POSIX C11 runtime helpers implementing each `std.os.*` call.
 // Pair in a backends file with `architecture.c.doir`, `abi.c.doir`, and `format.c.doir`.
 
 instant : type = {

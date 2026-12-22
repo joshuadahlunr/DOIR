@@ -10,6 +10,12 @@ elf_extras : namespace = {
 		one : compiler.pointer_sized = 1
 		_ : _ = std.return(one)
 	}
+
+	// No-op DWARF-only hook for relocatable `.o` objects.
+	populate_dwarf : (text_vaddr: compiler.pointer_sized, dbg_str_sec: compiler.section, dbg_abb_sec: compiler.section, dbg_inf_sec: compiler.section, dbg_lin_sec: compiler.section) -> void = {
+		nothing : void = void()
+		_ : _ = std.return(nothing)
+	}
 }
 
 elf_core_path : compiler.byte_pointer = "format.elf_core.doir"

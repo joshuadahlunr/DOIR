@@ -1,5 +1,5 @@
 /// Portable baked-in Mizu bytecode JIT and comptime engine (`T-Intrinsic`, `H-Det`, `roadmap.md` Phase 8 & Phase 12).
-/// Lowers a flat standard-DOIR `LoweredFunction` and its `AllocationResult` directly into Mizu `Opcode` streams executed inside the host process on every architecture (x86-64, ARM64, Windows, macOS, Linux, and `wasm32-wasi`).
+/// Lowers a flat standard-DOIR `LoweredFunction` and its `AllocationResult` directly into Mizu `Opcode` streams executed inside the host process on every architecture (x86-64, ARM64, macOS, Linux, and `wasm32-wasi`).
 /// Custom DOIRcore instructions are registered via `mizu.lookup.Lookup!(doir.core.mizu_jit)` without touching `mizu.lookup.defaultLookup`.
 ///
 /// Examples:
@@ -36,6 +36,7 @@ static import doir.core.wide_numbers;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
+static import fp.algorithms;
 static import fp.dynarray;
 static import fp.io.library;
 static import fp.lifecycle;
@@ -79,6 +80,7 @@ enum HookArgKind : ubyte {
 	constant, /// Compile-time 64-bit value stored in `argConsts`.
 	register, /// Mizu physical register index stored in `argLocs`.
 	spill, /// Byte offset from Mizu `stackPointer` stored in `argLocs`.
+	spillAddress, /// Byte offset from Mizu `stackPointer` whose address is passed for an aggregate `statementHook` operand.
 }
 
 /// Category of one `doirPrimitive` descriptor stored in `MizuRuntime.primitives`.
@@ -92,6 +94,15 @@ enum PrimitiveKind : ubyte {
 	isNotANumber, /// IEEE-754 NaN check (`std.is_not_a_number`).
 	loadFieldBits, /// Bit-level or byte-aligned field load (`pointers.load_field`).
 	storeFieldBits, /// Bit-level or byte-aligned field store (`pointers.store_field`).
+	bitOp, /// Extended integer bit/multiply operation (`primitives.evaluateBitOp`).
+	floatExtra, /// Extended IEEE 754 float math (`primitives.evaluateFloatExtra`).
+	addWithCarry, /// Add with carry-in and out-pointer carry-out (`std.integer.add_with_carry`).
+	subtractWithBorrow, /// Subtract with borrow-in and out-pointer borrow-out (`std.integer.subtract_with_borrow`).
+	memoryCopy, /// Non-overlapping bulk byte copy (`std.memory.copy`).
+	memoryMove, /// Overlap-safe bulk byte move (`std.memory.move`).
+	memorySet, /// Bulk byte fill (`std.memory.set`).
+	memoryCompare, /// Bulk unsigned bytewise comparison (`std.memory.compare`).
+	assumeCheck, /// Optimizer assumption / comptime trap (`std.assume`, `std.unreachable`).
 }
 
 /// Category of one `doirVectorOp` descriptor stored in `MizuRuntime.vectorSpecs` (`SIMD-Vector`).
@@ -137,6 +148,7 @@ struct PrimitiveSpec {
 	doir.core.primitives.Number rightNumber; /// Destination numeric descriptor for conversions.
 	doir.core.primitives.Operation operation = doir.core.primitives.Operation.add; /// Operation for `evaluate` or `wouldOverflow`.
 	PrimitiveKind kind = PrimitiveKind.evaluate; /// Kind of primitive action.
+	ubyte subOperation = 0; /// Enum-encoded sub-operation (`BitOp` or `FloatExtraOp`).
 }
 
 /// Category of one checked comptime memory instruction stored in `MizuRuntime.memSpecs`.
@@ -145,7 +157,7 @@ enum MemOpKind : ubyte {
 	exitFrame, /// Exits and retires the current comptime stack frame (`MEM-Stack`).
 	stackAlloc, /// Allocates a fixed-size stack slot in `ComptimeMemory`.
 	stackPush, /// Pushes a dynamic stack slot in `ComptimeMemory`.
-	stackPop, /// Pops bytes from the comptime dynamic stack.
+	stackRestore, /// Restores the comptime dynamic stack to a previous `stackPush` pointer.
 	stackTop, /// Returns the current comptime stack top pointer.
 	stackLoad, /// Checked scalar load relative to comptime stack top.
 	stackStore, /// Checked scalar store relative to comptime stack top.
@@ -191,7 +203,8 @@ struct WideSpec {
 	uint byteSize = 16; /// Byte count for checked comptime aggregate/wide loads and stores.
 	doir.core.primitives.Operation operation = doir.core.primitives.Operation.add; /// Operation for `evaluateInt`, `wouldOverflowInt`, or `evaluateF80`.
 	WideOpKind kind = WideOpKind.evaluateInt; /// Kind of wide operation.
-	bool writesFrame = false; /// True when the result is written to `stackPointer + dstOffset` rather than `registers[out_]`.
+	bool writesFrame = false; /// True when the result is written to `frameBase + dstOffset` rather than `registers[out_]`.
+	bool useFramePointer = false; /// True when frame slots are anchored at `framePointerReg` due to dynamic stack pushes.
 }
 
 /// Category of one runtime host hook stored in `MizuRuntime.hooks`.
@@ -214,6 +227,7 @@ struct ExternalCallSpec {
 	ulong[doir.core.lowering.maxArguments] argConsts; /// Constant bit pattern for `HookArgKind.constant` arguments.
 	ubyte argCount = 0; /// Active argument count (`<= doir.core.lowering.maxArguments`).
 	bool isNative = false; /// True to invoke `nativeEntry` through `libffi` / `mizu.ffi.trampoline`.
+	bool useFramePointer = false; /// True when spill arguments live relative to `framePointerReg`.
 	mizu.ffi.trampoline.Handle trampolineHandle; /// Pre-resolved trampoline handle for WASI / `MizuNoLibFFI`.
 	static if (!mizu.config.noLibFFI) {
 		align(16) ubyte[mizu.ffi.libffi.cifStorageBytes] cif; /// Pre-prepared `ffi_cif` when `isNative`.
@@ -230,6 +244,9 @@ struct HookSpec {
 	ubyte osNameLen = 0; /// Active length of `osName`.
 	HookKind kind = HookKind.customHook; /// Hook dispatch category.
 	ubyte argCount = 0; /// Active argument slots in `argKinds`/`argLocs`/`argConsts` for `statementHook` or `osCall`.
+	bool useFramePointer = false; /// True when spill arguments live relative to `framePointerReg`.
+	bool resultInFrame = false; /// True when an aggregate `statementHook` writes its bytes directly into `frameBase + resultSpillOffset`.
+	uint resultSpillOffset = 0; /// Frame byte offset for an aggregate `statementHook` destination when `resultInFrame` is true.
 	HookArgKind[maxHookArguments] argKinds; /// Source location kind for each argument.
 	uint[maxHookArguments] argLocs; /// Register index or stack spill offset for each argument.
 	ulong[maxHookArguments] argConsts; /// Constant bit pattern for `HookArgKind.constant` arguments.
@@ -267,6 +284,8 @@ struct MizuRuntime {
 	void* statementContext = null; /// Opaque pointer forwarded to `statementCallback`.
 	doir.core.std.memory.ComptimeMemory* comptimeMemory = null; /// Checked comptime memory active when `comptimeMode` is true.
 	doir.core.std.os.OsTable* osTable = null; /// Active `std.os` dispatch table, or null for the live host OS.
+	mizu.opcode.RegistersAndStack* reusableEnv = null; /// Reusable outer-call Mizu environment to avoid zeroing an 8 KB stack per call; owned.
+	fp.dynarray.DynamicArray!ubyte reusableComptimeStack; /// Reusable 512 KB comptime stack buffer for outer calls; owned.
 	const(char)[] failureMessage; /// Trap or assertion failure message from the most recent execution.
 	ulong deadline = 0; /// Optional Mizu deadline timestamp (`0` disables deadline checks).
 	ulong timeoutNs = 0; /// Optional per-call relative timeout in nanoseconds refreshed on outer calls.
@@ -321,6 +340,9 @@ void free(ref MizuRuntime runtime) @trusted {
 	foreach (handle; fp.dynarray.slice(runtime.loadedLibraries))
 		if (handle !is null) cast(void) fp.io.library.close(handle);
 	fp.dynarray.free(runtime.loadedLibraries);
+	if (runtime.reusableEnv !is null)
+		cast(void) fp.pointer.allocator(runtime.reusableEnv, 0);
+	fp.dynarray.free(runtime.reusableComptimeStack);
 	runtime = MizuRuntime.init;
 }
 
@@ -347,6 +369,7 @@ private enum mizu.opcode.Register scratchA = mizu.opcode.Registers.t(16);
 private enum mizu.opcode.Register scratchB = mizu.opcode.Registers.t(17);
 private enum mizu.opcode.Register scratchC = mizu.opcode.Registers.t(18);
 private enum mizu.opcode.Register runtimeReg = mizu.opcode.Registers.t(19);
+private enum mizu.opcode.Register framePointerReg = mizu.opcode.Registers.a(233);
 private enum mizu.opcode.Register indirectTargetReg = mizu.opcode.Registers.a(64);
 private enum mizu.opcode.Register vScratchA = mizu.opcode.Registers.v(28);
 private enum mizu.opcode.Register vScratchB = mizu.opcode.Registers.v(29);
@@ -503,6 +526,119 @@ extern(C) void* doirAlignFramePop(mizu.opcode.Opcode* programCounter, ulong* reg
 	mixin(mizu.opcode.nextOrTrap);
 }
 
+/// Computes `registers[framePointerReg] + immediate` and writes it to `out_` (`MEM-Stack`).
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirFrameAddress !is null);
+/// ---
+extern(C) void* doirFrameAddress(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	assert(mizu.opcode.registersValid!("out_")(*programCounter), "register index out of range");
+
+	immutable offset = opcodeImmediate(programCounter);
+	registers[programCounter.out_] = registers[framePointerReg] + offset;
+	mixin(mizu.opcode.nextInstruction);
+}
+
+/// Resets Mizu's live `stackPointer` back to `registers[framePointerReg]` before frame teardown (`MEM-Stack`).
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirRestoreFrameSp !is null);
+/// ---
+extern(C) void* doirRestoreFrameSp(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	ubyte* anchor = cast(ubyte*) cast(size_t) registers[framePointerReg];
+	immutable bool trapped = anchor < environment.stackBoundary || anchor > environment.stackBottom;
+	if (trapped)
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.stackUnderflow, "Stack frame anchor invalid.");
+	else
+		stackPointer = anchor;
+	mixin(mizu.opcode.nextOrTrap);
+}
+
+/// Pushes `registers[a]` bytes aligned to `max(registers[b], 8)` onto Mizu's stack, saving the previous `stackPointer` at `[out_ - 8]` (`MEM-Stack`).
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirDynamicStackPush !is null);
+/// ---
+extern(C) void* doirDynamicStackPush(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	immutable size_t amount = cast(size_t) registers[programCounter.a];
+	immutable size_t reqAlign = cast(size_t) registers[programCounter.b];
+	immutable size_t effAlign = reqAlign < 8 ? 8 : reqAlign;
+	immutable size_t spAddr = cast(size_t) stackPointer;
+	immutable size_t boundary = cast(size_t) environment.stackBoundary;
+	bool trapped = amount > spAddr - boundary || spAddr - boundary - amount < 8;
+	if (!trapped) {
+		immutable size_t aligned = (spAddr - amount) & ~(effAlign - 1);
+		if (aligned < boundary + 8) {
+			trapped = true;
+		} else {
+			stackPointer = cast(ubyte*)(aligned - 8);
+			*cast(ulong*) stackPointer = cast(ulong) spAddr;
+			registers[programCounter.out_] = cast(ulong) aligned;
+		}
+	}
+	if (trapped)
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.stackOverflow, "Stack overflow.");
+	mixin(mizu.opcode.nextOrTrap);
+}
+
+/// Restores Mizu's `stackPointer` from `[registers[a] - 8]` saved by `doirDynamicStackPush` (`MEM-Stack`).
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirDynamicStackRestore !is null);
+/// ---
+extern(C) void* doirDynamicStackRestore(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	immutable size_t ptrAddr = cast(size_t) registers[programCounter.a];
+	immutable size_t boundary = cast(size_t) environment.stackBoundary;
+	immutable size_t bottom = cast(size_t) environment.stackBottom;
+	bool trapped = ptrAddr < boundary + 8 || ptrAddr > bottom;
+	if (!trapped) {
+		immutable size_t savedSp = cast(size_t)(*cast(ulong*)(ptrAddr - 8));
+		if (savedSp < boundary || savedSp > bottom)
+			trapped = true;
+		else
+			stackPointer = cast(ubyte*) savedSp;
+	}
+	if (trapped)
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.stackUnderflow, "MEM-Stack: invalid stack.restore pointer.");
+	mixin(mizu.opcode.nextOrTrap);
+}
+
 private pragma(inline, false) const(mizu.opcode.Opcode)* resolveDoirIndirectTarget(MizuRuntime* runtime, uint slot, mizu.opcode.Opcode* programCounter, mizu.opcode.RegistersAndStack* environment) @trusted {
 	if (runtime is null || slot >= fp.dynarray.size(runtime.slots)) {
 		if (runtime !is null) {
@@ -650,7 +786,7 @@ private pragma(inline, false) bool execDoirPrimitive(MizuRuntime* runtime, uint 
 		return false;
 	}
 	immutable spec = runtime.primitives[index];
-	immutable answer = runPrimitiveSpec(spec, registers[scratchA], registers[scratchB]);
+	immutable answer = runPrimitiveSpec(runtime, spec, registers);
 	if (answer.status != doir.core.primitives.Status.defined) {
 		runtime.failed = true;
 		runtime.trapCode = doir.core.jit.TrapCode.undefinedOperation;
@@ -772,10 +908,11 @@ private pragma(inline, false) bool execDoirWideOp(MizuRuntime* runtime, uint ind
 		return false;
 	}
 	immutable spec = runtime.wideSpecs[index];
+	ubyte* frameBase = spec.useFramePointer ? cast(ubyte*) cast(size_t) registers[framePointerReg] : stackPointer;
 	if (spec.kind == WideOpKind.comptimePtrLoad || spec.kind == WideOpKind.comptimePtrStore
 		|| spec.kind == WideOpKind.comptimeStackLoad || spec.kind == WideOpKind.comptimeStackStore)
-		return execDoirWideComptimeMem(runtime, spec, registers, stackPointer, programCounter, environment);
-	immutable answer = runWideNumericSpec(spec, registers[scratchA], stackPointer);
+		return execDoirWideComptimeMem(runtime, spec, registers, frameBase, programCounter, environment);
+	immutable answer = runWideNumericSpec(spec, registers[scratchA], frameBase);
 	if (answer.status != doir.core.primitives.Status.defined) {
 		runtime.failed = true;
 		runtime.trapCode = doir.core.jit.TrapCode.undefinedOperation;
@@ -784,7 +921,7 @@ private pragma(inline, false) bool execDoirWideOp(MizuRuntime* runtime, uint ind
 		return false;
 	}
 	if (spec.writesFrame) {
-		fp.lifecycle.copy((stackPointer + spec.dstOffset)[0 .. 16], answer.bytes[]);
+		fp.lifecycle.copy((frameBase + spec.dstOffset)[0 .. 16], answer.bytes[]);
 	} else if (programCounter.out_ != mizu.opcode.Registers.zero) {
 		registers[programCounter.out_] = answer.scalar;
 	}
@@ -843,6 +980,7 @@ private bool runMizuHostHook(ref MizuRuntime runtime, ref const HookSpec hook, u
 	if (hook.kind == HookKind.externalCall)
 		return dispatchExternalCall(runtime, cast(size_t) hook.argConsts[0], registers, stackPointer, resultBits);
 	if (hook.kind == HookKind.statementHook || hook.kind == HookKind.osCall) {
+		ubyte* frameBase = hook.useFramePointer ? cast(ubyte*) cast(size_t) registers[framePointerReg] : stackPointer;
 		ulong[maxHookArguments] argBits;
 		foreach (i; 0 .. hook.argCount) {
 			final switch (hook.argKinds[i]) {
@@ -853,12 +991,17 @@ private bool runMizuHostHook(ref MizuRuntime runtime, ref const HookSpec hook, u
 					argBits[i] = registers[hook.argLocs[i]];
 					break;
 				case HookArgKind.spill:
-					argBits[i] = *cast(const(ulong)*)(stackPointer + hook.argLocs[i]);
+					argBits[i] = *cast(const(ulong)*)(frameBase + hook.argLocs[i]);
+					break;
+				case HookArgKind.spillAddress:
+					argBits[i] = cast(ulong) cast(size_t)(frameBase + hook.argLocs[i]);
 					break;
 			}
 		}
 		if (hook.kind == HookKind.osCall)
 			return dispatchOsHook(runtime, hook, argBits[0 .. hook.argCount], resultBits);
+		if (hook.resultInFrame)
+			resultBits = cast(ulong) cast(size_t)(frameBase + hook.resultSpillOffset);
 		bool isPending = false;
 		if (runtime.statementCallback is null
 			|| !runtime.statementCallback(runtime.statementContext, hook.statement, argBits.ptr, hook.argCount, &resultBits, &isPending)) {
@@ -1058,42 +1201,83 @@ bool executeSlot(ref MizuRuntime runtime, size_t slot, const(ulong)[] arguments,
 		mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirIndirectCall), cast(uint) slot),
 		mizu.opcode.Opcode(&mizu.instructions.core.halt),
 	];
-	mizu.opcode.RegistersAndStack environment;
-	mizu.opcode.setupEnvironment(environment, trampoline[]);
-	environment.errorHandler = &catchTrapHandler;
-	environment.deadline = runtime.deadline;
-	environment.memory[runtimeReg] = cast(ulong) cast(size_t) &runtime;
-	foreach (i, value; arguments)
-		environment.memory[mizu.opcode.Registers.a(i)] = value;
-	static if (!mizu.config.noHardwareThreads) {
-		fp.dynarray.DynamicArray!ubyte comptimeStack;
-		scope(exit) fp.dynarray.free(comptimeStack);
-		if (runtime.comptimeMemory !is null) {
-			enum size_t comptimeStackBytes = 512 * 1024;
-			if (fp.dynarray.growToSize(comptimeStack, comptimeStackBytes) !is null) {
-				environment.stackBoundary = comptimeStack.ptr;
-				environment.stackBottom = comptimeStack.ptr + comptimeStackBytes;
-				auto programCounter = cast(mizu.opcode.Opcode*) trampoline.ptr;
-				cast(void) programCounter.instruction(programCounter, environment.memory.ptr, &environment, environment.stackBottom);
-			} else {
-				cast(void) mizu.opcode.startFromEnvironment(trampoline[], environment);
-			}
-		} else {
-			cast(void) mizu.opcode.startFromEnvironment(trampoline[], environment);
-		}
-	} else {
-		cast(void) mizu.opcode.startFromEnvironment(trampoline[], environment);
+	mizu.opcode.RegistersAndStack nestedEnvironment = void;
+	mizu.opcode.RegistersAndStack* envPtr = outerCall ? prepareOuterEnvironment(runtime, trampoline[]) : null;
+	if (envPtr is null) {
+		nestedEnvironment = mizu.opcode.RegistersAndStack.init;
+		mizu.opcode.setupEnvironment(nestedEnvironment, trampoline[]);
+		envPtr = &nestedEnvironment;
 	}
-	runtime.lastTrapCode = environment.trap.code;
-	if (runtime.hookPending || runtime.failed || environment.trap.code != mizu.opcode.TrapCode.none) {
+	envPtr.errorHandler = &catchTrapHandler;
+	envPtr.deadline = runtime.deadline;
+	envPtr.memory[runtimeReg] = cast(ulong) cast(size_t) &runtime;
+	foreach (i, value; arguments)
+		envPtr.memory[mizu.opcode.Registers.a(i)] = value;
+	runEnvironmentTrampoline(runtime, outerCall, trampoline[], *envPtr);
+	runtime.lastTrapCode = envPtr.trap.code;
+	if (runtime.hookPending || runtime.failed || envPtr.trap.code != mizu.opcode.TrapCode.none) {
 		if (!runtime.hookPending) runtime.failed = true;
 		if (runtime.trapCode == doir.core.jit.TrapCode.none)
-			runtime.trapCode = mapMizuTrap(environment.trap.code);
-		if (runtime.failureMessage.length == 0) runtime.failureMessage = environment.trap.message;
+			runtime.trapCode = mapMizuTrap(envPtr.trap.code);
+		if (runtime.failureMessage.length == 0) runtime.failureMessage = envPtr.trap.message;
 		return false;
 	}
-	result = environment.memory[mizu.opcode.Registers.a(0)];
+	result = envPtr.memory[mizu.opcode.Registers.a(0)];
 	return true;
+}
+
+private mizu.opcode.RegistersAndStack* prepareOuterEnvironment(ref MizuRuntime runtime, const(mizu.opcode.Opcode)[] trampoline) @trusted {
+	if (runtime.reusableEnv is null) {
+		auto allocated = cast(mizu.opcode.RegistersAndStack*) fp.pointer.allocator(null, mizu.opcode.RegistersAndStack.sizeof);
+		if (allocated is null) return null;
+		*allocated = mizu.opcode.RegistersAndStack.init;
+		runtime.reusableEnv = allocated;
+	}
+	auto environment = runtime.reusableEnv;
+	foreach (regIdx; 0 .. mizu.opcode.totalRegisterWords)
+		environment.memory.ptr[regIdx] = 0;
+	environment.labelsUntilClock = 0;
+	environment.vectorElementWidth = mizu.opcode.VectorElementWidth.bits32;
+	environment.staticBase = null;
+	environment.staticSize = 0;
+	environment.tlsBase = null;
+	environment.tlsTemplate = null;
+	environment.tlsTemplateSize = 0;
+	environment.tlsTotalSize = 0;
+	environment.ownsTls = false;
+	static if (mizu.config.noHardwareThreads) environment.scheduler = null;
+	mizu.opcode.setupEnvironment(*environment, trampoline);
+	return environment;
+}
+
+private void runEnvironmentTrampoline(ref MizuRuntime runtime, bool outerCall, mizu.opcode.Opcode[] trampoline, ref mizu.opcode.RegistersAndStack environment) @trusted {
+	static if (!mizu.config.noHardwareThreads) {
+		if (runtime.comptimeMemory !is null) {
+			enum size_t comptimeStackBytes = 512 * 1024;
+			if (outerCall) {
+				if (fp.dynarray.size(runtime.reusableComptimeStack) < comptimeStackBytes)
+					cast(void) fp.dynarray.growToSize(runtime.reusableComptimeStack, comptimeStackBytes);
+				if (fp.dynarray.size(runtime.reusableComptimeStack) >= comptimeStackBytes) {
+					environment.stackBoundary = runtime.reusableComptimeStack.ptr;
+					environment.stackBottom = runtime.reusableComptimeStack.ptr + comptimeStackBytes;
+					auto programCounter = cast(mizu.opcode.Opcode*) trampoline.ptr;
+					cast(void) programCounter.instruction(programCounter, environment.memory.ptr, &environment, environment.stackBottom);
+					return;
+				}
+			} else {
+				fp.dynarray.DynamicArray!ubyte comptimeStack;
+				scope(exit) fp.dynarray.free(comptimeStack);
+				if (fp.dynarray.growToSize(comptimeStack, comptimeStackBytes) !is null) {
+					environment.stackBoundary = comptimeStack.ptr;
+					environment.stackBottom = comptimeStack.ptr + comptimeStackBytes;
+					auto programCounter = cast(mizu.opcode.Opcode*) trampoline.ptr;
+					cast(void) programCounter.instruction(programCounter, environment.memory.ptr, &environment, environment.stackBottom);
+					return;
+				}
+			}
+		}
+	}
+	cast(void) mizu.opcode.startFromEnvironment(trampoline, environment);
 }
 
 
@@ -1453,10 +1637,9 @@ private bool runComptimeMemSpec(ref doir.core.std.memory.ComptimeMemory memory, 
 			if (slot is null) return false;
 			resultBits = cast(ulong) cast(size_t) slot;
 			return true;
-		case MemOpKind.stackPop:
-			ubyte* top = doir.core.std.memory.stackPop(memory, cast(size_t) firstVal);
-			if (memory.lastFault != doir.core.std.memory.MemoryFault.none) return false;
-			resultBits = cast(ulong) cast(size_t) top;
+		case MemOpKind.stackRestore:
+			if (!doir.core.std.memory.stackRestore(memory, cast(const(ubyte)*) cast(size_t) firstVal)) return false;
+			resultBits = 0;
 			return true;
 		case MemOpKind.stackTop:
 			resultBits = cast(ulong) cast(size_t) doir.core.std.memory.stackTop(memory);
@@ -1522,7 +1705,84 @@ private bool runComptimeFieldStore(ref doir.core.std.memory.ComptimeMemory memor
 	return true;
 }
 
-private doir.core.primitives.Answer runPrimitiveSpec(ref const PrimitiveSpec spec, ulong leftBits, ulong rightBits) @trusted {
+private doir.core.primitives.Answer runComptimeMemoryPrimitive(doir.core.std.memory.ComptimeMemory* memory, PrimitiveKind kind, ulong firstBits, ulong secondBits, size_t length) @trusted {
+	ubyte* dstPtr = cast(ubyte*) cast(size_t) firstBits;
+	ubyte* srcPtr = cast(ubyte*) cast(size_t) secondBits;
+	doir.core.std.memory.resetFault(*memory);
+	if (kind == PrimitiveKind.memorySet) {
+		fp.dynarray.DynamicArray!ubyte fill;
+		scope(exit) fp.dynarray.free(fill);
+		if (!fp.dynarray.resize(fill, length)) return doir.core.primitives.Answer(0, doir.core.primitives.Status.undefined);
+		foreach (ref byteSlot; fp.dynarray.slice(fill)) byteSlot = cast(ubyte) (secondBits & 0xFF);
+		return doir.core.std.memory.checkedStore(*memory, dstPtr, fill.ptr, length)
+			? doir.core.primitives.Answer(firstBits) : doir.core.primitives.Answer(0, doir.core.primitives.Status.undefined);
+	}
+	if (kind == PrimitiveKind.memoryCopy || kind == PrimitiveKind.memoryMove) {
+		fp.dynarray.DynamicArray!ubyte scratch;
+		scope(exit) fp.dynarray.free(scratch);
+		if (!fp.dynarray.resize(scratch, length)) return doir.core.primitives.Answer(0, doir.core.primitives.Status.undefined);
+		immutable copied = doir.core.std.memory.checkedLoad(*memory, srcPtr, scratch.ptr, length)
+			&& doir.core.std.memory.checkedStore(*memory, dstPtr, scratch.ptr, length);
+		return copied ? doir.core.primitives.Answer(firstBits) : doir.core.primitives.Answer(0, doir.core.primitives.Status.undefined);
+	}
+	fp.dynarray.DynamicArray!ubyte leftBuf, rightBuf;
+	scope(exit) { fp.dynarray.free(leftBuf); fp.dynarray.free(rightBuf); }
+	if (!fp.dynarray.resize(leftBuf, length) || !fp.dynarray.resize(rightBuf, length))
+		return doir.core.primitives.Answer(0, doir.core.primitives.Status.undefined);
+	if (!doir.core.std.memory.checkedLoad(*memory, dstPtr, leftBuf.ptr, length)
+		|| !doir.core.std.memory.checkedLoad(*memory, srcPtr, rightBuf.ptr, length))
+		return doir.core.primitives.Answer(0, doir.core.primitives.Status.undefined);
+	foreach (i; 0 .. length)
+		if (leftBuf[i] != rightBuf[i])
+			return doir.core.primitives.Answer(cast(ulong) (leftBuf[i] < rightBuf[i] ? -1L : 1L));
+	return doir.core.primitives.Answer(0);
+}
+
+private doir.core.primitives.Answer runMemoryPrimitive(MizuRuntime* runtime, PrimitiveKind kind, ulong firstBits, ulong secondBits, ulong countBits) @trusted {
+	immutable size_t length = cast(size_t) countBits;
+	if (length == 0) return doir.core.primitives.Answer(kind == PrimitiveKind.memoryCompare ? 0 : firstBits);
+	if (runtime !is null && runtime.comptimeMemory !is null)
+		return runComptimeMemoryPrimitive(runtime.comptimeMemory, kind, firstBits, secondBits, length);
+	ubyte* dstPtr = cast(ubyte*) cast(size_t) firstBits;
+	ubyte* srcPtr = cast(ubyte*) cast(size_t) secondBits;
+	if (kind == PrimitiveKind.memorySet) {
+		foreach (i; 0 .. length) dstPtr[i] = cast(ubyte) (secondBits & 0xFF);
+		return doir.core.primitives.Answer(firstBits);
+	}
+	if (kind == PrimitiveKind.memoryCopy || (kind == PrimitiveKind.memoryMove && dstPtr <= srcPtr)) {
+		foreach (i; 0 .. length) dstPtr[i] = srcPtr[i];
+		return doir.core.primitives.Answer(firstBits);
+	}
+	if (kind == PrimitiveKind.memoryMove) {
+		for (size_t i = length; i > 0; --i) dstPtr[i - 1] = srcPtr[i - 1];
+		return doir.core.primitives.Answer(firstBits);
+	}
+	foreach (i; 0 .. length)
+		if (dstPtr[i] != srcPtr[i])
+			return doir.core.primitives.Answer(cast(ulong) (dstPtr[i] < srcPtr[i] ? -1L : 1L));
+	return doir.core.primitives.Answer(0);
+}
+
+private doir.core.primitives.Answer runCarryBorrowPrimitive(MizuRuntime* runtime, ref const PrimitiveSpec spec, bool isSub, ulong leftBits, ulong rightBits, ulong flagInBits, ulong outPtrBits) @trusted {
+	immutable carryIn = (flagInBits & 1) != 0 ? doir.core.primitives.CarryFlag.set : doir.core.primitives.CarryFlag.clear;
+	immutable stepped = isSub
+		? doir.core.primitives.evaluateSubtractWithBorrow(spec.leftNumber, leftBits, rightBits, carryIn)
+		: doir.core.primitives.evaluateAddWithCarry(spec.leftNumber, leftBits, rightBits, carryIn);
+	if (stepped.answer.status != doir.core.primitives.Status.defined) return stepped.answer;
+	ubyte* flagPtr = cast(ubyte*) cast(size_t) outPtrBits;
+	if (runtime !is null && runtime.comptimeMemory !is null) {
+		doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+		if (!doir.core.std.memory.checkedStoreScalar(*runtime.comptimeMemory, flagPtr, 1, stepped.carry ? 1UL : 0UL))
+			return doir.core.primitives.Answer(0, doir.core.primitives.Status.undefined);
+	} else {
+		*flagPtr = stepped.carry ? 1 : 0;
+	}
+	return stepped.answer;
+}
+
+private doir.core.primitives.Answer runPrimitiveSpec(MizuRuntime* runtime, ref const PrimitiveSpec spec, ulong* registers) @trusted {
+	immutable leftBits = registers[scratchA];
+	immutable rightBits = registers[scratchB];
 	final switch (spec.kind) {
 		case PrimitiveKind.evaluate:
 			return doir.core.primitives.evaluate(spec.operation, spec.leftNumber, leftBits, rightBits);
@@ -1543,6 +1803,18 @@ private doir.core.primitives.Answer runPrimitiveSpec(ref const PrimitiveSpec spe
 		case PrimitiveKind.storeFieldBits:
 			writeFieldBits(cast(ubyte*) cast(size_t) leftBits, spec.bitOffset, spec.leftNumber.width, rightBits);
 			return doir.core.primitives.Answer(rightBits & doir.core.primitives.maskOf(spec.leftNumber.width));
+		case PrimitiveKind.bitOp:
+			return doir.core.primitives.evaluateBitOp(cast(doir.core.primitives.BitOp) spec.subOperation, spec.leftNumber, leftBits, rightBits);
+		case PrimitiveKind.floatExtra:
+			return doir.core.primitives.evaluateFloatExtra(cast(doir.core.primitives.FloatExtraOp) spec.subOperation, spec.leftNumber, leftBits, rightBits, registers[scratchC]);
+		case PrimitiveKind.addWithCarry:
+			return runCarryBorrowPrimitive(runtime, spec, false, leftBits, rightBits, registers[scratchC], registers[indirectTargetReg]);
+		case PrimitiveKind.subtractWithBorrow:
+			return runCarryBorrowPrimitive(runtime, spec, true, leftBits, rightBits, registers[scratchC], registers[indirectTargetReg]);
+		case PrimitiveKind.memoryCopy, PrimitiveKind.memoryMove, PrimitiveKind.memorySet, PrimitiveKind.memoryCompare:
+			return runMemoryPrimitive(runtime, spec.kind, leftBits, rightBits, registers[scratchC]);
+		case PrimitiveKind.assumeCheck:
+			return (leftBits & 1) != 0 ? doir.core.primitives.Answer(0) : doir.core.primitives.Answer(0, doir.core.primitives.Status.undefined);
 	}
 }
 
@@ -1773,8 +2045,14 @@ private struct Emitter {
 	fp.dynarray.DynamicArray!BranchPatch patches;
 	mizu.opcode.Register[80] savedRegs;
 	size_t savedCount = 0;
+	uint saveBaseOffset = 0;
+	uint sretSlotOffset = uint.max;
+	uint vaRegSaveOffset = uint.max;
+	uint vaCallBufOffset = uint.max;
 	uint totalFrameBytes = 0;
 	size_t epilogueIndex = 0;
+	bool hasSret = false;
+	bool hasVaRegSave = false;
 }
 
 private void freeEmitter(ref Emitter emitter) {
@@ -1824,18 +2102,47 @@ private bool emitMove(ref Emitter emitter, mizu.opcode.Register target, mizu.opc
 	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.convertToU64, target, source));
 }
 
-private bool emitSpillLoad(ref Emitter emitter, mizu.opcode.Register target, uint offset) {
+private bool usesFramePointer(ref const Emitter emitter) {
+	return emitter.allocation.hasDynamicStack && !(emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null);
+}
+
+private bool emitFrameAddr(ref Emitter emitter, mizu.opcode.Register target, uint offset) {
+	immutable instruction = usesFramePointer(emitter) ? &doirFrameAddress : &doirStackAddress;
+	return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(instruction, target), offset));
+}
+
+private bool emitSpillLoadRaw(ref Emitter emitter, mizu.opcode.Register target, uint offset) {
 	if (!emitLoadConst(emitter, scratchC, offset)) return false;
 	if (isVectorReg(target))
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.stackLoad, target, scratchC));
 	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackLoadU64, target, scratchC));
 }
 
-private bool emitSpillStore(ref Emitter emitter, mizu.opcode.Register valueReg, uint offset) {
+private bool emitSpillStoreRaw(ref Emitter emitter, mizu.opcode.Register valueReg, uint offset) {
 	if (!emitLoadConst(emitter, scratchC, offset)) return false;
 	if (isVectorReg(valueReg))
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.stackStore, mizu.opcode.Registers.zero, valueReg, scratchC));
 	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU64, mizu.opcode.Registers.zero, valueReg, scratchC));
+}
+
+private bool emitSpillLoad(ref Emitter emitter, mizu.opcode.Register target, uint offset) {
+	if (!usesFramePointer(emitter)) return emitSpillLoadRaw(emitter, target, offset);
+	if (!emitLoadConst(emitter, scratchC, offset)
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchC, framePointerReg, scratchC)))
+		return false;
+	if (isVectorReg(target))
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.pointerLoad, target, scratchC));
+	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerLoadU64, target, scratchC));
+}
+
+private bool emitSpillStore(ref Emitter emitter, mizu.opcode.Register valueReg, uint offset) {
+	if (!usesFramePointer(emitter)) return emitSpillStoreRaw(emitter, valueReg, offset);
+	if (!emitLoadConst(emitter, scratchC, offset)
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchC, framePointerReg, scratchC)))
+		return false;
+	if (isVectorReg(valueReg))
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.pointerStore, mizu.opcode.Registers.zero, valueReg, scratchC));
+	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU64, mizu.opcode.Registers.zero, valueReg, scratchC));
 }
 
 private bool isVectorEntity(ref Emitter emitter, ecrs.registry.EntityId entity) {
@@ -2022,16 +2329,87 @@ private bool commitDestination(ref Emitter emitter, Destination destination) {
 
 // --- prologue, epilogue, and parallel register moves -------------------------
 
+private struct MizuVariadicCallInfo {
+	bool isVariadic = false;
+	size_t fixedCount = 0;
+}
+
+private MizuVariadicCallInfo variadicCallInfoOf(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, ecrs.registry.EntityId statement) {
+	auto store = evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+	if (call is null) return MizuVariadicCallInfo.init;
+	immutable callee = doir.core.types.through(*store, call.callee);
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, callee);
+	if (declared is null) return MizuVariadicCallInfo.init;
+	ecrs.registry.EntityId functionType = doir.core.types.demandThrough(evaluation, declared.type);
+	if (doir.core.lowering.isIndirectCall(lowered, statement)) {
+		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, functionType);
+		if (pointer is null || pointer.kind != doir.core.components.types.PointerKind.functionPointer)
+			return MizuVariadicCallInfo.init;
+		functionType = doir.core.types.demandThrough(evaluation, pointer.pointee);
+	}
+	if (!doir.core.types.isRuntimeVariadicFunctionType(evaluation, functionType))
+		return MizuVariadicCallInfo.init;
+	return MizuVariadicCallInfo(true, doir.core.types.runtimeVariadicFixedCount(evaluation, functionType));
+}
+
+private uint mizuVariadicArgBytes(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
+	if (doir.core.regalloc.isFrameBackedValueType(evaluation, type)) {
+		immutable byteSize = doir.core.regalloc.frameBackedByteSize(evaluation, type);
+		return byteSize == 0 ? 8 : cast(uint) fp.algorithms.alignUp(byteSize, 8);
+	}
+	return doir.core.regalloc.registerClassOf(evaluation, type) == doir.core.regalloc.RegisterClass.vector ? 16 : 8;
+}
+
+private uint maxVariadicCallBytes(ref Emitter emitter) {
+	auto store = emitter.evaluation.store;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, emitter.lowered.root);
+	if (block is null) return 0;
+	uint maxBytes = 0;
+	foreach (statement; fp.dynarray.slice(block.related)) {
+		immutable info = variadicCallInfoOf(*emitter.evaluation, *emitter.lowered, statement);
+		if (!info.isVariadic) continue;
+		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+		if (inputs is null || fp.dynarray.size(inputs.related) <= info.fixedCount) continue;
+		uint total = 0;
+		foreach (operand; fp.dynarray.slice(inputs.related)[info.fixedCount .. $]) {
+			const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operand);
+			immutable opType = declared is null ? ecrs.registry.invalidEntity : declared.type;
+			total += mizuVariadicArgBytes(*emitter.evaluation, opType);
+		}
+		if (total > maxBytes) maxBytes = total;
+	}
+	return maxBytes;
+}
+
 private void collectSavedRegs(ref Emitter emitter) {
 	emitter.savedCount = 0;
-	uint saveBytes = 8; // Saved return address `ra`.
+	uint extraCursor = emitter.allocation.stackFrameBytes;
+	if (emitter.lowered.source != emitter.evaluation.program
+		&& doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, doir.core.regalloc.functionReturnTypeOf(*emitter.evaluation, emitter.lowered.source)) > 0) {
+		emitter.hasSret = true;
+		emitter.sretSlotOffset = extraCursor;
+		extraCursor += 8;
+	}
+	if (emitter.lowered.isRuntimeVariadic) {
+		emitter.hasVaRegSave = true;
+		emitter.vaRegSaveOffset = extraCursor;
+		extraCursor += 16;
+	}
+	immutable vaBufBytes = maxVariadicCallBytes(emitter);
+	if (vaBufBytes > 0) {
+		emitter.vaCallBufOffset = extraCursor;
+		extraCursor += vaBufBytes;
+	}
+	emitter.saveBaseOffset = extraCursor;
+	uint saveBytes = usesFramePointer(emitter) ? 16 : 8; // Saved `ra`, plus `framePointerReg` when dynamic stack is used.
 	foreach (uint reg; 0 .. doir.core.regalloc.maxPhysicalRegs) {
 		if (!doir.core.regalloc.hasMaskBit(emitter.allocation.usedCalleeSavedMask, reg)) continue;
 		immutable mizuReg = cast(mizu.opcode.Register) reg;
 		emitter.savedRegs[emitter.savedCount++] = mizuReg;
 		saveBytes += isVectorReg(mizuReg) ? 16 : 8;
 	}
-	emitter.totalFrameBytes = emitter.allocation.stackFrameBytes + saveBytes;
+	emitter.totalFrameBytes = emitter.saveBaseOffset + saveBytes;
 }
 
 private bool emitParallelRegMoves(ref Emitter emitter, mizu.opcode.Register[] sources, mizu.opcode.Register[] destinations, mizu.opcode.Register cycleScratch = scratchC) {
@@ -2093,17 +2471,24 @@ private bool emitPrologue(ref Emitter emitter) {
 		if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&mizu.instructions.core.stackPushImmediate), emitter.totalFrameBytes)))
 			return false;
 	}
-	uint cursor = emitter.allocation.stackFrameBytes;
-	if (!emitSpillStore(emitter, mizu.opcode.Registers.ra, cursor)) return false;
+	uint cursor = emitter.saveBaseOffset;
+	if (!emitSpillStoreRaw(emitter, mizu.opcode.Registers.ra, cursor)) return false;
 	cursor += 8;
+	if (usesFramePointer(emitter)) {
+		if (!emitSpillStoreRaw(emitter, framePointerReg, cursor)) return false;
+		cursor += 8;
+	}
 	foreach (i; 0 .. emitter.savedCount) {
 		immutable reg = emitter.savedRegs[i];
-		if (!emitSpillStore(emitter, reg, cursor)) return false;
+		if (!emitSpillStoreRaw(emitter, reg, cursor)) return false;
 		cursor += isVectorReg(reg) ? 16 : 8;
 	}
-	if (emitter.allocation.hasVaRegSave) {
-		if (!emitSpillStore(emitter, mizu.opcode.Registers.t(13), emitter.allocation.vaRegSaveOffset)
-			|| !emitSpillStore(emitter, mizu.opcode.Registers.t(14), emitter.allocation.vaRegSaveOffset + 8))
+	if (usesFramePointer(emitter)) {
+		if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, framePointerReg), 0))) return false;
+	}
+	if (emitter.hasVaRegSave) {
+		if (!emitSpillStore(emitter, mizu.opcode.Registers.t(13), emitter.vaRegSaveOffset)
+			|| !emitSpillStore(emitter, mizu.opcode.Registers.t(14), emitter.vaRegSaveOffset + 8))
 			return false;
 	}
 	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
@@ -2120,8 +2505,8 @@ private bool emitIncomingParameters(ref Emitter emitter) {
 	auto store = emitter.evaluation.store;
 	mizu.opcode.Register[16] scalarSources, scalarDests, vectorSources, vectorDests;
 	size_t scalarMoveCount = 0, vectorMoveCount = 0, scalarSlot = 0, vectorSlot = 0;
-	if (emitter.allocation.hasSret) {
-		if (!emitSpillStore(emitter, mizu.opcode.Registers.a(0), emitter.allocation.sretSlotOffset))
+	if (emitter.hasSret) {
+		if (!emitSpillStore(emitter, mizu.opcode.Registers.a(0), emitter.sretSlotOffset))
 			return false;
 		scalarSlot = 1;
 	}
@@ -2129,12 +2514,12 @@ private bool emitIncomingParameters(ref Emitter emitter) {
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
 		const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, parameter, emitter.profile.targetIndex);
 		if (declared !is null && doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, declared.type)) {
-			immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, declared.type);
-			if (plan.byteSize == 0) continue;
+			immutable byteSize = doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, declared.type);
+			if (byteSize == 0) continue;
 			immutable slot = scalarSlot++;
 			if (slot >= 16 || phys is null) continue;
 			if (!emitMove(emitter, scratchA, mizu.opcode.Registers.a(slot))
-				|| !emitCopyPtrToStack(emitter, phys.value, plan.byteSize))
+				|| !emitCopyPtrToStack(emitter, phys.value, byteSize))
 				return false;
 			continue;
 		}
@@ -2169,12 +2554,19 @@ private bool emitFrameRestore(ref Emitter emitter) {
 	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
 		if (!emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.exitFrame), Destination.init)) return false;
 	}
-	uint cursor = emitter.allocation.stackFrameBytes;
-	if (!emitSpillLoad(emitter, mizu.opcode.Registers.ra, cursor)) return false;
+	if (usesFramePointer(emitter)) {
+		if (!emit(emitter, mizu.opcode.Opcode(&doirRestoreFrameSp))) return false;
+	}
+	uint cursor = emitter.saveBaseOffset;
+	if (!emitSpillLoadRaw(emitter, mizu.opcode.Registers.ra, cursor)) return false;
 	cursor += 8;
+	if (usesFramePointer(emitter)) {
+		if (!emitSpillLoadRaw(emitter, framePointerReg, cursor)) return false;
+		cursor += 8;
+	}
 	foreach (i; 0 .. emitter.savedCount) {
 		immutable reg = emitter.savedRegs[i];
-		if (!emitSpillLoad(emitter, reg, cursor)) return false;
+		if (!emitSpillLoadRaw(emitter, reg, cursor)) return false;
 		cursor += isVectorReg(reg) ? 16 : 8;
 	}
 	if (emitter.allocation.stackFrameAlignment > 8) {
@@ -2196,14 +2588,54 @@ private bool emitEpilogue(ref Emitter emitter) {
 
 // --- statement emission ------------------------------------------------------
 
+private bool tryEmitFastCompilerBuiltin(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] builtin, ref bool handled) {
+	auto store = emitter.evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (builtin == "truncate_to_byte" && operands.length == 1) {
+		handled = true;
+		immutable target = destinationOf(emitter, statement);
+		return loadOperand(emitter, operands[0], scratchA)
+			&& emitLoadConst(emitter, scratchB, 0xFF)
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseAnd, target.register, scratchA, scratchB))
+			&& commitDestination(emitter, target);
+	}
+	if (builtin == "shift_right" && operands.length == 2) {
+		handled = true;
+		immutable target = destinationOf(emitter, statement);
+		return loadOperand(emitter, operands[0], scratchA)
+			&& loadOperand(emitter, operands[1], scratchB)
+			&& emitLoadConst(emitter, scratchC, 64)
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.setIfLess, scratchC, scratchB, scratchC))
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.subtract, scratchC, mizu.opcode.Registers.zero, scratchC))
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.shiftRightLogical, target.register, scratchA, scratchB))
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseAnd, target.register, target.register, scratchC))
+			&& commitDestination(emitter, target);
+	}
+	if (builtin == "handle_equal" && operands.length == 2
+		&& !isVectorEntity(emitter, operands[0]) && !isVectorEntity(emitter, operands[1])) {
+		handled = true;
+		immutable target = destinationOf(emitter, statement);
+		return loadOperand(emitter, operands[0], scratchA)
+			&& loadOperand(emitter, operands[1], scratchB)
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.setIfEqual, target.register, scratchA, scratchB))
+			&& commitDestination(emitter, target);
+	}
+	return true;
+}
+
 private bool tryEmitControlFlow(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(char)[] builtin, ref bool handled) {
-	if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") {
+	if (builtin == "assembler.share_register" || builtin == "assembler.pin_register" || builtin == "assembler.clobber_registers") {
 		handled = true;
 		return true;
 	}
 	if (path == "return" || builtin == "return") {
 		handled = true;
 		return emitReturn(emitter, statement);
+	}
+	if (builtin.length != 0) {
+		immutable fastOk = tryEmitFastCompilerBuiltin(emitter, statement, builtin, handled);
+		if (handled) return fastOk;
 	}
 	if (builtin.length != 0 && emitter.runtime.statementCallback !is null) {
 		handled = true;
@@ -2225,12 +2657,38 @@ private bool tryEmitControlFlow(ref Emitter emitter, ecrs.registry.EntityId stat
 		handled = true;
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.halt));
 	}
+	if (path == "unreachable") {
+		handled = true;
+		if (emitter.runtime.comptimeMode) {
+			if (!emitLoadConst(emitter, scratchA, 0)) return false;
+			PrimitiveSpec spec;
+			spec.kind = PrimitiveKind.assumeCheck;
+			return emitPrimitiveCall(emitter, spec, Destination.init);
+		}
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.halt));
+	}
+	if (path == "assume") {
+		handled = true;
+		if (!emitter.runtime.comptimeMode) return true;
+		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
+		if (inputs is null || fp.dynarray.size(inputs.related) < 1) return true;
+		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+		PrimitiveSpec spec;
+		spec.kind = PrimitiveKind.assumeCheck;
+		return emitPrimitiveCall(emitter, spec, Destination.init);
+	}
+	if (path == "prefetch") {
+		handled = true;
+		return true;
+	}
 	return true;
 }
 
 private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement) {
 	auto store = emitter.evaluation.store;
-	immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
+	const callComp = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+	if (callComp is null) return true;
+	immutable callee = doir.core.types.through(*store, callComp.callee);
 	char[256] buffer;
 	char[128] builtinBuf;
 	const path = doir.core.folding.stdPath(*emitter.evaluation, callee, buffer);
@@ -2242,8 +2700,9 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	immutable flowOk = tryEmitControlFlow(emitter, statement, path, builtin, handledFlow);
 	if (handledFlow) return flowOk;
 	if (path == "comptime_to_runtime") return emitComptimeToRuntime(emitter, statement);
-	if (path == "copy" || path == "reinterpret_bits") return emitCopyOrReinterpret(emitter, statement, path == "copy");
+	if (path == "copy" || path == "reinterpret_bits" || path == "expect") return emitCopyOrReinterpret(emitter, statement, path != "reinterpret_bits");
 	if (fp.string.startsWith(path, "stack.")) return emitStackOp(emitter, statement, path);
+	if (fp.string.startsWith(path, "memory.")) return emitMemoryOp(emitter, statement, path);
 	if (fp.string.startsWith(path, "pointers.") || path == "types.field_pointer") return emitPointerOp(emitter, statement, path);
 	if (fp.string.startsWith(path, "atomics.")) return emitAtomicOp(emitter, statement, path["atomics.".length .. $]);
 	if (path == "numbers.widen" || path == "numbers.truncate" || path == "numbers.float_convert" || path == "would_overflow.truncate")
@@ -2254,6 +2713,10 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	if (fp.string.startsWith(path, "vector.")) return emitVectorOp(emitter, statement, path["vector.".length .. $]);
 	if (fp.string.startsWith(path, "variadic.")) return emitVariadicOp(emitter, statement, path["variadic.".length .. $]);
 	if (!doir.core.regalloc.operationOf(path).isNull) return emitNumericOp(emitter, statement, path);
+	bool handledExtra;
+	handledExtra = false;
+	immutable extraOk = tryEmitExtraNumericOp(emitter, statement, path, handledExtra);
+	if (handledExtra) return extraOk;
 	return emitCallOrHook(emitter, statement, callee, path);
 }
 
@@ -2340,17 +2803,17 @@ private bool emitJumpTable(ref Emitter emitter, ecrs.registry.EntityId statement
 private bool emitReturn(ref Emitter emitter, ecrs.registry.EntityId statement) {
 	auto store = emitter.evaluation.store;
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
-	if (emitter.allocation.hasSret && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+	if (emitter.hasSret && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
 		immutable valEntity = inputs.related[0];
 		const valType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, valEntity);
 		const srcPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, valEntity, emitter.profile.targetIndex);
-		immutable plan = valType is null ? doir.core.regalloc.SysVAggregatePlan.init : doir.core.regalloc.classifySysV(*emitter.evaluation, valType.type);
-		if (plan.byteSize > 0 && srcPhys !is null) {
-			if (!emitSpillLoad(emitter, scratchA, emitter.allocation.sretSlotOffset)
-				|| !emitCopyStackToPtr(emitter, srcPhys.value, plan.byteSize))
+		immutable byteSize = valType is null ? 0u : doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, valType.type);
+		if (byteSize > 0 && srcPhys !is null) {
+			if (!emitSpillLoad(emitter, scratchA, emitter.sretSlotOffset)
+				|| !emitCopyStackToPtr(emitter, srcPhys.value, byteSize))
 				return false;
 		}
-		if (!emitSpillLoad(emitter, mizu.opcode.Registers.a(0), emitter.allocation.sretSlotOffset)) return false;
+		if (!emitSpillLoad(emitter, mizu.opcode.Registers.a(0), emitter.sretSlotOffset)) return false;
 	} else if (inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
 		immutable retReg = isVectorEntity(emitter, inputs.related[0]) ? mizu.opcode.Registers.v(0) : mizu.opcode.Registers.a(0);
 		if (!loadOperand(emitter, inputs.related[0], retReg)) return false;
@@ -2396,22 +2859,21 @@ private bool emitComptimeToRuntime(ref Emitter emitter, ecrs.registry.EntityId s
 	return emitLoadConst(emitter, target.register, 0) && commitDestination(emitter, target);
 }
 
-private bool emitCopyOrReinterpret(ref Emitter emitter, ecrs.registry.EntityId statement, bool isCopy) {
+private bool emitCopyOrReinterpret(ref Emitter emitter, ecrs.registry.EntityId statement, bool) {
 	auto store = emitter.evaluation.store;
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
-	immutable valueIndex = isCopy ? 1 : 0;
-	if (inputs is null || fp.dynarray.size(inputs.related) <= valueIndex) return false;
-	immutable source = inputs.related[valueIndex];
+	if (inputs is null || fp.dynarray.size(inputs.related) == 0) return false;
+	immutable source = inputs.related[0];
 	const dstType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 	const srcType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, source);
 	immutable dstFrame = dstType !is null && doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, dstType.type);
 	immutable srcFrame = srcType !is null && doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, srcType.type);
 	if (dstFrame && srcFrame) {
-		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, dstType.type);
+		immutable byteSize = doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, dstType.type);
 		const srcPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, source, emitter.profile.targetIndex);
 		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
-		if (plan.byteSize == 0 || srcPhys is null || dstPhys is null || srcPhys.value == dstPhys.value) return true;
-		return emitCopyStackToStack(emitter, dstPhys.value, srcPhys.value, plan.byteSize);
+		if (byteSize == 0 || srcPhys is null || dstPhys is null || srcPhys.value == dstPhys.value) return true;
+		return emitCopyStackToStack(emitter, dstPhys.value, srcPhys.value, byteSize);
 	}
 	if (dstFrame && isVectorEntity(emitter, source)) {
 		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
@@ -2500,20 +2962,20 @@ private VectorMemoryDispatch tryEmitFrameStackOp(ref Emitter emitter, ecrs.regis
 		if (declared is null || !doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, declared.type))
 			return VectorMemoryDispatch.notVector;
 		if (!loadOperand(emitter, operands[0], scratchA)) return VectorMemoryDispatch.failed;
-		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, declared.type);
+		immutable byteSize = doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, declared.type);
 		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
-		if (plan.byteSize == 0 || dstPhys is null) return VectorMemoryDispatch.done;
+		if (byteSize == 0 || dstPhys is null) return VectorMemoryDispatch.done;
 		if (comptimeMem) {
 			WideSpec spec;
 			spec.kind = WideOpKind.comptimeStackLoad;
 			spec.dstOffset = dstPhys.value;
-			spec.byteSize = plan.byteSize;
+			spec.byteSize = byteSize;
 			spec.writesFrame = true;
 			return emitWideSpecCall(emitter, spec, Destination.init) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
 		}
 		immutable ok = emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, scratchB), 0))
 			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchB, scratchA))
-			&& emitCopyPtrToStack(emitter, dstPhys.value, plan.byteSize);
+			&& emitCopyPtrToStack(emitter, dstPhys.value, byteSize);
 		return ok ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
 	}
 	if (path == "stack.store" && operands.length >= 2) {
@@ -2521,22 +2983,22 @@ private VectorMemoryDispatch tryEmitFrameStackOp(ref Emitter emitter, ecrs.regis
 		if (declared is null || !doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, declared.type))
 			return VectorMemoryDispatch.notVector;
 		if (!loadOperand(emitter, operands[1], scratchA)) return VectorMemoryDispatch.failed;
-		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, declared.type);
+		immutable byteSize = doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, declared.type);
 		const srcPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operands[0], emitter.profile.targetIndex);
-		if (plan.byteSize == 0 || srcPhys is null) return VectorMemoryDispatch.done;
+		if (byteSize == 0 || srcPhys is null) return VectorMemoryDispatch.done;
 		if (comptimeMem) {
 			WideSpec spec;
 			spec.kind = WideOpKind.comptimeStackStore;
 			spec.leftOffset = srcPhys.value;
-			spec.byteSize = plan.byteSize;
+			spec.byteSize = byteSize;
 			if (!emitWideSpecCall(emitter, spec, Destination.init)) return VectorMemoryDispatch.failed;
 		} else if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, scratchB), 0))
 			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchB, scratchA))
-			|| !emitCopyStackToPtr(emitter, srcPhys.value, plan.byteSize)) {
+			|| !emitCopyStackToPtr(emitter, srcPhys.value, byteSize)) {
 			return VectorMemoryDispatch.failed;
 		}
 		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
-		if (dstPhys !is null && dstPhys.value != srcPhys.value && !emitCopyStackToStack(emitter, dstPhys.value, srcPhys.value, plan.byteSize))
+		if (dstPhys !is null && dstPhys.value != srcPhys.value && !emitCopyStackToStack(emitter, dstPhys.value, srcPhys.value, byteSize))
 			return VectorMemoryDispatch.failed;
 		return VectorMemoryDispatch.done;
 	}
@@ -2544,7 +3006,7 @@ private VectorMemoryDispatch tryEmitFrameStackOp(ref Emitter emitter, ecrs.regis
 }
 
 private bool emitComptimeStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, Destination target) {
-	if (path == "stack.allocate" || path == "stack.allocate_aligned") {
+	if (path == "stack.allocate") {
 		uint sizeBytes = 8, alignBytes = 8;
 		bool found = false;
 		foreach (ref slot; fp.dynarray.slice(emitter.allocation.stackAllocations))
@@ -2565,18 +3027,10 @@ private bool emitComptimeStackOp(ref Emitter emitter, ecrs.registry.EntityId sta
 	if (vecDispatched != VectorMemoryDispatch.notVector) return vecDispatched == VectorMemoryDispatch.done;
 	immutable frameDispatched = tryEmitFrameStackOp(emitter, statement, path, operands, true);
 	if (frameDispatched != VectorMemoryDispatch.notVector) return frameDispatched == VectorMemoryDispatch.done;
-	if (path == "stack.load" && operands.length >= 1) {
-		if (!loadOperand(emitter, operands[0], scratchA)) return false;
-		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
-		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
-		return emitComptimeMemCall(emitter, MemSpec(width == 1 ? 1 : 0, (width + 7) / 8, MemOpKind.stackLoad), target);
-	}
-	if (path == "stack.store" && operands.length >= 2) {
-		if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[1], scratchB)) return false;
-		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, operands[0]);
-		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
-		return emitComptimeMemCall(emitter, MemSpec(0, (width + 7) / 8, MemOpKind.stackStore), target);
-	}
+	if (path == "stack.load" && operands.length >= 1)
+		return emitComptimeScalarStackOp(emitter, statement, operands[0], ecrs.registry.invalidEntity, MemOpKind.stackLoad, target);
+	if (path == "stack.store" && operands.length >= 2)
+		return emitComptimeScalarStackOp(emitter, operands[0], operands[0], operands[1], MemOpKind.stackStore, target);
 	if (path == "stack.push" && operands.length >= 1) {
 		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		if (operands.length >= 2) {
@@ -2584,31 +3038,43 @@ private bool emitComptimeStackOp(ref Emitter emitter, ecrs.registry.EntityId sta
 		} else if (!emitLoadConst(emitter, scratchB, 8)) return false;
 		return emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.stackPush), target);
 	}
-	if (path == "stack.pop" && operands.length >= 1) {
+	if (path == "stack.restore" && operands.length >= 1) {
 		if (!loadOperand(emitter, operands[0], scratchA)) return false;
-		return emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.stackPop), target);
+		return emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.stackRestore), Destination.init);
 	}
-	return failCompile(emitter, statement, "Mizu: unsupported stack operation", "use stack.allocate, top, load, store, push, or pop");
+	return failCompile(emitter, statement, "Mizu: unsupported stack operation", "use stack.allocate, top, load, store, push, or restore");
 }
 
-private bool emitRuntimeStackPushPop(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands, Destination target) {
-	if (emitter.runtime.statementCallback !is null)
-		return failCompile(emitter, statement, "MEM-Stack: dynamic stack.push/pop is not yet checked on the Mizu comptime host", "use stack.allocate for comptime stack storage");
+private bool emitComptimeScalarStackOp(ref Emitter emitter, ecrs.registry.EntityId typedEntity, ecrs.registry.EntityId firstOperand, ecrs.registry.EntityId secondOperand, MemOpKind kind, Destination target) {
+	if (!loadOperand(emitter, firstOperand, scratchA)) return false;
+	if (secondOperand != ecrs.registry.invalidEntity && !loadOperand(emitter, secondOperand, scratchB)) return false;
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, typedEntity);
+	immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
+	if (width == 0) return emitLoadConst(emitter, target.register, 0) && commitDestination(emitter, target);
+	immutable isBoolLoad = kind == MemOpKind.stackLoad && width == 1;
+	return emitComptimeMemCall(emitter, MemSpec(isBoolLoad ? 1 : 0, (width + 7) / 8, kind), target);
+}
+
+private bool emitRuntimeStackPushRestore(ref Emitter emitter, const(char)[] path, const(ecrs.registry.EntityId)[] operands, Destination target) {
 	if (!loadOperand(emitter, operands[0], scratchA)) return false;
-	immutable instruction = path == "stack.push" ? &mizu.instructions.core.stackPush : &mizu.instructions.core.stackPop;
-	return emit(emitter, mizu.opcode.Opcode(instruction, mizu.opcode.Registers.zero, scratchA))
-		&& emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, target.register), 0))
-		&& commitDestination(emitter, target);
+	if (path == "stack.push") {
+		if (operands.length >= 2) {
+			if (!loadOperand(emitter, operands[1], scratchB)) return false;
+		} else if (!emitLoadConst(emitter, scratchB, 8)) return false;
+		return emit(emitter, mizu.opcode.Opcode(&doirDynamicStackPush, target.register, scratchA, scratchB))
+			&& commitDestination(emitter, target);
+	}
+	return emit(emitter, mizu.opcode.Opcode(&doirDynamicStackRestore, mizu.opcode.Registers.zero, scratchA));
 }
 
 private bool emitStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
 	immutable target = destinationOf(emitter, statement);
 	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
 		return emitComptimeStackOp(emitter, statement, path, target);
-	if (path == "stack.allocate" || path == "stack.allocate_aligned") {
+	if (path == "stack.allocate") {
 		immutable offset = doir.core.regalloc.stackOffsetOf(*emitter.allocation, statement);
 		if (offset == uint.max) return failCompile(emitter, statement, "Mizu: missing stack slot for stack.allocate", "run register allocation before Mizu emission");
-		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, target.register), offset))
+		return emitFrameAddr(emitter, target.register, offset)
 			&& commitDestination(emitter, target);
 	}
 	if (path == "stack.top")
@@ -2624,17 +3090,19 @@ private bool emitStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, 
 		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
+		if (width == 0) return emitLoadConst(emitter, target.register, 0) && commitDestination(emitter, target);
 		return emit(emitter, mizu.opcode.Opcode(stackLoadInstruction(width), target.register, scratchA)) && commitDestination(emitter, target);
 	}
 	if (path == "stack.store" && operands.length >= 2) {
 		if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[1], scratchB)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, operands[0]);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
+		if (width == 0) return emitLoadConst(emitter, target.register, 0) && commitDestination(emitter, target);
 		return emit(emitter, mizu.opcode.Opcode(stackStoreInstruction(width), target.register, scratchA, scratchB)) && commitDestination(emitter, target);
 	}
-	if ((path == "stack.push" || path == "stack.pop") && operands.length >= 1)
-		return emitRuntimeStackPushPop(emitter, statement, path, operands, target);
-	return failCompile(emitter, statement, "Mizu: unsupported stack operation", "use stack.allocate, top, load, store, push, or pop");
+	if ((path == "stack.push" || path == "stack.restore") && operands.length >= 1)
+		return emitRuntimeStackPushRestore(emitter, path, operands, target);
+	return failCompile(emitter, statement, "Mizu: unsupported stack operation", "use stack.allocate, top, load, store, push, or restore");
 }
 
 private VectorMemoryDispatch tryEmitAggregatePointerOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
@@ -2645,38 +3113,38 @@ private VectorMemoryDispatch tryEmitAggregatePointerOp(ref Emitter emitter, ecrs
 		if (declared is null || !doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, declared.type))
 			return VectorMemoryDispatch.notVector;
 		if (!loadOperand(emitter, operands[0], scratchA)) return VectorMemoryDispatch.failed;
-		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, declared.type);
+		immutable byteSize = doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, declared.type);
 		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
-		if (plan.byteSize == 0 || dstPhys is null) return VectorMemoryDispatch.done;
+		if (byteSize == 0 || dstPhys is null) return VectorMemoryDispatch.done;
 		if (comptimeMem) {
 			WideSpec spec;
 			spec.kind = WideOpKind.comptimePtrLoad;
 			spec.dstOffset = dstPhys.value;
-			spec.byteSize = plan.byteSize;
+			spec.byteSize = byteSize;
 			spec.writesFrame = true;
 			return emitWideSpecCall(emitter, spec, Destination.init) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
 		}
-		return emitCopyPtrToStack(emitter, dstPhys.value, plan.byteSize) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		return emitCopyPtrToStack(emitter, dstPhys.value, byteSize) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
 	}
 	if ((path == "pointers.store" || path == "pointers.store_volatile") && operands.length >= 2) {
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operands[1]);
 		if (declared is null || !doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, declared.type))
 			return VectorMemoryDispatch.notVector;
 		if (!loadOperand(emitter, operands[0], scratchA)) return VectorMemoryDispatch.failed;
-		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, declared.type);
+		immutable byteSize = doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, declared.type);
 		const srcPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operands[1], emitter.profile.targetIndex);
-		if (plan.byteSize == 0 || srcPhys is null) return VectorMemoryDispatch.done;
+		if (byteSize == 0 || srcPhys is null) return VectorMemoryDispatch.done;
 		if (comptimeMem) {
 			WideSpec spec;
 			spec.kind = WideOpKind.comptimePtrStore;
 			spec.leftOffset = srcPhys.value;
-			spec.byteSize = plan.byteSize;
+			spec.byteSize = byteSize;
 			if (!emitWideSpecCall(emitter, spec, Destination.init)) return VectorMemoryDispatch.failed;
-		} else if (!emitCopyStackToPtr(emitter, srcPhys.value, plan.byteSize)) {
+		} else if (!emitCopyStackToPtr(emitter, srcPhys.value, byteSize)) {
 			return VectorMemoryDispatch.failed;
 		}
 		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
-		if (dstPhys !is null && dstPhys.value != srcPhys.value && !emitCopyStackToStack(emitter, dstPhys.value, srcPhys.value, plan.byteSize))
+		if (dstPhys !is null && dstPhys.value != srcPhys.value && !emitCopyStackToStack(emitter, dstPhys.value, srcPhys.value, byteSize))
 			return VectorMemoryDispatch.failed;
 		return VectorMemoryDispatch.done;
 	}
@@ -2704,29 +3172,37 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 	if (vecDispatched != VectorMemoryDispatch.notVector) return vecDispatched == VectorMemoryDispatch.done;
 	immutable aggDispatched = tryEmitAggregatePointerOp(emitter, statement, path, operands);
 	if (aggDispatched != VectorMemoryDispatch.notVector) return aggDispatched == VectorMemoryDispatch.done;
-	if ((path == "pointers.load" || path == "pointers.load_volatile") && operands.length >= 1) {
-		if (!loadOperand(emitter, operands[0], scratchA)) return false;
-		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
-		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
-		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
-			return emitComptimeMemCall(emitter, MemSpec(width == 1 ? 1 : 0, (width + 7) / 8, MemOpKind.ptrLoad), target);
-		if (!emit(emitter, mizu.opcode.Opcode(pointerLoadInstruction(width), target.register, scratchA))) return false;
-		if (width == 1) {
-			if (!emitLoadConst(emitter, scratchB, 1) || !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseAnd, target.register, target.register, scratchB)))
-				return false;
-		}
-		return commitDestination(emitter, target);
-	}
-	if ((path == "pointers.store" || path == "pointers.store_volatile") && operands.length >= 2) {
-		if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[1], scratchB)) return false;
-		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operands[1]);
-		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
-		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
-			return emitComptimeMemCall(emitter, MemSpec(0, (width + 7) / 8, MemOpKind.ptrStore), target);
-		return emit(emitter, mizu.opcode.Opcode(pointerStoreInstruction(width), target.register, scratchB, scratchA))
-			&& commitDestination(emitter, target);
-	}
+	if ((path == "pointers.load" || path == "pointers.load_volatile") && operands.length >= 1)
+		return emitScalarPointerLoad(emitter, statement, operands[0], target);
+	if ((path == "pointers.store" || path == "pointers.store_volatile") && operands.length >= 2)
+		return emitScalarPointerStore(emitter, operands[0], operands[1], target);
 	return emitPointerArithmeticOrField(emitter, statement, path, target);
+}
+
+private bool emitScalarPointerLoad(ref Emitter emitter, ecrs.registry.EntityId statement, ecrs.registry.EntityId ptrOperand, Destination target) {
+	if (!loadOperand(emitter, ptrOperand, scratchA)) return false;
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
+	immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
+	if (width == 0) return emitLoadConst(emitter, target.register, 0) && commitDestination(emitter, target);
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
+		return emitComptimeMemCall(emitter, MemSpec(width == 1 ? 1 : 0, (width + 7) / 8, MemOpKind.ptrLoad), target);
+	if (!emit(emitter, mizu.opcode.Opcode(pointerLoadInstruction(width), target.register, scratchA))) return false;
+	if (width == 1) {
+		if (!emitLoadConst(emitter, scratchB, 1) || !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseAnd, target.register, target.register, scratchB)))
+			return false;
+	}
+	return commitDestination(emitter, target);
+}
+
+private bool emitScalarPointerStore(ref Emitter emitter, ecrs.registry.EntityId ptrOperand, ecrs.registry.EntityId valueOperand, Destination target) {
+	if (!loadOperand(emitter, ptrOperand, scratchA) || !loadOperand(emitter, valueOperand, scratchB)) return false;
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, valueOperand);
+	immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
+	if (width == 0) return emitLoadConst(emitter, target.register, 0) && commitDestination(emitter, target);
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
+		return emitComptimeMemCall(emitter, MemSpec(0, (width + 7) / 8, MemOpKind.ptrStore), target);
+	return emit(emitter, mizu.opcode.Opcode(pointerStoreInstruction(width), target.register, scratchB, scratchA))
+		&& commitDestination(emitter, target);
 }
 
 private bool emitPointerArithmeticOrField(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, Destination target) {
@@ -2926,9 +3402,9 @@ private VectorMemoryDispatch tryEmitFrameBackedFieldOp(ref Emitter emitter, ecrs
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 		if (declared is null || !doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, declared.type))
 			return VectorMemoryDispatch.notVector;
-		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, declared.type);
+		immutable byteSize = doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, declared.type);
 		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
-		if (plan.byteSize == 0 || dstPhys is null) return VectorMemoryDispatch.done;
+		if (byteSize == 0 || dstPhys is null) return VectorMemoryDispatch.done;
 		if (!loadOperand(emitter, operands[0], scratchA)
 			|| !emitLoadConst(emitter, scratchB, bitOffset / 8)
 			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchB)))
@@ -2937,19 +3413,19 @@ private VectorMemoryDispatch tryEmitFrameBackedFieldOp(ref Emitter emitter, ecrs
 			WideSpec spec;
 			spec.kind = WideOpKind.comptimePtrLoad;
 			spec.dstOffset = dstPhys.value;
-			spec.byteSize = plan.byteSize;
+			spec.byteSize = byteSize;
 			spec.writesFrame = true;
 			return emitWideSpecCall(emitter, spec, Destination.init) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
 		}
-		return emitCopyPtrToStack(emitter, dstPhys.value, plan.byteSize) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		return emitCopyPtrToStack(emitter, dstPhys.value, byteSize) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
 	}
 	if (path == "pointers.store_field" && operands.length >= 3) {
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operands[2]);
 		if (declared is null || !doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, declared.type))
 			return VectorMemoryDispatch.notVector;
-		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, declared.type);
+		immutable byteSize = doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, declared.type);
 		const srcPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operands[2], emitter.profile.targetIndex);
-		if (plan.byteSize == 0 || srcPhys is null) return VectorMemoryDispatch.done;
+		if (byteSize == 0 || srcPhys is null) return VectorMemoryDispatch.done;
 		if (!loadOperand(emitter, operands[0], scratchA)
 			|| !emitLoadConst(emitter, scratchB, bitOffset / 8)
 			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchB)))
@@ -2958,13 +3434,13 @@ private VectorMemoryDispatch tryEmitFrameBackedFieldOp(ref Emitter emitter, ecrs
 			WideSpec spec;
 			spec.kind = WideOpKind.comptimePtrStore;
 			spec.leftOffset = srcPhys.value;
-			spec.byteSize = plan.byteSize;
+			spec.byteSize = byteSize;
 			if (!emitWideSpecCall(emitter, spec, Destination.init)) return VectorMemoryDispatch.failed;
-		} else if (!emitCopyStackToPtr(emitter, srcPhys.value, plan.byteSize)) {
+		} else if (!emitCopyStackToPtr(emitter, srcPhys.value, byteSize)) {
 			return VectorMemoryDispatch.failed;
 		}
 		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
-		if (dstPhys !is null && dstPhys.value != srcPhys.value && !emitCopyStackToStack(emitter, dstPhys.value, srcPhys.value, plan.byteSize))
+		if (dstPhys !is null && dstPhys.value != srcPhys.value && !emitCopyStackToStack(emitter, dstPhys.value, srcPhys.value, byteSize))
 			return VectorMemoryDispatch.failed;
 		return VectorMemoryDispatch.done;
 	}
@@ -2972,6 +3448,7 @@ private VectorMemoryDispatch tryEmitFrameBackedFieldOp(ref Emitter emitter, ecrs
 }
 
 private bool emitWideSpecCall(ref Emitter emitter, WideSpec spec, Destination target) {
+	spec.useFramePointer = usesFramePointer(emitter);
 	immutable specIndex = cast(uint) fp.dynarray.size(emitter.runtime.wideSpecs);
 	if (!fp.dynarray.pushBack(emitter.runtime.wideSpecs, spec)) return refuse(emitter);
 	immutable outReg = spec.writesFrame ? mizu.opcode.Registers.zero : target.register;
@@ -2985,6 +3462,51 @@ private bool emitPrimitiveCall(ref Emitter emitter, PrimitiveSpec spec, Destinat
 	if (!fp.dynarray.pushBack(emitter.runtime.primitives, spec)) return refuse(emitter);
 	return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirPrimitive, target.register), specIndex))
 		&& commitDestination(emitter, target);
+}
+
+private bool tryEmitFastNumeric(ref Emitter emitter, doir.core.primitives.Operation operation, doir.core.primitives.Number number, size_t operandCount, Destination target, ref bool handled) {
+	if (number.float_ || number.signed) return true;
+	if (number.width == 64 && operandCount >= 2) {
+		if (auto fast = fastUnsigned64Instruction(operation)) {
+			handled = true;
+			return emit(emitter, mizu.opcode.Opcode(fast, target.register, scratchA, scratchB)) && commitDestination(emitter, target);
+		}
+		if (operation == doir.core.primitives.Operation.isGreater) {
+			handled = true;
+			return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.setIfLess, target.register, scratchB, scratchA)) && commitDestination(emitter, target);
+		}
+		if (operation == doir.core.primitives.Operation.isLessEqual || operation == doir.core.primitives.Operation.isGreaterEqual) {
+			handled = true;
+			immutable left = operation == doir.core.primitives.Operation.isLessEqual ? scratchB : scratchA;
+			immutable right = operation == doir.core.primitives.Operation.isLessEqual ? scratchA : scratchB;
+			return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.setIfLess, scratchC, left, right))
+				&& emitLoadConst(emitter, scratchA, 1)
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseXor, target.register, scratchC, scratchA))
+				&& commitDestination(emitter, target);
+		}
+	}
+	if (operation == doir.core.primitives.Operation.logicalAnd && operandCount >= 2) {
+		handled = true;
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseAnd, scratchA, scratchA, scratchB))
+			&& emitLoadConst(emitter, scratchC, 1)
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseAnd, target.register, scratchA, scratchC))
+			&& commitDestination(emitter, target);
+	}
+	if (operation == doir.core.primitives.Operation.logicalOr && operandCount >= 2) {
+		handled = true;
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseOr, scratchA, scratchA, scratchB))
+			&& emitLoadConst(emitter, scratchC, 1)
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseAnd, target.register, scratchA, scratchC))
+			&& commitDestination(emitter, target);
+	}
+	if (operation == doir.core.primitives.Operation.logicalNot) {
+		handled = true;
+		return emitLoadConst(emitter, scratchB, 1)
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseAnd, scratchA, scratchA, scratchB))
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseXor, target.register, scratchA, scratchB))
+			&& commitDestination(emitter, target);
+	}
+	return true;
 }
 
 private bool emitNumericOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
@@ -3012,13 +3534,13 @@ private bool emitNumericOp(ref Emitter emitter, ecrs.registry.EntityId statement
 		spec.writesFrame = writesFrame;
 		return emitWideSpecCall(emitter, spec, target);
 	}
+	immutable operandCount = fp.dynarray.size(inputs.related);
 	if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
-	if (fp.dynarray.size(inputs.related) >= 2 && !loadOperand(emitter, inputs.related[1], scratchB)) return false;
-	// Fast path native 64-bit unsigned/bitwise ops directly on Mizu instructions.
-	if (!number.float_ && number.width == 64 && !number.signed && fp.dynarray.size(inputs.related) >= 2) {
-		if (auto fast = fastUnsigned64Instruction(operation))
-			return emit(emitter, mizu.opcode.Opcode(fast, target.register, scratchA, scratchB)) && commitDestination(emitter, target);
-	}
+	if (operandCount >= 2 && !loadOperand(emitter, inputs.related[1], scratchB)) return false;
+	bool handledFast;
+	handledFast = false;
+	immutable fastOk = tryEmitFastNumeric(emitter, operation, number, operandCount, target, handledFast);
+	if (handledFast) return fastOk;
 	PrimitiveSpec spec;
 	spec.kind = PrimitiveKind.evaluate;
 	spec.operation = operation;
@@ -3095,11 +3617,73 @@ private bool emitConversionOp(ref Emitter emitter, ecrs.registry.EntityId statem
 	if (fromNum.width > 64 || toNum.width > 64)
 		return emitWideConversionOp(emitter, statement, path, inputs.related[0], fromNum, toNum, target);
 	if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+	if (!fromNum.float_ && !toNum.float_ && !fromNum.signed && fromNum.width > 0 && toNum.width > 0) {
+		immutable minWidth = fromNum.width < toNum.width ? fromNum.width : toNum.width;
+		if (minWidth == 64)
+			return emitMove(emitter, target.register, scratchA) && commitDestination(emitter, target);
+		return emitLoadConst(emitter, scratchB, doir.core.primitives.maskOf(minWidth))
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseAnd, target.register, scratchA, scratchB))
+			&& commitDestination(emitter, target);
+	}
 	PrimitiveSpec spec;
 	spec.kind = PrimitiveKind.convert;
 	spec.leftNumber = fromNum;
 	spec.rightNumber = toNum;
 	return emitPrimitiveCall(emitter, spec, target);
+}
+
+private bool emitMemoryOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
+	if (inputs is null || fp.dynarray.size(inputs.related) < 3) return false;
+	if (!loadOperand(emitter, inputs.related[0], scratchA)
+		|| !loadOperand(emitter, inputs.related[1], scratchB)
+		|| !loadOperand(emitter, inputs.related[2], scratchC))
+		return false;
+	PrimitiveSpec spec;
+	if (path == "memory.copy") spec.kind = PrimitiveKind.memoryCopy;
+	else if (path == "memory.move") spec.kind = PrimitiveKind.memoryMove;
+	else if (path == "memory.set") spec.kind = PrimitiveKind.memorySet;
+	else if (path == "memory.compare") spec.kind = PrimitiveKind.memoryCompare;
+	else return false;
+	return emitPrimitiveCall(emitter, spec, destinationOf(emitter, statement));
+}
+
+private bool classifyExtraNumericOp(const(char)[] path, ref PrimitiveSpec spec, ref size_t arity) {
+	if (path == "integer.leading_zeros") { spec.kind = PrimitiveKind.bitOp; spec.subOperation = doir.core.primitives.BitOp.leadingZeros; arity = 1; return true; }
+	if (path == "integer.trailing_zeros") { spec.kind = PrimitiveKind.bitOp; spec.subOperation = doir.core.primitives.BitOp.trailingZeros; arity = 1; return true; }
+	if (path == "integer.count_ones") { spec.kind = PrimitiveKind.bitOp; spec.subOperation = doir.core.primitives.BitOp.countOnes; arity = 1; return true; }
+	if (path == "integer.byte_swap") { spec.kind = PrimitiveKind.bitOp; spec.subOperation = doir.core.primitives.BitOp.byteSwap; arity = 1; return true; }
+	if (path == "integer.rotate_left") { spec.kind = PrimitiveKind.bitOp; spec.subOperation = doir.core.primitives.BitOp.rotateLeft; arity = 2; return true; }
+	if (path == "integer.rotate_right") { spec.kind = PrimitiveKind.bitOp; spec.subOperation = doir.core.primitives.BitOp.rotateRight; arity = 2; return true; }
+	if (path == "integer.multiply_high") { spec.kind = PrimitiveKind.bitOp; spec.subOperation = doir.core.primitives.BitOp.multiplyHigh; arity = 2; return true; }
+	if (path == "integer.add_with_carry") { spec.kind = PrimitiveKind.addWithCarry; arity = 4; return true; }
+	if (path == "integer.subtract_with_borrow") { spec.kind = PrimitiveKind.subtractWithBorrow; arity = 4; return true; }
+	if (path == "float.abs") { spec.kind = PrimitiveKind.floatExtra; spec.subOperation = doir.core.primitives.FloatExtraOp.abs; arity = 1; return true; }
+	if (path == "float.copysign") { spec.kind = PrimitiveKind.floatExtra; spec.subOperation = doir.core.primitives.FloatExtraOp.copysign; arity = 2; return true; }
+	if (path == "float.floor") { spec.kind = PrimitiveKind.floatExtra; spec.subOperation = doir.core.primitives.FloatExtraOp.floor; arity = 1; return true; }
+	if (path == "float.ceil") { spec.kind = PrimitiveKind.floatExtra; spec.subOperation = doir.core.primitives.FloatExtraOp.ceil; arity = 1; return true; }
+	if (path == "float.trunc") { spec.kind = PrimitiveKind.floatExtra; spec.subOperation = doir.core.primitives.FloatExtraOp.trunc; arity = 1; return true; }
+	if (path == "float.round") { spec.kind = PrimitiveKind.floatExtra; spec.subOperation = doir.core.primitives.FloatExtraOp.round; arity = 1; return true; }
+	if (path == "float.fused_multiply_add") { spec.kind = PrimitiveKind.floatExtra; spec.subOperation = doir.core.primitives.FloatExtraOp.fma; arity = 3; return true; }
+	return false;
+}
+
+private bool tryEmitExtraNumericOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, ref bool handled) {
+	PrimitiveSpec spec;
+	size_t arity;
+	arity = 0;
+	if (!classifyExtraNumericOp(path, spec, arity)) return true;
+	handled = true;
+	auto store = emitter.evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	if (inputs is null || fp.dynarray.size(inputs.related) < arity) return false;
+	const firstType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, inputs.related[0]);
+	spec.leftNumber = firstType is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, firstType.type);
+	if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+	if (arity >= 2 && !loadOperand(emitter, inputs.related[1], scratchB)) return false;
+	if (arity >= 3 && !loadOperand(emitter, inputs.related[2], scratchC)) return false;
+	if (arity >= 4 && !loadOperand(emitter, inputs.related[3], indirectTargetReg)) return false;
+	return emitPrimitiveCall(emitter, spec, destinationOf(emitter, statement));
 }
 
 private bool emitFloatQueryOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
@@ -3176,7 +3760,14 @@ private bool fillHookArguments(ref Emitter emitter, ecrs.registry.EntityId state
 	spec.argCount = cast(ubyte) operands.length;
 	foreach (i, operand; operands) {
 		if (const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operand, emitter.profile.targetIndex)) {
-			spec.argKinds[i] = phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register ? HookArgKind.register : HookArgKind.spill;
+			if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register) {
+				spec.argKinds[i] = HookArgKind.register;
+			} else {
+				const opTypeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operand);
+				immutable isAggArg = spec.kind == HookKind.statementHook && opTypeComp !is null
+					&& doir.core.regalloc.isAggregateValueType(*emitter.evaluation, opTypeComp.type);
+				spec.argKinds[i] = isAggArg ? HookArgKind.spillAddress : HookArgKind.spill;
+			}
 			spec.argLocs[i] = phys.value;
 		} else if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand)) {
 			spec.argKinds[i] = HookArgKind.constant;
@@ -3195,12 +3786,23 @@ private bool emitOsCall(ref Emitter emitter, ecrs.registry.EntityId statement, c
 	HookSpec spec;
 	spec.statement = statement;
 	spec.kind = HookKind.osCall;
+	spec.useFramePointer = usesFramePointer(emitter);
 	fp.lifecycle.copy(spec.osName[0 .. 4], "std.");
 	fp.lifecycle.copy(spec.osName[4 .. 4 + path.length], path);
 	spec.osNameLen = cast(ubyte) (4 + path.length);
 	if (!fillHookArguments(emitter, statement, spec)) return false;
+	const retTypeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
+	const retPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*emitter.evaluation.store, statement, emitter.profile.targetIndex);
+	if (retTypeComp !is null && retPhys !is null
+		&& retPhys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill
+		&& doir.core.regalloc.isAggregateValueType(*emitter.evaluation, retTypeComp.type)) {
+		spec.resultInFrame = true;
+		spec.resultSpillOffset = retPhys.value;
+	}
 	immutable hookIndex = cast(uint) fp.dynarray.size(emitter.runtime.hooks);
 	if (!fp.dynarray.pushBack(emitter.runtime.hooks, spec)) return refuse(emitter);
+	if (spec.resultInFrame)
+		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirHostHook, mizu.opcode.Registers.zero), hookIndex));
 	immutable target = destinationOf(emitter, statement);
 	return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirHostHook, target.register), hookIndex))
 		&& commitDestination(emitter, target);
@@ -3211,9 +3813,20 @@ private bool emitStatementHookCall(ref Emitter emitter, ecrs.registry.EntityId s
 	spec.statement = statement;
 	spec.path = path;
 	spec.kind = HookKind.statementHook;
+	spec.useFramePointer = usesFramePointer(emitter);
 	if (!fillHookArguments(emitter, statement, spec)) return false;
+	const retTypeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
+	const retPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*emitter.evaluation.store, statement, emitter.profile.targetIndex);
+	if (retTypeComp !is null && retPhys !is null
+		&& retPhys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill
+		&& doir.core.regalloc.isAggregateValueType(*emitter.evaluation, retTypeComp.type)) {
+		spec.resultInFrame = true;
+		spec.resultSpillOffset = retPhys.value;
+	}
 	immutable hookIndex = cast(uint) fp.dynarray.size(emitter.runtime.hooks);
 	if (!fp.dynarray.pushBack(emitter.runtime.hooks, spec)) return refuse(emitter);
+	if (spec.resultInFrame)
+		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirHostHook, mizu.opcode.Registers.zero), hookIndex));
 	immutable target = destinationOf(emitter, statement);
 	return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirHostHook, target.register), hookIndex))
 		&& commitDestination(emitter, target);
@@ -3339,6 +3952,7 @@ private bool dispatchExternalCall(ref MizuRuntime runtime, size_t index, ulong* 
 		return false;
 	}
 	const spec = runtime.externalCalls[index];
+	ubyte* frameBase = spec.useFramePointer ? cast(ubyte*) cast(size_t) registers[framePointerReg] : stackPointer;
 	ulong[doir.core.lowering.maxArguments] argBits = 0;
 	foreach (i; 0 .. spec.argCount) {
 		final switch (spec.argKinds[i]) {
@@ -3349,7 +3963,10 @@ private bool dispatchExternalCall(ref MizuRuntime runtime, size_t index, ulong* 
 				argBits[i] = registers[spec.argLocs[i]];
 				break;
 			case HookArgKind.spill:
-				argBits[i] = *cast(const(ulong)*)(stackPointer + spec.argLocs[i]);
+				argBits[i] = *cast(const(ulong)*)(frameBase + spec.argLocs[i]);
+				break;
+			case HookArgKind.spillAddress:
+				argBits[i] = cast(ulong) cast(size_t)(frameBase + spec.argLocs[i]);
 				break;
 		}
 	}
@@ -3405,6 +4022,7 @@ private bool emitExternalCall(ref Emitter emitter, ecrs.registry.EntityId statem
 	spec.userdata = cast(void*) ext.userdata;
 	spec.nativeEntry = cast(void*) ext.nativeEntry;
 	spec.isNative = ext.isNative;
+	spec.useFramePointer = usesFramePointer(emitter);
 	spec.signature = sig;
 	spec.argCount = cast(ubyte) operands.length;
 	foreach (i, operand; operands) {
@@ -3469,13 +4087,34 @@ private bool isMizuTailStatement(ref const ecrs.context.Context store, ecrs.regi
 	return flags !is null && (flags.flags & doir.core.components.ast.Flags.Tail) != 0;
 }
 
+private bool emitFrameSlotLoad(ref Emitter emitter, mizu.opcode.Register targetReg, uint offset, bool isByte) {
+	if (!emitLoadConst(emitter, scratchC, offset)) return false;
+	if (usesFramePointer(emitter)) {
+		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchC, framePointerReg, scratchC))) return false;
+		immutable inst = isByte ? &mizu.instructions.unsafe.pointerLoadU8 : &mizu.instructions.unsafe.pointerLoadU64;
+		return emit(emitter, mizu.opcode.Opcode(inst, targetReg, scratchC));
+	}
+	immutable inst = isByte ? &mizu.instructions.core.stackLoadU8 : &mizu.instructions.core.stackLoadU64;
+	return emit(emitter, mizu.opcode.Opcode(inst, targetReg, scratchC));
+}
+
+private bool emitFrameSlotStore(ref Emitter emitter, mizu.opcode.Register valueReg, uint offset, bool isByte) {
+	if (!emitLoadConst(emitter, scratchC, offset)) return false;
+	if (usesFramePointer(emitter)) {
+		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchC, framePointerReg, scratchC))) return false;
+		immutable inst = isByte ? &mizu.instructions.unsafe.pointerStoreU8 : &mizu.instructions.unsafe.pointerStoreU64;
+		return emit(emitter, mizu.opcode.Opcode(inst, mizu.opcode.Registers.zero, valueReg, scratchC));
+	}
+	immutable inst = isByte ? &mizu.instructions.core.stackStoreU8 : &mizu.instructions.core.stackStoreU64;
+	return emit(emitter, mizu.opcode.Opcode(inst, mizu.opcode.Registers.zero, valueReg, scratchC));
+}
+
 private bool emitCopyPtrToStack(ref Emitter emitter, uint dstOffset, uint byteSize) {
 	uint remaining = byteSize;
 	uint cursor = dstOffset;
 	while (remaining >= 8) {
 		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerLoadU64, scratchB, scratchA))
-			|| !emitLoadConst(emitter, scratchC, cursor)
-			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU64, mizu.opcode.Registers.zero, scratchB, scratchC))
+			|| !emitFrameSlotStore(emitter, scratchB, cursor, false)
 			|| !emitLoadConst(emitter, scratchC, 8)
 			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchC)))
 			return false;
@@ -3484,8 +4123,7 @@ private bool emitCopyPtrToStack(ref Emitter emitter, uint dstOffset, uint byteSi
 	}
 	while (remaining > 0) {
 		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerLoadU8, scratchB, scratchA))
-			|| !emitLoadConst(emitter, scratchC, cursor)
-			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU8, mizu.opcode.Registers.zero, scratchB, scratchC))
+			|| !emitFrameSlotStore(emitter, scratchB, cursor, true)
 			|| !emitLoadConst(emitter, scratchC, 1)
 			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchC)))
 			return false;
@@ -3499,8 +4137,7 @@ private bool emitCopyStackToPtr(ref Emitter emitter, uint srcOffset, uint byteSi
 	uint remaining = byteSize;
 	uint cursor = srcOffset;
 	while (remaining >= 8) {
-		if (!emitLoadConst(emitter, scratchC, cursor)
-			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackLoadU64, scratchB, scratchC))
+		if (!emitFrameSlotLoad(emitter, scratchB, cursor, false)
 			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU64, mizu.opcode.Registers.zero, scratchB, scratchA))
 			|| !emitLoadConst(emitter, scratchC, 8)
 			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchC)))
@@ -3509,8 +4146,7 @@ private bool emitCopyStackToPtr(ref Emitter emitter, uint srcOffset, uint byteSi
 		remaining -= 8;
 	}
 	while (remaining > 0) {
-		if (!emitLoadConst(emitter, scratchC, cursor)
-			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackLoadU8, scratchB, scratchC))
+		if (!emitFrameSlotLoad(emitter, scratchB, cursor, true)
 			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU8, mizu.opcode.Registers.zero, scratchB, scratchA))
 			|| !emitLoadConst(emitter, scratchC, 1)
 			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchC)))
@@ -3526,20 +4162,16 @@ private bool emitCopyStackToStack(ref Emitter emitter, uint dstOffset, uint srcO
 	uint dstCursor = dstOffset;
 	uint srcCursor = srcOffset;
 	while (remaining >= 8) {
-		if (!emitLoadConst(emitter, scratchC, srcCursor)
-			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackLoadU64, scratchB, scratchC))
-			|| !emitLoadConst(emitter, scratchC, dstCursor)
-			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU64, mizu.opcode.Registers.zero, scratchB, scratchC)))
+		if (!emitFrameSlotLoad(emitter, scratchB, srcCursor, false)
+			|| !emitFrameSlotStore(emitter, scratchB, dstCursor, false))
 			return false;
 		dstCursor += 8;
 		srcCursor += 8;
 		remaining -= 8;
 	}
 	while (remaining > 0) {
-		if (!emitLoadConst(emitter, scratchC, srcCursor)
-			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackLoadU8, scratchB, scratchC))
-			|| !emitLoadConst(emitter, scratchC, dstCursor)
-			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU8, mizu.opcode.Registers.zero, scratchB, scratchC)))
+		if (!emitFrameSlotLoad(emitter, scratchB, srcCursor, true)
+			|| !emitFrameSlotStore(emitter, scratchB, dstCursor, true))
 			return false;
 		++dstCursor;
 		++srcCursor;
@@ -3550,14 +4182,14 @@ private bool emitCopyStackToStack(ref Emitter emitter, uint dstOffset, uint srcO
 
 private bool emitVariadicStart(ref Emitter emitter, ecrs.registry.EntityId apOperand) {
 	if (!loadOperand(emitter, apOperand, scratchA)) return false;
-	if (!emitSpillLoad(emitter, scratchB, emitter.allocation.vaRegSaveOffset)
+	if (!emitSpillLoad(emitter, scratchB, emitter.vaRegSaveOffset)
 		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU64, mizu.opcode.Registers.zero, scratchB, scratchA)))
 		return false;
 	if (!emitLoadConst(emitter, scratchC, 8)
 		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchB, scratchA, scratchC))
 		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU64, mizu.opcode.Registers.zero, mizu.opcode.Registers.zero, scratchB)))
 		return false;
-	if (!emitSpillLoad(emitter, scratchB, emitter.allocation.vaRegSaveOffset + 8)
+	if (!emitSpillLoad(emitter, scratchB, emitter.vaRegSaveOffset + 8)
 		|| !emitLoadConst(emitter, scratchC, 16)
 		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchC, scratchA, scratchC)))
 		return false;
@@ -3584,7 +4216,7 @@ private bool emitVariadicArg(ref Emitter emitter, ecrs.registry.EntityId stateme
 	auto store = emitter.evaluation.store;
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 	immutable valType = declared is null ? ecrs.registry.invalidEntity : declared.type;
-	immutable stepBytes = doir.core.regalloc.mizuVariadicArgBytes(*emitter.evaluation, valType);
+	immutable stepBytes = mizuVariadicArgBytes(*emitter.evaluation, valType);
 	if (!loadOperand(emitter, apOperand, scratchA)
 		|| !emitLoadConst(emitter, scratchC, 8)
 		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchB, scratchA, scratchC))
@@ -3598,10 +4230,10 @@ private bool emitVariadicArg(ref Emitter emitter, ecrs.registry.EntityId stateme
 		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchB, scratchA)))
 		return false;
 	if (doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, valType)) {
-		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, valType);
+		immutable byteSize = doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, valType);
 		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
-		if (plan.byteSize == 0 || dstPhys is null) return true;
-		return emitCopyPtrToStack(emitter, dstPhys.value, plan.byteSize);
+		if (byteSize == 0 || dstPhys is null) return true;
+		return emitCopyPtrToStack(emitter, dstPhys.value, byteSize);
 	}
 	immutable target = destinationOf(emitter, statement);
 	if (isVectorReg(target.register)) {
@@ -3641,16 +4273,16 @@ private bool emitStageMizuVariadicArgs(ref Emitter emitter, const(ecrs.registry.
 	totalBytes = 0;
 	if (extraOperands.length == 0) return true;
 	auto store = emitter.evaluation.store;
-	uint cursor = emitter.allocation.vaCallBufOffset;
+	uint cursor = emitter.vaCallBufOffset;
 	foreach (operand; extraOperands) {
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operand);
 		immutable opType = declared is null ? ecrs.registry.invalidEntity : declared.type;
-		immutable strideBytes = doir.core.regalloc.mizuVariadicArgBytes(*emitter.evaluation, opType);
+		immutable strideBytes = mizuVariadicArgBytes(*emitter.evaluation, opType);
 		if (doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, opType)) {
-			immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, opType);
+			immutable byteSize = doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, opType);
 			const opPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operand, emitter.profile.targetIndex);
 			if (opPhys is null) return failCompile(emitter, operand, "Mizu: aggregate variadic argument has no frame slot", "ensure aggregate arguments live in frame slots");
-			if (!emitCopyStackToStack(emitter, cursor, opPhys.value, plan.byteSize)) return false;
+			if (!emitCopyStackToStack(emitter, cursor, opPhys.value, byteSize)) return false;
 		} else if (isVectorEntity(emitter, operand)) {
 			if (!loadOperand(emitter, operand, vScratchA) || !emitSpillStore(emitter, vScratchA, cursor)) return false;
 		} else {
@@ -3664,7 +4296,7 @@ private bool emitStageMizuVariadicArgs(ref Emitter emitter, const(ecrs.registry.
 
 private bool emitSetMizuVariadicRegs(ref Emitter emitter, uint totalBytes) {
 	if (totalBytes > 0) {
-		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, mizu.opcode.Registers.t(13)), emitter.allocation.vaCallBufOffset))
+		return emitFrameAddr(emitter, mizu.opcode.Registers.t(13), emitter.vaCallBufOffset)
 			&& emitLoadConst(emitter, mizu.opcode.Registers.t(14), totalBytes);
 	}
 	return emitLoadConst(emitter, mizu.opcode.Registers.t(13), 0)
@@ -3686,8 +4318,8 @@ private bool callHasFrameBackedOperand(ref Emitter emitter, ecrs.registry.Entity
 private bool emitMarshalCallArgsLimit(ref Emitter emitter, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] arguments) {
 	auto store = emitter.evaluation.store;
 	const retType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
-	immutable retPlan = retType is null ? doir.core.regalloc.SysVAggregatePlan.init : doir.core.regalloc.classifySysV(*emitter.evaluation, retType.type);
-	immutable hasFrameRet = retPlan.isFrameBacked && retPlan.byteSize > 0;
+	immutable retByteSize = retType is null ? 0u : doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, retType.type);
+	immutable hasFrameRet = retByteSize > 0;
 	const retPhys = hasFrameRet ? doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex) : null;
 	mizu.opcode.Register[16] scalarSources, scalarDests, vectorSources, vectorDests;
 	size_t scalarMoveCount = 0, vectorMoveCount = 0;
@@ -3695,8 +4327,7 @@ private bool emitMarshalCallArgsLimit(ref Emitter emitter, ecrs.registry.EntityI
 	foreach (argument; arguments) {
 		const argType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, argument);
 		if (argType !is null && doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, argType.type)) {
-			immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, argType.type);
-			if (plan.byteSize > 0) ++scalarSlot;
+			if (doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, argType.type) > 0) ++scalarSlot;
 			continue;
 		}
 		immutable isVec = isVectorEntity(emitter, argument);
@@ -3719,7 +4350,7 @@ private bool emitMarshalCallArgsLimit(ref Emitter emitter, ecrs.registry.EntityI
 	vectorSlot = 0;
 	if (hasFrameRet) {
 		immutable sretOff = retPhys !is null ? retPhys.value : 0;
-		if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, mizu.opcode.Registers.a(0)), sretOff)))
+		if (!emitFrameAddr(emitter, mizu.opcode.Registers.a(0), sretOff))
 			return false;
 		scalarSlot = 1;
 	}
@@ -3727,11 +4358,10 @@ private bool emitMarshalCallArgsLimit(ref Emitter emitter, ecrs.registry.EntityI
 		const argType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, argument);
 		const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, argument, emitter.profile.targetIndex);
 		if (argType !is null && doir.core.regalloc.isFrameBackedValueType(*emitter.evaluation, argType.type)) {
-			immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, argType.type);
-			if (plan.byteSize == 0) continue;
+			if (doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, argType.type) == 0) continue;
 			immutable dstReg = mizu.opcode.Registers.a(scalarSlot++);
 			if (phys is null) return failCompile(emitter, argument, "Mizu: frame-backed call argument has no frame slot", "ensure frame-backed values live in frame slots");
-			if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, dstReg), phys.value)))
+			if (!emitFrameAddr(emitter, dstReg, phys.value))
 				return false;
 			continue;
 		}
@@ -3748,7 +4378,7 @@ private bool emitMarshalCallArgs(ref Emitter emitter, ecrs.registry.EntityId sta
 	auto store = emitter.evaluation.store;
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 	const arguments = inputs is null ? null : fp.dynarray.slice(inputs.related);
-	immutable vaInfo = doir.core.regalloc.variadicCallInfoOf(*emitter.evaluation, *emitter.lowered, statement);
+	immutable vaInfo = variadicCallInfoOf(*emitter.evaluation, *emitter.lowered, statement);
 	if (!vaInfo.isVariadic) return emitMarshalCallArgsLimit(emitter, statement, arguments);
 	isVariadic = true;
 	immutable fixedCount = vaInfo.fixedCount <= arguments.length ? vaInfo.fixedCount : arguments.length;
@@ -3762,15 +4392,15 @@ private bool emitMarshalCallArgs(ref Emitter emitter, ecrs.registry.EntityId sta
 private bool emitCallResultOrTailReturn(ref Emitter emitter, ecrs.registry.EntityId statement, bool isTail) {
 	auto store = emitter.evaluation.store;
 	const retType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
-	immutable retPlan = retType is null ? doir.core.regalloc.SysVAggregatePlan.init : doir.core.regalloc.classifySysV(*emitter.evaluation, retType.type);
-	immutable hasFrameRet = retPlan.isFrameBacked && retPlan.byteSize > 0;
+	immutable retByteSize = retType is null ? 0u : doir.core.regalloc.frameBackedByteSize(*emitter.evaluation, retType.type);
+	immutable hasFrameRet = retByteSize > 0;
 	if (isTail) {
-		if (hasFrameRet && emitter.allocation.hasSret) {
+		if (hasFrameRet && emitter.hasSret) {
 			const srcPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
 			if (srcPhys !is null) {
-				if (!emitSpillLoad(emitter, scratchA, emitter.allocation.sretSlotOffset)
-					|| !emitCopyStackToPtr(emitter, srcPhys.value, retPlan.byteSize)
-					|| !emitSpillLoad(emitter, mizu.opcode.Registers.a(0), emitter.allocation.sretSlotOffset))
+				if (!emitSpillLoad(emitter, scratchA, emitter.sretSlotOffset)
+					|| !emitCopyStackToPtr(emitter, srcPhys.value, retByteSize)
+					|| !emitSpillLoad(emitter, mizu.opcode.Registers.a(0), emitter.sretSlotOffset))
 					return false;
 			}
 		}
@@ -3795,7 +4425,7 @@ private bool emitDirectCall(ref Emitter emitter, ecrs.registry.EntityId statemen
 	isVariadic = false;
 	if (!emitMarshalCallArgs(emitter, statement, isVariadic)) return false;
 	immutable isTail = isMizuTailStatement(*emitter.evaluation.store, statement);
-	immutable canTail = isTail && !isVariadic && !emitter.allocation.hasSret && !callHasFrameBackedOperand(emitter, statement);
+	immutable canTail = isTail && !isVariadic && !emitter.hasSret && !callHasFrameBackedOperand(emitter, statement);
 	if (canTail) {
 		if (!emitFrameRestore(emitter)) return false;
 		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirTailCall), cast(uint) slot));
@@ -3810,7 +4440,7 @@ private bool emitIndirectCall(ref Emitter emitter, ecrs.registry.EntityId statem
 	isVariadic = false;
 	if (!emitMarshalCallArgs(emitter, statement, isVariadic)) return false;
 	immutable isTail = isMizuTailStatement(*emitter.evaluation.store, statement);
-	immutable canTail = isTail && !isVariadic && !emitter.allocation.hasSret && !callHasFrameBackedOperand(emitter, statement);
+	immutable canTail = isTail && !isVariadic && !emitter.hasSret && !callHasFrameBackedOperand(emitter, statement);
 	if (canTail) {
 		if (!emitFrameRestore(emitter)) return false;
 		return emit(emitter, mizu.opcode.Opcode(&doirTailCallReg, mizu.opcode.Registers.zero, indirectTargetReg));
@@ -4020,19 +4650,13 @@ private bool emitVectorBinaryMaskOp(ref Emitter emitter, ecrs.registry.EntityId 
 		}
 		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.bitwise, cast(ubyte) bitOp), target);
 	}
-	if (leaf == "is_equal" || leaf == "is_less") {
-		immutable cmpOp = leaf == "is_equal" ? doir.core.std.vector.VectorCompareOp.equal : doir.core.std.vector.VectorCompareOp.less;
-		mizu.opcode.Instruction inst = null;
-		if (isNativeFloat)
-			inst = leaf == "is_equal" ? &mizu.instructions.vector.floating.setIfEqualFloat : &mizu.instructions.vector.floating.setIfLessFloat;
-		else if (isNativeInt)
-			inst = leaf == "is_equal" ? &mizu.instructions.vector.integer.setIfEqual
-				: (descriptor.element.signed ? &mizu.instructions.vector.integer.setIfLessSigned : &mizu.instructions.vector.integer.setIfLess);
-		if (inst !is null)
-			return emitSetVectorWidth(emitter, descriptor.element.width)
-				&& emit(emitter, mizu.opcode.Opcode(inst, target.register, vScratchA, vScratchB))
-				&& commitDestination(emitter, target);
-		return emitVectorSpecCall(emitter, VectorSpec(descriptor, maskDescriptor, VectorOpKind.compare, cast(ubyte) cmpOp), target);
+	if (leaf == "is_equal" || leaf == "is_not_equal" || leaf == "is_less" || leaf == "is_greater" || leaf == "is_less_equal" || leaf == "is_greater_equal") {
+		immutable cmpOp = leaf == "is_equal" ? doir.core.std.vector.VectorCompareOp.equal
+			: (leaf == "is_not_equal" ? doir.core.std.vector.VectorCompareOp.notEqual
+			: (leaf == "is_less" ? doir.core.std.vector.VectorCompareOp.less
+			: (leaf == "is_greater" ? doir.core.std.vector.VectorCompareOp.greater
+			: (leaf == "is_less_equal" ? doir.core.std.vector.VectorCompareOp.lessEqual : doir.core.std.vector.VectorCompareOp.greaterEqual))));
+		return emitVectorCompare(emitter, descriptor, maskDescriptor, cmpOp, isNativeFloat, isNativeInt, target);
 	}
 	if (leaf == "add_would_overflow" || leaf == "subtract_would_overflow" || leaf == "multiply_would_overflow") {
 		immutable ovOp = leaf == "add_would_overflow" ? doir.core.std.vector.VectorOverflowOp.add
@@ -4051,7 +4675,40 @@ private bool emitVectorBinaryMaskOp(ref Emitter emitter, ecrs.registry.EntityId 
 		}
 		return emitVectorSpecCall(emitter, VectorSpec(descriptor, maskDescriptor, VectorOpKind.overflow, cast(ubyte) ovOp), target);
 	}
-	return failCompile(emitter, statement, "Mizu: unknown std.vector operation", "use one of the 28 standard std.vector primitives");
+	return failCompile(emitter, statement, "Mizu: unknown std.vector operation", "use one of the standard std.vector primitives");
+}
+
+private bool emitVectorCompare(ref Emitter emitter, ref const doir.core.std.vector.VectorDescriptor descriptor, ref const doir.core.std.vector.VectorDescriptor maskDescriptor, doir.core.std.vector.VectorCompareOp cmpOp, bool isNativeFloat, bool isNativeInt, Destination target) {
+	if (!isNativeFloat && !isNativeInt)
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, maskDescriptor, VectorOpKind.compare, cast(ubyte) cmpOp), target);
+	mizu.opcode.Instruction eqInst = isNativeFloat ? &mizu.instructions.vector.floating.setIfEqualFloat : &mizu.instructions.vector.integer.setIfEqual;
+	mizu.opcode.Instruction ltInst = isNativeFloat ? &mizu.instructions.vector.floating.setIfLessFloat
+		: (descriptor.element.signed ? &mizu.instructions.vector.integer.setIfLessSigned : &mizu.instructions.vector.integer.setIfLess);
+	if (!emitSetVectorWidth(emitter, descriptor.element.width)) return false;
+	final switch (cmpOp) with (doir.core.std.vector.VectorCompareOp) {
+		case equal:
+			return emit(emitter, mizu.opcode.Opcode(eqInst, target.register, vScratchA, vScratchB)) && commitDestination(emitter, target);
+		case notEqual:
+			return emit(emitter, mizu.opcode.Opcode(eqInst, target.register, vScratchA, vScratchB))
+				&& emitLoadConst(emitter, scratchA, ulong.max)
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.splat, vScratchB, scratchA))
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.bitwiseXor, target.register, target.register, vScratchB))
+				&& commitDestination(emitter, target);
+		case less:
+			return emit(emitter, mizu.opcode.Opcode(ltInst, target.register, vScratchA, vScratchB)) && commitDestination(emitter, target);
+		case greater:
+			return emit(emitter, mizu.opcode.Opcode(ltInst, target.register, vScratchB, vScratchA)) && commitDestination(emitter, target);
+		case lessEqual:
+			return emit(emitter, mizu.opcode.Opcode(ltInst, target.register, vScratchA, vScratchB))
+				&& emit(emitter, mizu.opcode.Opcode(eqInst, vScratchA, vScratchA, vScratchB))
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.bitwiseOr, target.register, target.register, vScratchA))
+				&& commitDestination(emitter, target);
+		case greaterEqual:
+			return emit(emitter, mizu.opcode.Opcode(ltInst, target.register, vScratchB, vScratchA))
+				&& emit(emitter, mizu.opcode.Opcode(eqInst, vScratchA, vScratchA, vScratchB))
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.bitwiseOr, target.register, target.register, vScratchA))
+				&& commitDestination(emitter, target);
+	}
 }
 
 private mizu.opcode.Instruction selectNativePack(ref const doir.core.std.vector.VectorDescriptor sourceDesc, ref const doir.core.std.vector.VectorDescriptor targetDesc) {
@@ -4194,8 +4851,8 @@ version(unittest) {
 		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
-		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu32 : alias = machine.u32\n\tu64 : alias = machine.u64\n\ti8 : alias = machine.i8\n\ti32 : alias = machine.i32\n\ti64 : alias = machine.i64\n\tf32 : alias = machine.f32\n\tf64 : alias = machine.f64\n"
-		~ "\tpointer_sized : alias = machine.pointer_sized\n\tc_string : type = compiler.pointer(u8)\n"
+		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu32 : alias = machine.u32\n\tu64 : alias = machine.u64\n\tu128 : alias = machine.u128\n\ti8 : alias = machine.i8\n\ti32 : alias = machine.i32\n\ti64 : alias = machine.i64\n\ti128 : alias = machine.i128\n\tf32 : alias = machine.f32\n\tf64 : alias = machine.f64\n\tf80 : alias = machine.f80\n"
+		~ "\tpointer_sized : alias = machine.pointer_sized\n\tnull_terminated_string : type = compiler.pointer(u8)\n"
 		~ "\tnothing : void = void()\n"
 		~ "\tmeta : namespace = {\n"
 		~ "\t\tentity : alias = compiler.entity\n"
@@ -4216,7 +4873,7 @@ version(unittest) {
 		~ "\treturn : (T: deduced type, v: T) -> T\n\tblock_result : (T: deduced type, v: T) -> T\n"
 		~ "\tplace_label : () -> meta.entity\n\tjump_to : (l: meta.entity) -> void\n\tjump_to_if : (c: u1, l: meta.entity) -> void\n"
 		~ "\tif : (T: deduced type, c: u1, t: block, e: block) -> T\n\twhile : (c: block, b: block) -> void\n"
-		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: type, v: T) -> T\n\tsquare_root : (T: deduced type, v: T) -> T\n\treinterpret_bits : (T: deduced type, v: T) -> _\n"
+		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: deduced type, v: T) -> T\n\tsquare_root : (T: deduced type, v: T) -> T\n\treinterpret_bits : (T: deduced type, v: T) -> _\n"
 		~ "\tbitwise_and : (T: deduced type, a: T, b: T) -> T\n\tbitwise_or : (T: deduced type, a: T, b: T) -> T\n"
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
 		~ "\tinteger : namespace = {\n"
@@ -4225,11 +4882,11 @@ version(unittest) {
 		~ "\t\tis_equal : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less_equal : (T: deduced type, a: T, b: T) -> u1\n"
 		~ "\t}\n"
 		~ "\tfloat : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tmultiply : (T: deduced type, a: T, b: T) -> T\n\t\tdivide : (T: deduced type, a: T, b: T) -> T\n\t\tis_greater : (T: deduced type, a: T, b: T) -> u1\n\t}\n"
-		~ "\tstatic : namespace = {\n\t\tallocate_t : type = (T: type) -> _\n\t\t_ : type = compiler.always_comptime(allocate_t)\n\t\tallocate : allocate_t\n\t\tallocate_aligned_t : type = (T: type, a: pointer_sized) -> _\n\t\t_ : type = compiler.always_comptime(allocate_aligned_t)\n\t\tallocate_aligned : allocate_aligned_t\n\t\tfreeze_read_only_t : type = (T: deduced type, slot: T) -> T\n\t\t_ : type = compiler.always_comptime(freeze_read_only_t)\n\t\tfreeze_read_only : freeze_read_only_t\n\t}\n"
-		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t\tallocate_aligned : (T: type, a: pointer_sized) -> _\n\t}\n"
+		~ "\tstatic : namespace = {\n\t\tallocate_t : type = (T: type, a: pointer_sized = 0) -> _\n\t\t_ : type = compiler.always_comptime(allocate_t)\n\t\tallocate : allocate_t\n\t\tfreeze_read_only_t : type = (T: deduced type, slot: T) -> T\n\t\t_ : type = compiler.always_comptime(freeze_read_only_t)\n\t\tfreeze_read_only : freeze_read_only_t\n\t}\n"
+		~ "\tstack : namespace = {\n\t\tallocate : (T: type, a: pointer_sized = 0) -> _\n\t}\n"
 		~ "\tpointers : namespace = {\n"
-		~ "\t\tload : (T: deduced type, p: T) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n"
-		~ "\t\tload_volatile : (T: deduced type, p: T) -> _\n\t\tstore_volatile : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n"
+		~ "\t\tload : (T: deduced type, p: T, alignment: pointer_sized = 0) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv, alignment: pointer_sized = 0) -> Tv\n"
+		~ "\t\tload_volatile : (T: deduced type, p: T, alignment: pointer_sized = 0) -> _\n\t\tstore_volatile : (T: deduced type, Tv: deduced type, p: T, v: Tv, alignment: pointer_sized = 0) -> Tv\n"
 		~ "\t}\n"
 		~ "\tatomics : namespace = {\n"
 		~ "\t\tordering : alias = compiler.atomic_ordering\n"
@@ -4254,20 +4911,20 @@ version(unittest) {
 		~ "\t\tmemory : namespace = {\n\t\t\tpage_size : () -> pointer_sized\n\t\t}\n"
 		~ "\t\tprocess : namespace = {\n\t\t\texit : (code: u8) -> void\n\t\t}\n"
 		~ "\t\theap : namespace = {\n"
-		~ "\t\t\tallocate : (size: pointer_sized, alignment: pointer_sized) -> c_string\n"
-		~ "\t\t\tfree : (p: c_string) -> void\n"
+		~ "\t\t\tallocate : (size: pointer_sized, alignment: pointer_sized) -> null_terminated_string\n"
+		~ "\t\t\tfree : (p: null_terminated_string) -> void\n"
 		~ "\t\t}\n"
 		~ "\t}\n"
-		~ "\tnumbers : namespace = {\n\t\tu128 : alias = machine.u128\n\t\ti128 : alias = machine.i128\n\t\tf80 : alias = machine.f80\n\t\twiden : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t\ttruncate : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t\tfloat_convert : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t}\n"
+		~ "\tnumbers : namespace = {\n\t\twiden : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t\ttruncate : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t\tfloat_convert : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t}\n"
 		~ "\tvariadic : namespace = {\n"
 		~ "\t\tlist : alias = machine.va_list\n"
 		~ "\t\tavailable_t : type = () -> u1\n\t\t_ : type = compiler.always_comptime(available_t)\n\t\tavailable : available_t\n"
 		~ "\t\tstart_t : type = (Tptr: deduced type, ap: Tptr) -> void\n\t\t_ : type = compiler.never_comptime(start_t)\n\t\tstart : start_t\n"
-		~ "\t\targ_t : type = (Tptr: deduced type, ap: Tptr, T: type) -> T\n\t\t_ : type = compiler.never_comptime(arg_t)\n\t\targ : arg_t\n"
+		~ "\t\targ_t : type = (T: deduced type, Tptr: deduced type, ap: Tptr) -> T\n\t\t_ : type = compiler.never_comptime(arg_t)\n\t\targ : arg_t\n"
 		~ "\t\tcopy_t : type = (Tdst: deduced type, Tsrc: deduced type, dst: Tdst, src: Tsrc) -> void\n\t\t_ : type = compiler.never_comptime(copy_t)\n\t\tcopy : copy_t\n"
 		~ "\t\tend_t : type = (Tptr: deduced type, ap: Tptr) -> void\n\t\t_ : type = compiler.never_comptime(end_t)\n\t\tend : end_t\n"
 		~ "\t}\n"
-		~ "\tdiagnostics : namespace = {\n\t\tassert : (c: u1, msg: c_string) -> void\n\t}\n}\n";
+		~ "\tdiagnostics : namespace = {\n\t\tassert : (c: u1, msg: null_terminated_string) -> void\n\t}\n}\n";
 
 	private struct Fixture {
 		ecrs.context.Context store;
@@ -4318,7 +4975,7 @@ version(unittest) {
 		~ "\tout : std.u64 = std.if(base, base_b, rec_b)\n"
 		~ "\t_ : _ = std.return(out)\n}\n"
 		~ "check_sqrt : (x: std.f64, ok: std.u1) -> std.f64 = {\n"
-		~ "\tmsg : std.c_string = \"expected positive\"\n"
+		~ "\tmsg : std.null_terminated_string = \"expected positive\"\n"
 		~ "\t_ : void = std.diagnostics.assert(ok, msg)\n"
 		~ "\tr : std.f64 = std.square_root(x)\n"
 		~ "\t_ : _ = std.return(r)\n}\n");
@@ -4400,7 +5057,7 @@ version(unittest) {
 	openFixture(fixture, "u64_ptr : type = compiler.pointer(std.u64)\n"
 		~ "page : () -> std.pointer_sized = {\n\tp : std.pointer_sized = std.os.memory.page_size()\n\t_ : _ = std.return(p)\n}\n"
 		~ "uaf : (sz: std.pointer_sized, al: std.pointer_sized) -> std.u8 = {\n"
-		~ "\tp : std.c_string = std.os.heap.allocate(sz, al)\n\t_ : void = std.os.heap.free(p)\n"
+		~ "\tp : std.null_terminated_string = std.os.heap.allocate(sz, al)\n\t_ : void = std.os.heap.free(p)\n"
 		~ "\tv : std.u8 = std.pointers.load(p)\n\t_ : _ = std.return(v)\n}\n"
 		~ "leak_slot : () -> u64_ptr = {\n\ts : u64_ptr = std.stack.allocate(std.u64)\n\t_ : _ = std.return(s)\n}\n"
 		~ "dangling : () -> std.u64 = {\n\tp : u64_ptr = leak_slot()\n\tv : std.u64 = std.pointers.load(p)\n\t_ : _ = std.return(v)\n}\n"
@@ -4679,10 +5336,10 @@ version(unittest) {
 		~ "u64_ptr : type = compiler.pointer(std.u64)\n"
 		~ "c128 : std.pointer_sized = 128\n"
 		~ "c256 : std.pointer_sized = 256\n"
-		~ "g_al128 : u64_ptr = std.static.allocate_aligned(std.u64, c128)\n"
+		~ "g_al128 : u64_ptr = std.static.allocate(std.u64, c128)\n"
 		~ "probe_align : (seed: std.u64) -> std.u64 = {\n"
 		~ "\ts1 : s64_ptr = std.stack.allocate(S64)\n"
-		~ "\ts2 : u64_ptr = std.stack.allocate_aligned(std.u64, c256)\n"
+		~ "\ts2 : u64_ptr = std.stack.allocate(std.u64, c256)\n"
 		~ "\t_ : std.u64 = std.pointers.store(s2, seed)\n"
 		~ "\tv : std.u64 = std.pointers.load(s2)\n"
 		~ "\tg : u64_ptr = std.comptime_to_runtime(g_al128)\n"
@@ -4718,7 +5375,7 @@ version (linux)
 	openFixture(fixture,
 		"void_ptr : type = compiler.pointer(std.u8)\n"
 		~ "file_slot : type = compiler.pointer(void_ptr)\n"
-		~ "libc_path : std.c_string = \"libc.so.6\"\n"
+		~ "libc_path : std.null_terminated_string = \"libc.so.6\"\n"
 		~ "libc : std.library = std.load_library(libc_path)\n"
 		~ "stdout : file_slot\n"
 		~ "_ : file_slot = std.functions.load_from_library(libc, stdout)\n"
@@ -4817,7 +5474,7 @@ version (linux)
 		~ "\t_ : std.u64 = std.pointers.store(i_c, z)\n\t_ : std.u64 = std.pointers.store(acc_c, z)\n"
 		~ "\tcond : block = {\n\t\ti : std.u64 = std.pointers.load(i_c)\n\t\tgo : std.u1 = std.integer.is_less(i, count)\n\t\t_ : _ = std.block_result(go)\n\t}\n"
 		~ "\tbody : block = {\n"
-		~ "\t\tv1 : std.u64 = std.variadic.arg(ap, std.u64)\n\t\tv2 : std.u64 = std.variadic.arg(ap2, std.u64)\n"
+		~ "\t\tv1 : std.u64 = std.variadic.arg(ap)\n\t\tv2 : std.u64 = std.variadic.arg(ap2)\n"
 		~ "\t\tacc : std.u64 = std.pointers.load(acc_c)\n\t\ta1 : std.u64 = std.integer.add(acc, v1)\n\t\ta2 : std.u64 = std.integer.add(a1, v2)\n"
 		~ "\t\t_ : std.u64 = std.pointers.store(acc_c, a2)\n"
 		~ "\t\ti : std.u64 = std.pointers.load(i_c)\n\t\tni : std.u64 = std.integer.add(i, o)\n\t\t_ : std.u64 = std.pointers.store(i_c, ni)\n"
@@ -4831,13 +5488,13 @@ version (linux)
 		~ "mix_var : mix_t = {\n"
 		~ "\tap : va_ptr = std.stack.allocate(std.variadic.list)\n"
 		~ "\t_ : void = std.variadic.start(ap)\n"
-		~ "\tfv : std.f32 = std.variadic.arg(ap, std.f32)\n"
+		~ "\tfv : std.f32 = std.variadic.arg(ap)\n"
 		~ "\tfv64 : std.f64 = std.numbers.float_convert(fv)\n"
 		~ "\tf_int : std.u64 = std.numbers.float_convert(fv64)\n"
-		~ "\tbv : std.i8 = std.variadic.arg(ap, std.i8)\n"
+		~ "\tbv : std.i8 = std.variadic.arg(ap)\n"
 		~ "\tb64 : std.i64 = std.numbers.widen(bv)\n"
 		~ "\tbu : std.u64 = std.reinterpret_bits(b64)\n"
-		~ "\tpv : Pair = std.variadic.arg(ap, Pair)\n"
+		~ "\tpv : Pair = std.variadic.arg(ap)\n"
 		~ "\tps : Pair_ptr = std.stack.allocate(Pair)\n"
 		~ "\t_ : Pair = std.pointers.store(ps, pv)\n"
 		~ "\tps_raw : u64_ptr = std.reinterpret_bits(ps)\n"
@@ -4891,22 +5548,22 @@ version (linux)
 	Fixture fixture;
 	openFixture(fixture,
 		"va_ptr : type = compiler.pointer(std.variadic.list)\n"
-		~ "u128_ptr : type = compiler.pointer(std.numbers.u128)\n"
-		~ "f80_ptr : type = compiler.pointer(std.numbers.f80)\n"
-		~ "wide_add_fn : (a: std.numbers.u128, b: std.numbers.u128) -> std.numbers.u128 = {\n"
-		~ "\ts : std.numbers.u128 = std.integer.add(a, b)\n"
+		~ "u128_ptr : type = compiler.pointer(std.u128)\n"
+		~ "f80_ptr : type = compiler.pointer(std.f80)\n"
+		~ "wide_add_fn : (a: std.u128, b: std.u128) -> std.u128 = {\n"
+		~ "\ts : std.u128 = std.integer.add(a, b)\n"
 		~ "\t_ : _ = std.return(s)\n}\n"
-		~ "f80_fma_fn : (a: std.numbers.f80, b: std.numbers.f80, c: std.numbers.f80) -> std.numbers.f80 = {\n"
-		~ "\tp : std.numbers.f80 = std.float.multiply(a, b)\n"
-		~ "\ts : std.numbers.f80 = std.float.add(p, c)\n"
+		~ "f80_fma_fn : (a: std.f80, b: std.f80, c: std.f80) -> std.f80 = {\n"
+		~ "\tp : std.f80 = std.float.multiply(a, b)\n"
+		~ "\ts : std.f80 = std.float.add(p, c)\n"
 		~ "\t_ : _ = std.return(s)\n}\n"
 		~ "wide_var_t : type = (tag: std.u64, rest: pack) -> std.u64\n"
 		~ "_ : type = compiler.runtime_variadic(wide_var_t)\n"
 		~ "wide_var : wide_var_t = {\n"
 		~ "\tap : va_ptr = std.stack.allocate(std.variadic.list)\n"
 		~ "\t_ : void = std.variadic.start(ap)\n"
-		~ "\tu : std.numbers.u128 = std.variadic.arg(ap, std.numbers.u128)\n"
-		~ "\tf : std.numbers.f80 = std.variadic.arg(ap, std.numbers.f80)\n"
+		~ "\tu : std.u128 = std.variadic.arg(ap)\n"
+		~ "\tf : std.f80 = std.variadic.arg(ap)\n"
 		~ "\t_ : void = std.variadic.end(ap)\n"
 		~ "\tlo : std.u64 = std.numbers.truncate(u)\n"
 		~ "\tfi : std.u64 = std.numbers.float_convert(f)\n"
@@ -4914,26 +5571,26 @@ version (linux)
 		~ "\ts1 : std.u64 = std.integer.add(s0, fi)\n"
 		~ "\t_ : _ = std.return(s1)\n}\n"
 		~ "probe_wide : () -> std.u64 = {\n"
-		~ "\tbig_a : std.numbers.u128 = 0x10000000000000005\n"
-		~ "\tbig_b : std.numbers.u128 = 0x20000000000000007\n"
-		~ "\tra : std.numbers.u128 = std.comptime_to_runtime(big_a)\n"
-		~ "\trb : std.numbers.u128 = std.comptime_to_runtime(big_b)\n"
-		~ "\tsum : std.numbers.u128 = wide_add_fn(ra, rb)\n"
-		~ "\tdiv_c : std.numbers.u128 = 0x10000000000000000\n"
-		~ "\trdiv : std.numbers.u128 = std.comptime_to_runtime(div_c)\n"
-		~ "\thi : std.numbers.u128 = std.integer.divide(sum, rdiv)\n"
+		~ "\tbig_a : std.u128 = 0x10000000000000005\n"
+		~ "\tbig_b : std.u128 = 0x20000000000000007\n"
+		~ "\tra : std.u128 = std.comptime_to_runtime(big_a)\n"
+		~ "\trb : std.u128 = std.comptime_to_runtime(big_b)\n"
+		~ "\tsum : std.u128 = wide_add_fn(ra, rb)\n"
+		~ "\tdiv_c : std.u128 = 0x10000000000000000\n"
+		~ "\trdiv : std.u128 = std.comptime_to_runtime(div_c)\n"
+		~ "\thi : std.u128 = std.integer.divide(sum, rdiv)\n"
 		~ "\thi64 : std.u64 = std.numbers.truncate(hi)\n"
 		~ "\tlo64 : std.u64 = std.numbers.truncate(sum)\n"
-		~ "\tone_c : std.numbers.f80 = 1.0\n"
-		~ "\teps_c : std.numbers.f80 = 1.0e-18\n"
-		~ "\tone_r : std.numbers.f80 = std.comptime_to_runtime(one_c)\n"
-		~ "\teps_r : std.numbers.f80 = std.comptime_to_runtime(eps_c)\n"
-		~ "\tf80_sum : std.numbers.f80 = f80_fma_fn(one_r, one_r, eps_r)\n"
+		~ "\tone_c : std.f80 = 1.0\n"
+		~ "\teps_c : std.f80 = 1.0e-18\n"
+		~ "\tone_r : std.f80 = std.comptime_to_runtime(one_c)\n"
+		~ "\teps_r : std.f80 = std.comptime_to_runtime(eps_c)\n"
+		~ "\tf80_sum : std.f80 = f80_fma_fn(one_r, one_r, eps_r)\n"
 		~ "\tprec_ok : std.u1 = std.float.is_greater(f80_sum, one_r)\n"
 		~ "\tprec_u64 : std.u64 = std.numbers.widen(prec_ok)\n"
-		~ "\tnine_c : std.numbers.f80 = 9.0\n"
-		~ "\tnine_r : std.numbers.f80 = std.comptime_to_runtime(nine_c)\n"
-		~ "\tsq : std.numbers.f80 = std.square_root(nine_r)\n"
+		~ "\tnine_c : std.f80 = 9.0\n"
+		~ "\tnine_r : std.f80 = std.comptime_to_runtime(nine_c)\n"
+		~ "\tsq : std.f80 = std.square_root(nine_r)\n"
 		~ "\tctag : std.u64 = 100\n"
 		~ "\trtag : std.u64 = std.comptime_to_runtime(ctag)\n"
 		~ "\tvsum : std.u64 = wide_var(rtag, sum, sq)\n"

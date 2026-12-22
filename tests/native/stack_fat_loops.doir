@@ -1,0 +1,467 @@
+// backends: backends.linux_elf.doir
+// End-to-end comptime + runtime test for Slice 4A:
+// - `std.stack.push` / `std.stack.restore` dynamic alignment (64B), ABI-aligned calls while pushed, nested LIFO restore (`MEM-Stack`)
+// - `std.fat_pointers` heap + custom allocator + stack fat pointers + resize + trailing NUL byte C-string interop
+// - `std.collect_while` / `std.collect_for` (growth > 4, 0-iter, early `std.jump_to` defer cleanup, OOM fail-fast via allocator)
+// - pure `std.for` into comptime-counted `array(T, n)` (`B-Loop`)
+
+u64_ptr : type = std.types.pointer(std.u64)
+ps_ptr : type = std.types.pointer(std.pointer_sized)
+arr_len_c : std.pointer_sized = 4
+u64_arr4 : type = std.types.array(std.u64, arr_len_c)
+u64_arr4_ptr : type = std.types.pointer(u64_arr4)
+
+// --- 1. Dynamic stack push / restore + nested ABI call ---
+
+// Called while caller has an active dynamic `std.stack.push`: exercises SSE / 16-byte stack alignment + frame preservation.
+helper_sum_floats : (a: std.f64, b: std.f64, x: std.u64) -> std.u64 = {
+	s : std.f64 = std.float.add(a, b)
+	si : std.u64 = std.numbers.float_convert(s)
+	out : std.u64 = std.integer.add(si, x)
+	_ : _ = std.return(out)
+}
+
+test_stack_push_restore : (bias: std.u64) -> std.u64 = {
+	c24 : std.pointer_sized = 24
+	c64 : std.pointer_sized = 64
+	c32 : std.pointer_sized = 32
+	c128 : std.pointer_sized = 128
+	c63 : std.pointer_sized = 63
+	c127 : std.pointer_sized = 127
+	c0 : std.pointer_sized = 0
+	c11 : std.u64 = 11
+	c29 : std.u64 = 29
+	fa_c : std.f64 = 12.0
+	fb_c : std.f64 = 8.0
+	sz1 : std.pointer_sized = std.comptime_to_runtime_if_needed(c24)
+	al1 : std.pointer_sized = std.comptime_to_runtime_if_needed(c64)
+	sz2 : std.pointer_sized = std.comptime_to_runtime_if_needed(c32)
+	al2 : std.pointer_sized = std.comptime_to_runtime_if_needed(c128)
+	m63 : std.pointer_sized = std.comptime_to_runtime_if_needed(c63)
+	m127 : std.pointer_sized = std.comptime_to_runtime_if_needed(c127)
+	zero : std.pointer_sized = std.comptime_to_runtime_if_needed(c0)
+	v11 : std.u64 = std.comptime_to_runtime_if_needed(c11)
+	v29 : std.u64 = std.comptime_to_runtime_if_needed(c29)
+	fa : std.f64 = std.comptime_to_runtime_if_needed(fa_c)
+	fb : std.f64 = std.comptime_to_runtime_if_needed(fb_c)
+
+	p1 : std.byte_pointer = std.stack.push(sz1, al1)
+	p1_u64 : u64_ptr = std.reinterpret_bits(p1)
+	_ : std.u64 = std.pointers.store(p1_u64, v11)
+
+	p2 : std.byte_pointer = std.stack.push(sz2, al2)
+	p2_u64 : u64_ptr = std.reinterpret_bits(p2)
+	_ : std.u64 = std.pointers.store(p2_u64, v29)
+
+	// Verify 64B and 128B alignments (runtime pointers; comptime pointers are abstract handles so check at runtime).
+	is_ct : std.u1 = std.is_comptime_evaluation()
+	ct_ok : block = {
+		t_c : std.u1 = 1
+		_ : _ = std.block_result(t_c)
+	}
+	rt_check : block = {
+		a1 : std.pointer_sized = std.reinterpret_bits(p1)
+		a2 : std.pointer_sized = std.reinterpret_bits(p2)
+		r1 : std.pointer_sized = std.bitwise_and(a1, m63)
+		r2 : std.pointer_sized = std.bitwise_and(a2, m127)
+		ok1 : std.u1 = std.integer.is_equal(r1, zero)
+		ok2 : std.u1 = std.integer.is_equal(r2, zero)
+		both : std.u1 = std.logical_and(ok1, ok2)
+		_ : _ = std.block_result(both)
+	}
+	aligned : std.u1 = std.if(is_ct, ct_ok, rt_check)
+
+	// Call a function while both dynamic pushes are live.
+	called : std.u64 = helper_sum_floats(fa, fb, v11)
+	r_p2 : std.u64 = std.pointers.load(p2_u64)
+	_ : void = std.stack.restore(p2)
+	r_p1 : std.u64 = std.pointers.load(p1_u64)
+	_ : void = std.stack.restore(p1)
+
+	s1 : std.u64 = std.integer.add(called, r_p2)
+	s2a : std.u64 = std.integer.add(s1, r_p1)
+	s2 : std.u64 = std.integer.add(s2a, bias)
+	ok_blk : block = { _ : _ = std.block_result(s2) ; }
+	bad_blk : block = {
+		z64_c : std.u64 = 0
+		z64 : std.u64 = std.comptime_to_runtime_if_needed(z64_c)
+		_ : _ = std.block_result(z64)
+	}
+	// Expected: (12 + 8 + 11) + 29 + 11 = 71
+	out : std.u64 = std.if(aligned, ok_blk, bad_blk)
+	_ : _ = std.return(out)
+}
+
+// --- 2. Fat pointers (heap, resize, trailing NUL, custom allocator, stack fat pointer) ---
+
+custom_alloc_calls : ps_ptr = std.static.allocate(std.pointer_sized)
+custom_free_calls : ps_ptr = std.static.allocate(std.pointer_sized)
+
+counting_allocator : std.fat_pointers.allocator_fn_t = {
+	c0 : std.pointer_sized = 0
+	c1 : std.pointer_sized = 1
+	zero : std.pointer_sized = std.comptime_to_runtime_if_needed(c0)
+	one : std.pointer_sized = std.comptime_to_runtime_if_needed(c1)
+	alloc_p : ps_ptr = std.comptime_to_runtime_if_needed(custom_alloc_calls)
+	free_p : ps_ptr = std.comptime_to_runtime_if_needed(custom_free_calls)
+	is_free : std.u1 = std.integer.is_equal(size, zero)
+	on_free : block = {
+		cur : std.pointer_sized = std.pointers.load(free_p)
+		nxt : std.pointer_sized = std.integer.add(cur, one)
+		_ : std.pointer_sized = std.pointers.store(free_p, nxt)
+		_ : _ = std.block_result(std.nothing)
+	}
+	on_alloc : block = {
+		cur : std.pointer_sized = std.pointers.load(alloc_p)
+		nxt : std.pointer_sized = std.integer.add(cur, one)
+		_ : std.pointer_sized = std.pointers.store(alloc_p, nxt)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(is_free, on_free, on_alloc)
+	res : std.byte_pointer = std.fat_pointers.default_allocator(pointer, size, alignment)
+	_ : _ = std.return(res)
+}
+
+test_fat_pointers : (bias: std.u64) -> std.u64 = {
+	c0 : std.pointer_sized = 0
+	c1 : std.pointer_sized = 1
+	c2 : std.pointer_sized = 2
+	c3 : std.pointer_sized = 3
+	c4 : std.pointer_sized = 4
+	c6 : std.pointer_sized = 6
+	zero : std.pointer_sized = std.comptime_to_runtime_if_needed(c0)
+	one : std.pointer_sized = std.comptime_to_runtime_if_needed(c1)
+	two : std.pointer_sized = std.comptime_to_runtime_if_needed(c2)
+	three : std.pointer_sized = std.comptime_to_runtime_if_needed(c3)
+	four : std.pointer_sized = std.comptime_to_runtime_if_needed(c4)
+	six : std.pointer_sized = std.comptime_to_runtime_if_needed(c6)
+
+	// Heap allocate + resize + size/valid/kind
+	buf : u64_ptr = std.fat_pointers.allocate(three)
+	v_ok : std.u1 = std.fat_pointers.valid(buf)
+	n1 : std.pointer_sized = std.fat_pointers.size(buf)
+	k1 : std.pointer_sized = std.fat_pointers.kind(buf)
+	heap_tag : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.pointer_type.heap)
+	k1_ok : std.u1 = std.integer.is_equal(k1, heap_tag)
+	c10 : std.u64 = 10
+	c20 : std.u64 = 20
+	c30 : std.u64 = 30
+	c40 : std.u64 = 40
+	v10 : std.u64 = std.comptime_to_runtime_if_needed(c10)
+	v20 : std.u64 = std.comptime_to_runtime_if_needed(c20)
+	v30 : std.u64 = std.comptime_to_runtime_if_needed(c30)
+	v40 : std.u64 = std.comptime_to_runtime_if_needed(c40)
+	e0 : u64_ptr = std.pointers.element_pointer(buf, zero)
+	e1 : u64_ptr = std.pointers.element_pointer(buf, one)
+	e2 : u64_ptr = std.pointers.element_pointer(buf, two)
+	_ : std.u64 = std.pointers.store(e0, v10)
+	_ : std.u64 = std.pointers.store(e1, v20)
+	_ : std.u64 = std.pointers.store(e2, v30)
+
+	buf2 : u64_ptr = std.fat_pointers.resize(buf, six)
+	n2 : std.pointer_sized = std.fat_pointers.size(buf2)
+	g0 : u64_ptr = std.pointers.element_pointer(buf2, zero)
+	g2 : u64_ptr = std.pointers.element_pointer(buf2, two)
+	g5 : u64_ptr = std.pointers.element_pointer(buf2, four)
+	_ : std.u64 = std.pointers.store(g5, v40)
+	lv0 : std.u64 = std.pointers.load(g0)
+	lv2 : std.u64 = std.pointers.load(g2)
+	lv5 : std.u64 = std.pointers.load(g5)
+	_ : void = std.fat_pointers.free(buf2)
+
+	// Trailing NUL byte for null_terminated_string interop
+	sbuf : std.byte_pointer = std.fat_pointers.allocate(two)
+	ch_a_c : std.u8 = 65
+	ch_b_c : std.u8 = 66
+	ch_0_c : std.u8 = 0
+	ch_a : std.u8 = std.comptime_to_runtime_if_needed(ch_a_c)
+	ch_b : std.u8 = std.comptime_to_runtime_if_needed(ch_b_c)
+	ch_0 : std.u8 = std.comptime_to_runtime_if_needed(ch_0_c)
+	sp0 : std.byte_pointer = std.pointers.element_pointer(sbuf, zero)
+	sp1 : std.byte_pointer = std.pointers.element_pointer(sbuf, one)
+	sp2 : std.byte_pointer = std.pointers.element_pointer(sbuf, two)
+	_ : std.u8 = std.pointers.store(sp0, ch_a)
+	_ : std.u8 = std.pointers.store(sp1, ch_b)
+	nul_b : std.u8 = std.pointers.load(sp2)
+	nul_ok : std.u1 = std.integer.is_equal(nul_b, ch_0)
+	_ : void = std.fat_pointers.free(sbuf)
+
+	// Stack fat pointer (allocate_on_stack + kind == stack + free is no-op + restore_stack)
+	stk : u64_ptr = std.fat_pointers.allocate_on_stack(three)
+	sk : std.pointer_sized = std.fat_pointers.kind(stk)
+	stk_tag : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.pointer_type.stack)
+	sk_ok : std.u1 = std.integer.is_equal(sk, stk_tag)
+	sn : std.pointer_sized = std.fat_pointers.size(stk)
+	_ : void = std.fat_pointers.free(stk)
+	_ : void = std.fat_pointers.restore_stack(stk)
+
+	// Null pointer safety
+	null_c : u64_ptr = std.pointers.null()
+	null_p : u64_ptr = std.comptime_to_runtime_if_needed(null_c)
+	null_sz : std.pointer_sized = std.fat_pointers.size(null_p)
+	null_v : std.u1 = std.fat_pointers.valid(null_p)
+	not_null_v : std.u1 = std.logical_not(null_v)
+	_ : void = std.fat_pointers.free(null_p)
+
+	ok_a : std.u1 = std.logical_and(v_ok, k1_ok)
+	ok_b : std.u1 = std.logical_and(nul_ok, sk_ok)
+	ok_c : std.u1 = std.logical_and(ok_a, ok_b)
+	ok_all : std.u1 = std.logical_and(ok_c, not_null_v)
+
+	n1_64 : std.u64 = std.numbers.widen(n1)
+	n2_64 : std.u64 = std.numbers.widen(n2)
+	sn_64 : std.u64 = std.numbers.widen(sn)
+	ns_64 : std.u64 = std.numbers.widen(null_sz)
+	t1 : std.u64 = std.integer.add(lv0, lv2)
+	t2 : std.u64 = std.integer.add(t1, lv5)
+	t3 : std.u64 = std.integer.add(t2, n1_64)
+	t4 : std.u64 = std.integer.add(t3, n2_64)
+	t5 : std.u64 = std.integer.add(t4, sn_64)
+	t6 : std.u64 = std.integer.add(t5, ns_64)
+	total : std.u64 = std.integer.add(t6, bias)
+	// Expected: 10 + 30 + 40 + 3 + 6 + 3 + 0 = 92
+	good_b : block = { _ : _ = std.block_result(total) ; }
+	bad_b : block = {
+		z64_c : std.u64 = 0
+		z64 : std.u64 = std.comptime_to_runtime_if_needed(z64_c)
+		_ : _ = std.block_result(z64)
+	}
+	out : std.u64 = std.if(ok_all, good_b, bad_b)
+	_ : _ = std.return(out)
+}
+
+test_custom_allocator : (bias: std.u64) -> std.u64 = {
+	c0 : std.pointer_sized = 0
+	c2 : std.pointer_sized = 2
+	c5 : std.pointer_sized = 5
+	zero : std.pointer_sized = std.comptime_to_runtime_if_needed(c0)
+	two : std.pointer_sized = std.comptime_to_runtime_if_needed(c2)
+	five : std.pointer_sized = std.comptime_to_runtime_if_needed(c5)
+	alloc_p : ps_ptr = std.comptime_to_runtime_if_needed(custom_alloc_calls)
+	free_p : ps_ptr = std.comptime_to_runtime_if_needed(custom_free_calls)
+	_ : std.pointer_sized = std.pointers.store(alloc_p, zero)
+	_ : std.pointer_sized = std.pointers.store(free_p, zero)
+	fn_ct : std.fat_pointers.allocator_fn = std.functions.address(counting_allocator)
+	alloc : std.fat_pointers.allocator_fn = std.comptime_to_runtime_if_needed(fn_ct)
+	p : u64_ptr = std.fat_pointers.allocate_with(two, alloc)
+	p2 : u64_ptr = std.fat_pointers.resize_with(p, five, alloc)
+	sz : std.pointer_sized = std.fat_pointers.size(p2)
+	_ : void = std.fat_pointers.free_with(p2, alloc)
+	ac : std.pointer_sized = std.pointers.load(alloc_p)
+	fc : std.pointer_sized = std.pointers.load(free_p)
+	// Expected: sz=5, ac=2 (alloc + resize), fc=1 => 5 * 100 + 2 * 10 + 1 = 521
+	c100 : std.u64 = 100
+	c10 : std.u64 = 10
+	h : std.u64 = std.comptime_to_runtime_if_needed(c100)
+	t : std.u64 = std.comptime_to_runtime_if_needed(c10)
+	sz64 : std.u64 = std.numbers.widen(sz)
+	ac64 : std.u64 = std.numbers.widen(ac)
+	fc64 : std.u64 = std.numbers.widen(fc)
+	p_a : std.u64 = std.integer.multiply(sz64, h)
+	p_b : std.u64 = std.integer.multiply(ac64, t)
+	s1 : std.u64 = std.integer.add(p_a, p_b)
+	s2 : std.u64 = std.integer.add(s1, fc64)
+	out : std.u64 = std.integer.add(s2, bias)
+	_ : _ = std.return(out)
+}
+
+// --- 3. Explicit collect_for / collect_while + early jump_to + comptime array std.for ---
+
+test_collect_loops : (bias: std.u64) -> std.u64 = {
+	c0 : std.u64 = 0
+	c1 : std.u64 = 1
+	c10 : std.u64 = 10
+	zero : std.u64 = std.comptime_to_runtime_if_needed(c0)
+	one : std.u64 = std.comptime_to_runtime_if_needed(c1)
+	ten : std.u64 = std.comptime_to_runtime_if_needed(c10)
+	idx : u64_ptr = std.stack.allocate(std.u64)
+
+	// collect_for producing 10 elements (exercises growth 4 -> 8 -> 16): 0 + 1 + ... + 9 = 45, size = 10
+	init_b : block = {
+		_ : std.u64 = std.pointers.store(idx, zero)
+		_ : _ = std.block_result(std.nothing)
+	}
+	cond_b : block = {
+		cur : std.u64 = std.pointers.load(idx)
+		ok : std.u1 = std.integer.is_less(cur, ten)
+		_ : _ = std.block_result(ok)
+	}
+	step_b : block = {
+		cur : std.u64 = std.pointers.load(idx)
+		nxt : std.u64 = std.integer.add(cur, one)
+		_ : std.u64 = std.pointers.store(idx, nxt)
+		_ : _ = std.block_result(std.nothing)
+	}
+	body_b : block = {
+		cur : std.u64 = std.pointers.load(idx)
+		_ : _ = std.block_result(cur)
+	}
+	items : u64_ptr = std.collect_for(init_b, cond_b, step_b, body_b)
+	count : std.pointer_sized = std.fat_pointers.size(items)
+
+	sum_cell : u64_ptr = std.stack.allocate(std.u64)
+	_ : std.u64 = std.pointers.store(sum_cell, zero)
+	k_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+	ps0_c : std.pointer_sized = 0
+	ps1_c : std.pointer_sized = 1
+	ps0 : std.pointer_sized = std.comptime_to_runtime_if_needed(ps0_c)
+	ps1 : std.pointer_sized = std.comptime_to_runtime_if_needed(ps1_c)
+	_ : std.pointer_sized = std.pointers.store(k_cell, ps0)
+	s_cond : block = {
+		k : std.pointer_sized = std.pointers.load(k_cell)
+		ok : std.u1 = std.integer.is_less(k, count)
+		_ : _ = std.block_result(ok)
+	}
+	s_body : block = {
+		k : std.pointer_sized = std.pointers.load(k_cell)
+		ep : u64_ptr = std.pointers.element_pointer(items, k)
+		v : std.u64 = std.pointers.load(ep)
+		acc : std.u64 = std.pointers.load(sum_cell)
+		nacc : std.u64 = std.integer.add(acc, v)
+		_ : std.u64 = std.pointers.store(sum_cell, nacc)
+		nk : std.pointer_sized = std.integer.add(k, ps1)
+		_ : std.pointer_sized = std.pointers.store(k_cell, nk)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(s_cond, s_body)
+	_ : void = std.fat_pointers.free(items)
+	sum_10 : std.u64 = std.pointers.load(sum_cell)
+
+	// 0-iteration collect_while
+	never_b : block = {
+		f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+		_ : _ = std.block_result(f_rt)
+	}
+	empty_res : u64_ptr = std.collect_while(never_b, body_b)
+	empty_sz : std.pointer_sized = std.fat_pointers.size(empty_res)
+	_ : void = std.fat_pointers.free(empty_res)
+
+	// Early jump_to leaving collect_while: must unwind collect_while's disarmable defer cleanly!
+	_ : std.u64 = std.pointers.store(idx, zero)
+	c3 : std.u64 = 3
+	three : std.u64 = std.comptime_to_runtime_if_needed(c3)
+	jump_body : block = {
+		cur : std.u64 = std.pointers.load(idx)
+		hit : std.u1 = std.integer.is_equal(cur, three)
+		leave : block = { _ : void = std.jump_to(escaped) ; }
+		keep : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(hit, leave, keep)
+		nxt : std.u64 = std.integer.add(cur, one)
+		_ : std.u64 = std.pointers.store(idx, nxt)
+		_ : _ = std.block_result(cur)
+	}
+	_ : u64_ptr = std.collect_while(cond_b, jump_body)
+	escaped : std.label = std.place_label()
+	after_jump : std.u64 = std.pointers.load(idx)
+
+	// Pure std.for into comptime-counted array(u64, 4): [10, 11, 12, 13] -> sum = 46
+	c4 : std.u64 = 4
+	four_u64 : std.u64 = std.comptime_to_runtime_if_needed(c4)
+	a_idx : u64_ptr = std.stack.allocate(std.u64)
+	a_init : block = {
+		_ : std.u64 = std.pointers.store(a_idx, zero)
+		_ : _ = std.block_result(std.nothing)
+	}
+	a_cond : block = {
+		cur : std.u64 = std.pointers.load(a_idx)
+		ok : std.u1 = std.integer.is_less(cur, four_u64)
+		_ : _ = std.block_result(ok)
+	}
+	a_step : block = {
+		cur : std.u64 = std.pointers.load(a_idx)
+		nxt : std.u64 = std.integer.add(cur, one)
+		_ : std.u64 = std.pointers.store(a_idx, nxt)
+		_ : _ = std.block_result(std.nothing)
+	}
+	a_body : block = {
+		cur : std.u64 = std.pointers.load(a_idx)
+		v : std.u64 = std.integer.add(cur, ten)
+		_ : _ = std.block_result(v)
+	}
+	arr_val : u64_arr4 = std.for(a_init, a_cond, a_step, a_body)
+	arr_slot : u64_arr4_ptr = std.stack.allocate(u64_arr4)
+	_ : u64_arr4 = std.pointers.store(arr_slot, arr_val)
+	arr_base : u64_ptr = std.reinterpret_bits(arr_slot)
+	ae0 : u64_ptr = std.pointers.element_pointer(arr_base, ps0)
+	ae3_c : std.pointer_sized = 3
+	ae3_i : std.pointer_sized = std.comptime_to_runtime_if_needed(ae3_c)
+	ae3 : u64_ptr = std.pointers.element_pointer(arr_base, ae3_i)
+	av0 : std.u64 = std.pointers.load(ae0)
+	av3 : std.u64 = std.pointers.load(ae3)
+
+	// Expected: sum_10(45) + count(10) + empty_sz(0) + after_jump(3) + av0(10) + av3(13) = 81
+	cnt64 : std.u64 = std.numbers.widen(count)
+	esz64 : std.u64 = std.numbers.widen(empty_sz)
+	r1 : std.u64 = std.integer.add(sum_10, cnt64)
+	r2 : std.u64 = std.integer.add(r1, esz64)
+	r3 : std.u64 = std.integer.add(r2, after_jump)
+	r4 : std.u64 = std.integer.add(r3, av0)
+	r5 : std.u64 = std.integer.add(r4, av3)
+	out : std.u64 = std.integer.add(r5, bias)
+	_ : _ = std.return(out)
+}
+
+// --- Comptime verification of stack.push/restore, fat_pointers, collect_for, array std.for ---
+
+z0_c : std.u64 = 0
+ct_r1 : std.u64 = test_stack_push_restore(z0_c)
+ct_r2 : std.u64 = test_fat_pointers(z0_c)
+ct_r3 : std.u64 = test_collect_loops(z0_c)
+e1_c : std.u64 = 71
+e2_c : std.u64 = 92
+e3_c : std.u64 = 81
+e4_c : std.u64 = 521
+ct_ok1 : std.u1 = std.integer.is_equal(ct_r1, e1_c)
+ct_ok2 : std.u1 = std.integer.is_equal(ct_r2, e2_c)
+ct_ok3 : std.u1 = std.integer.is_equal(ct_r3, e3_c)
+ct_m1 : std.null_terminated_string = "comptime stack.push/restore mismatch"
+ct_m2 : std.null_terminated_string = "comptime fat_pointers mismatch"
+ct_m3 : std.null_terminated_string = "comptime collect_for/array loop mismatch"
+_ : void = std.diagnostics.assert(ct_ok1, ct_m1)
+_ : void = std.diagnostics.assert(ct_ok2, ct_m2)
+_ : void = std.diagnostics.assert(ct_ok3, ct_m3)
+
+// --- Runtime execution ---
+
+rt_zero : std.u64 = std.comptime_to_runtime(z0_c)
+rt_r1 : std.u64 = test_stack_push_restore(rt_zero)
+rt_r2 : std.u64 = test_fat_pointers(rt_zero)
+rt_r3 : std.u64 = test_collect_loops(rt_zero)
+rt_r4 : std.u64 = test_custom_allocator(rt_zero)
+e1 : std.u64 = std.comptime_to_runtime(e1_c)
+e2 : std.u64 = std.comptime_to_runtime(e2_c)
+e3 : std.u64 = std.comptime_to_runtime(e3_c)
+e4 : std.u64 = std.comptime_to_runtime(e4_c)
+ok1 : std.u1 = std.integer.is_equal(rt_r1, e1)
+ok2 : std.u1 = std.integer.is_equal(rt_r2, e2)
+ok3 : std.u1 = std.integer.is_equal(rt_r3, e3)
+ok4 : std.u1 = std.integer.is_equal(rt_r4, e4)
+a1 : std.u1 = std.logical_and(ok1, ok2)
+a2 : std.u1 = std.logical_and(ok3, ok4)
+all_ok : std.u1 = std.logical_and(a1, a2)
+
+ok_lit : std.byte_pointer = "stack_fat_loops ok\n"
+ok_static : std.byte_pointer = std.static.allocate_read_only(ok_lit)
+bad_lit : std.byte_pointer = "stack_fat_loops FAIL\n"
+bad_static : std.byte_pointer = std.static.allocate_read_only(bad_lit)
+ok_len_c : std.pointer_sized = 19
+bad_len_c : std.pointer_sized = 21
+stdout : std.pointer_difference = std.os.files.standard_output()
+pass_blk : block = {
+	msg : std.byte_pointer = std.comptime_to_runtime(ok_static)
+	len : std.pointer_sized = std.comptime_to_runtime(ok_len_c)
+	_ : std.pointer_difference = std.os.files.write(stdout, msg, len)
+	c0 : std.u8 = 0
+	code0 : std.u8 = std.comptime_to_runtime(c0)
+	_ : _ = std.block_result(code0)
+}
+fail_blk : block = {
+	msg : std.byte_pointer = std.comptime_to_runtime(bad_static)
+	len : std.pointer_sized = std.comptime_to_runtime(bad_len_c)
+	_ : std.pointer_difference = std.os.files.write(stdout, msg, len)
+	c1 : std.u8 = 1
+	code1 : std.u8 = std.comptime_to_runtime(c1)
+	_ : _ = std.block_result(code1)
+}
+exit_code : std.u8 = std.if(all_ok, pass_blk, fail_blk)
+_ : void = std.os.process.exit(exit_code)

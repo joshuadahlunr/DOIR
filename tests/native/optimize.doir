@@ -2,64 +2,64 @@
 // End-to-end native x86-64 test for pure-DOIR `std/optimize.doir` via per-block `OPT-Block` (`optimize.basic`).
 // Verifies constant folding, copy propagation, dead-code elimination, and constant control-flow simplification preserve runtime results.
 
-opt_path : std.c_string = "../../std/optimize.doir"
+opt_path : std.null_terminated_string = "../../std/optimize.doir"
 _ : _ = std.import(opt_path)
 
-compute_optimized : (x: std.numbers.u64) -> std.numbers.u64 = {
+compute_optimized : (x: std.u64) -> std.u64 = {
 	hot_blk : block = {
-		c10 : std.numbers.u64 = 10
-		c32 : std.numbers.u64 = 32
-		c2 : std.numbers.u64 = 2
-		r10 : std.numbers.u64 = std.comptime_to_runtime(c10)
-		r32 : std.numbers.u64 = std.comptime_to_runtime(c32)
-		r2 : std.numbers.u64 = std.comptime_to_runtime(c2)
+		c10 : std.u64 = 10
+		c32 : std.u64 = 32
+		c2 : std.u64 = 2
+		r10 : std.u64 = std.comptime_to_runtime(c10)
+		r32 : std.u64 = std.comptime_to_runtime(c32)
+		r2 : std.u64 = std.comptime_to_runtime(c2)
 		// Constant propagation chain: `(10 + 32) * 2 = 84`.
-		sum42 : std.numbers.u64 = std.integer.add(r10, r32)
-		prod84 : std.numbers.u64 = std.integer.multiply(sum42, r2)
+		sum42 : std.u64 = std.integer.add(r10, r32)
+		prod84 : std.u64 = std.integer.multiply(sum42, r2)
 		// Copy propagation chain.
-		cp1 : std.numbers.u64 = std.copy(std.numbers.u64, x)
-		cp2 : std.numbers.u64 = std.copy(std.numbers.u64, cp1)
+		cp1 : std.u64 = std.copy(x)
+		cp2 : std.u64 = std.copy(cp1)
 		// Dead pure computations eliminated by DCE.
-		c999 : std.numbers.u64 = 999
-		r999 : std.numbers.u64 = std.comptime_to_runtime(c999)
-		dead1 : std.numbers.u64 = std.integer.add(cp2, r999)
-		dead2 : std.numbers.u64 = std.integer.multiply(dead1, r2)
+		c999 : std.u64 = 999
+		r999 : std.u64 = std.comptime_to_runtime(c999)
+		dead1 : std.u64 = std.integer.add(cp2, r999)
+		dead2 : std.u64 = std.integer.multiply(dead1, r2)
 		// Constant `std.if` simplified to `std.run_block(taken_b)`.
 		cond_ok : std.u1 = std.integer.is_less(r10, r32)
 		taken_b : block = {
-			c7 : std.numbers.u64 = 7
-			r7 : std.numbers.u64 = std.comptime_to_runtime(c7)
+			c7 : std.u64 = 7
+			r7 : std.u64 = std.comptime_to_runtime(c7)
 			_ : _ = std.block_result(r7)
 		}
 		dead_b : block = {
-			c100 : std.numbers.u64 = 100
-			r100 : std.numbers.u64 = std.comptime_to_runtime(c100)
+			c100 : std.u64 = 100
+			r100 : std.u64 = std.comptime_to_runtime(c100)
 			_ : _ = std.block_result(r100)
 		}
-		branch_v : std.numbers.u64 = std.if(cond_ok, taken_b, dead_b)
+		branch_v : std.u64 = std.if(cond_ok, taken_b, dead_b)
 		// Constant untaken branch and unreferenced label removed by CFG simplification.
 		cond_no : std.u1 = std.logical_not(cond_ok)
-		_ : std.byte_pointer = std.jump_to_if(cond_no, unused_lbl)
+		_ : void = std.jump_to_if(cond_no, unused_lbl)
 		unused_lbl : std.label = std.place_label()
 		// Constant taken jump with unreachable statement pruned.
-		_ : std.byte_pointer = std.jump_to_if(cond_ok, done_lbl)
-		unreach : std.numbers.u64 = std.integer.add(cp2, r999)
+		_ : void = std.jump_to_if(cond_ok, done_lbl)
+		unreach : std.u64 = std.integer.add(cp2, r999)
 		done_lbl : std.label = std.place_label()
-		s1 : std.numbers.u64 = std.integer.add(prod84, cp2)
-		total : std.numbers.u64 = std.integer.add(s1, branch_v)
+		s1 : std.u64 = std.integer.add(prod84, cp2)
+		total : std.u64 = std.integer.add(s1, branch_v)
 		_ : _ = std.block_result(total)
 	}
 	_ : block = optimize.basic(hot_blk)
-	out : std.numbers.u64 = std.run_block(hot_blk)
+	out : std.u64 = std.run_block(hot_blk)
 	_ : _ = std.return(out)
 }
 
-in_c : std.numbers.u64 = 35
-in_v : std.numbers.u64 = std.comptime_to_runtime(in_c)
+in_c : std.u64 = 35
+in_v : std.u64 = std.comptime_to_runtime(in_c)
 // 84 + 35 + 7 = 126.
-res : std.numbers.u64 = compute_optimized(in_v)
-exp_c : std.numbers.u64 = 126
-exp_v : std.numbers.u64 = std.comptime_to_runtime(exp_c)
+res : std.u64 = compute_optimized(in_v)
+exp_c : std.u64 = 126
+exp_v : std.u64 = std.comptime_to_runtime(exp_c)
 ok : std.u1 = std.integer.is_equal(res, exp_v)
 
 ok_lit : std.byte_pointer = "optimize ok\n"

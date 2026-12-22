@@ -72,9 +72,10 @@ package(doir) bool collectOccurrencesInFile(ref doir.lsp.session.Session session
 	const wanted = doir.core.strings.text(*session.strings, targetName.value);
 	const text = doir.source.textOf(*session.engine, file);
 	immutable sameFile = !target.binaryOnly && target.file == file;
-	// The declaration's own name follows `export`, if it has one.
+	// The declaration's own name follows `export` or `internal`, if it has one.
 	immutable afterExport = sameFile && !fp.rope.equalAt(text, target.start, wanted) && fp.rope.equalAt(text, target.start, "export ");
-	immutable declared = sameFile ? (afterExport ? target.start + 7 : target.start) : size_t.max;
+	immutable afterInternal = sameFile && !afterExport && !fp.rope.equalAt(text, target.start, wanted) && fp.rope.equalAt(text, target.start, "internal ");
+	immutable declared = sameFile ? (afterExport ? target.start + 7 : (afterInternal ? target.start + 9 : target.start)) : size_t.max;
 	// A namespace's members or cross-file targets are read through dotted names from anywhere; local bindings only inside their declaring block.
 	size_t from = 0, to = fp.rope.size(text);
 	if (sameFile) {
@@ -95,7 +96,8 @@ package(doir) bool collectOccurrencesInFile(ref doir.lsp.session.Session session
 	while (cursor.at < source.length) {
 		immutable lexed = doir.core.syntax.lexer.next(cursor);
 		if (lexed.kind != doir.core.syntax.lexer.TokenKind.identifier) continue;
-		const token = doir.core.syntax.lexer.text(lexed, source);
+		immutable pathEnd = doir.lsp.store.extendPath(cursor, lexed);
+		const token = source[lexed.start .. pathEnd];
 		for (size_t start = 0; start < token.length;) {
 			immutable nextDot = fp.string.find(token, '.', start);
 			immutable end = nextDot == fp.pointer.notFound ? token.length : nextDot;

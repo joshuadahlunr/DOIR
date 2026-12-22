@@ -14,8 +14,8 @@ Verifies:
 3. Freestanding Mizu `std.os`: `OS-Comptime` `page_size()` reads the build host's page size,
    while runtime `files.open` and `threads.start` return `-std.os.errors.unsupported` and
    `heap.allocate` returns null (`OS-Unsupported`).
-4. Windows x86-64 PE32+ cross-compile over `os/os.windows.doir` + `abis/abi.x86_64.win64.doir`
-   + `formats/format.pe.doir` exercising `std.os`.
+4. Three-target SIMD & emulated parity across `x86_64` (SSE2), `x86_32` (software emulated),
+   and `mizu`.
 """
 
 import math
@@ -32,6 +32,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN_DOIR = ROOT / "bin" / ("doir.exe" if os.name == "nt" else "doir")
 TEST_STANDARD = ROOT / "tests" / "test_standard.doir"
+TEST_ASI = ROOT / "tests" / "test_arbitrarily_sized_integers.doir"
 
 
 def rel(target: pathlib.Path, base: pathlib.Path) -> str:
@@ -526,10 +527,10 @@ host_page_c : std.pointer_sized = host_page_size_fn()
 // Shared state passed to worker thread: `{ lock: byte_pointer, value: u32 }`.
 thread_state : type = {
 	lock : std.byte_pointer
-	value : std.numbers.u32
+	value : std.u32
 }
 thread_state_ptr : type = std.types.pointer(thread_state)
-u32_ptr : type = std.types.pointer(std.numbers.u32)
+u32_ptr : type = std.types.pointer(std.u32)
 f_lock : std.meta.entity = std.meta.entity_of(thread_state.lock)
 f_value : std.meta.entity = std.meta.entity_of(thread_state.value)
 
@@ -538,23 +539,23 @@ worker : std.os.threads.entry_t = {
 	st : thread_state_ptr = std.reinterpret_bits(argument)
 	lk : std.byte_pointer = std.pointers.load_field(st, f_lock)
 	_ : void = std.os.threads.acquire(lk)
-	c_magic : std.numbers.u32 = 0x15A5
-	magic : std.numbers.u32 = std.comptime_to_runtime(c_magic)
-	_ : std.numbers.u32 = std.pointers.store_field(st, f_value, magic)
+	c_magic : std.u32 = 0x15A5
+	magic : std.u32 = std.comptime_to_runtime(c_magic)
+	_ : std.u32 = std.pointers.store_field(st, f_value, magic)
 	_ : void = std.os.threads.release(lk)
 	_ : _ = std.return(nothing)
 }
 
-fail_if_not : (status_ptr: u32_ptr, code_c: std.numbers.u32, ok: std.u1) -> void = {
+fail_if_not : (status_ptr: u32_ptr, code_c: std.u32, ok: std.u1) -> void = {
 	nothing : void = void()
-	zero : std.numbers.u32 = 0
-	zero_r : std.numbers.u32 = std.comptime_to_runtime(zero)
-	cur : std.numbers.u32 = std.pointers.load(status_ptr)
+	zero : std.u32 = 0
+	zero_r : std.u32 = std.comptime_to_runtime(zero)
+	cur : std.u32 = std.pointers.load(status_ptr)
 	empty : std.u1 = std.is_equal(cur, zero_r)
 	bad : std.u1 = std.logical_not(ok)
 	set_it : std.u1 = std.logical_and(empty, bad)
 	do_set : block = {
-		_ : std.numbers.u32 = std.pointers.store(status_ptr, code_c)
+		_ : std.u32 = std.pointers.store(status_ptr, code_c)
 		_ : _ = std.block_result(nothing)
 	}
 	no_set : block = {
@@ -564,10 +565,10 @@ fail_if_not : (status_ptr: u32_ptr, code_c: std.numbers.u32, ok: std.u1) -> void
 	_ : _ = std.return(nothing)
 }
 
-status_cell : u32_ptr = std.stack.allocate(std.numbers.u32)
-z0 : std.numbers.u32 = 0
-z0_r : std.numbers.u32 = std.comptime_to_runtime(z0)
-_ : std.numbers.u32 = std.pointers.store(status_cell, z0_r)
+status_cell : u32_ptr = std.stack.allocate(std.u32)
+z0 : std.u32 = 0
+z0_r : std.u32 = std.comptime_to_runtime(z0)
+_ : std.u32 = std.pointers.store(status_cell, z0_r)
 
 // 1. Verify comptime `page_size()` >= 4096 and matches runtime `page_size()`.
 c_4096 : std.pointer_sized = 4096
@@ -577,8 +578,8 @@ rt_page : std.pointer_sized = std.os.memory.page_size()
 ok_p1 : std.u1 = std.is_greater_equal(host_page_r, r_4096)
 ok_p2 : std.u1 = std.is_equal(host_page_r, rt_page)
 ok_p : std.u1 = std.logical_and(ok_p1, ok_p2)
-c_1 : std.numbers.u32 = 1
-k1 : std.numbers.u32 = std.comptime_to_runtime(c_1)
+c_1 : std.u32 = 1
+k1 : std.u32 = std.comptime_to_runtime(c_1)
 _ : void = fail_if_not(status_cell, k1, ok_p)
 
 // 2. Heap allocate + reallocate + sentinel check.
@@ -591,8 +592,8 @@ r_16 : std.pointer_sized = std.comptime_to_runtime(c_16)
 buf0 : std.byte_pointer = std.os.heap.allocate(r_32, r_16)
 buf0_null : std.u1 = std.pointers.is_null(buf0)
 buf0_ok : std.u1 = std.logical_not(buf0_null)
-c_2 : std.numbers.u32 = 2
-k2 : std.numbers.u32 = std.comptime_to_runtime(c_2)
+c_2 : std.u32 = 2
+k2 : std.u32 = std.comptime_to_runtime(c_2)
 _ : void = fail_if_not(status_cell, k2, buf0_ok)
 
 c_mark : std.u8 = 90
@@ -601,8 +602,8 @@ _ : std.u8 = std.pointers.store(buf0, r_mark)
 buf1 : std.byte_pointer = std.os.heap.reallocate(buf0, r_128, r_16)
 got_mark : std.u8 = std.pointers.load(buf1)
 ok_realloc : std.u1 = std.is_equal(got_mark, r_mark)
-c_3 : std.numbers.u32 = 3
-k3 : std.numbers.u32 = std.comptime_to_runtime(c_3)
+c_3 : std.u32 = 3
+k3 : std.u32 = std.comptime_to_runtime(c_3)
 _ : void = fail_if_not(status_cell, k3, ok_realloc)
 
 // 3. Files: open, write_all, size, seek, read_all, compare bytes, close, remove.
@@ -629,33 +630,33 @@ fd : std.os.handle = std.os.files.open(file_path, fl_r, r_mode)
 z_pd : std.pointer_difference = 0
 z_pd_r : std.pointer_difference = std.comptime_to_runtime(z_pd)
 ok_open : std.u1 = std.is_greater_equal(fd, z_pd_r)
-c_4 : std.numbers.u32 = 4
-k4 : std.numbers.u32 = std.comptime_to_runtime(c_4)
+c_4 : std.u32 = 4
+k4 : std.u32 = std.comptime_to_runtime(c_4)
 _ : void = fail_if_not(status_cell, k4, ok_open)
 
 written : std.os.result = std.os.files.write_all(fd, payload, r_18)
 ok_wr : std.u1 = std.is_equal(written, r_18_pd)
-c_5 : std.numbers.u32 = 5
-k5 : std.numbers.u32 = std.comptime_to_runtime(c_5)
+c_5 : std.u32 = 5
+k5 : std.u32 = std.comptime_to_runtime(c_5)
 _ : void = fail_if_not(status_cell, k5, ok_wr)
 
 measured : std.os.result = std.os.files.size(fd)
 ok_sz : std.u1 = std.is_equal(measured, r_18_pd)
-c_6 : std.numbers.u32 = 6
-k6 : std.numbers.u32 = std.comptime_to_runtime(c_6)
+c_6 : std.u32 = 6
+k6 : std.u32 = std.comptime_to_runtime(c_6)
 _ : void = fail_if_not(status_cell, k6, ok_sz)
 
 orig_start : std.pointer_sized = std.comptime_to_runtime(std.os.files.origins.start)
 rewound : std.os.result = std.os.files.seek(fd, z_pd_r, orig_start)
 ok_sk : std.u1 = std.is_equal(rewound, z_pd_r)
-c_7 : std.numbers.u32 = 7
-k7 : std.numbers.u32 = std.comptime_to_runtime(c_7)
+c_7 : std.u32 = 7
+k7 : std.u32 = std.comptime_to_runtime(c_7)
 _ : void = fail_if_not(status_cell, k7, ok_sk)
 
 nread : std.os.result = std.os.files.read_all(fd, buf1, r_18)
 ok_rd : std.u1 = std.is_equal(nread, r_18_pd)
-c_8 : std.numbers.u32 = 8
-k8 : std.numbers.u32 = std.comptime_to_runtime(c_8)
+c_8 : std.u32 = 8
+k8 : std.u32 = std.comptime_to_runtime(c_8)
 _ : void = fail_if_not(status_cell, k8, ok_rd)
 
 // Verify byte 0 ('D' = 68) and byte 17 ('K' = 75) read back accurately.
@@ -669,20 +670,20 @@ c_K : std.u8 = 75
 ok_b0 : std.u1 = std.is_equal(b_first, std.comptime_to_runtime(c_D))
 ok_b17 : std.u1 = std.is_equal(b_last, std.comptime_to_runtime(c_K))
 ok_bytes : std.u1 = std.logical_and(ok_b0, ok_b17)
-c_9 : std.numbers.u32 = 9
-k9 : std.numbers.u32 = std.comptime_to_runtime(c_9)
+c_9 : std.u32 = 9
+k9 : std.u32 = std.comptime_to_runtime(c_9)
 _ : void = fail_if_not(status_cell, k9, ok_bytes)
 
 closed : std.os.result = std.os.files.close(fd)
 ok_cl : std.u1 = std.is_equal(closed, z_pd_r)
-c_10 : std.numbers.u32 = 10
-k10 : std.numbers.u32 = std.comptime_to_runtime(c_10)
+c_10 : std.u32 = 10
+k10 : std.u32 = std.comptime_to_runtime(c_10)
 _ : void = fail_if_not(status_cell, k10, ok_cl)
 
 removed : std.os.result = std.os.files.remove(file_path)
 ok_rm : std.u1 = std.is_equal(removed, z_pd_r)
-c_11 : std.numbers.u32 = 11
-k11 : std.numbers.u32 = std.comptime_to_runtime(c_11)
+c_11 : std.u32 = 11
+k11 : std.u32 = std.comptime_to_runtime(c_11)
 _ : void = fail_if_not(status_cell, k11, ok_rm)
 
 _ : void = std.os.heap.free(buf1)
@@ -693,33 +694,33 @@ st_ptr : thread_state_ptr = std.reinterpret_bits(st_mem)
 lk : std.byte_pointer = std.os.threads.create_lock()
 lk_null : std.u1 = std.pointers.is_null(lk)
 lk_ok : std.u1 = std.logical_not(lk_null)
-c_12 : std.numbers.u32 = 12
-k12 : std.numbers.u32 = std.comptime_to_runtime(c_12)
+c_12 : std.u32 = 12
+k12 : std.u32 = std.comptime_to_runtime(c_12)
 _ : void = fail_if_not(status_cell, k12, lk_ok)
 
 _ : std.byte_pointer = std.pointers.store_field(st_ptr, f_lock, lk)
-_ : std.numbers.u32 = std.pointers.store_field(st_ptr, f_value, z0_r)
+_ : std.u32 = std.pointers.store_field(st_ptr, f_value, z0_r)
 
 worker_fn_c : std.os.threads.entry_pointer = std.functions.address(worker)
 worker_fn : std.os.threads.entry_pointer = std.comptime_to_runtime(worker_fn_c)
 tid : std.os.handle = std.os.threads.create(worker_fn, st_mem)
 joined : std.os.result = std.os.threads.join(tid)
 ok_join : std.u1 = std.is_equal(joined, z_pd_r)
-c_13 : std.numbers.u32 = 13
-k13 : std.numbers.u32 = std.comptime_to_runtime(c_13)
+c_13 : std.u32 = 13
+k13 : std.u32 = std.comptime_to_runtime(c_13)
 _ : void = fail_if_not(status_cell, k13, ok_join)
 
 _ : void = std.os.threads.acquire(lk)
-got_val : std.numbers.u32 = std.pointers.load_field(st_ptr, f_value)
+got_val : std.u32 = std.pointers.load_field(st_ptr, f_value)
 _ : void = std.os.threads.release(lk)
 _ : void = std.os.threads.free_lock(lk)
 _ : void = std.os.heap.free(st_mem)
 
-c_exp_magic : std.numbers.u32 = 0x15A5
-exp_magic : std.numbers.u32 = std.comptime_to_runtime(c_exp_magic)
+c_exp_magic : std.u32 = 0x15A5
+exp_magic : std.u32 = std.comptime_to_runtime(c_exp_magic)
 ok_thr : std.u1 = std.is_equal(got_val, exp_magic)
-c_14 : std.numbers.u32 = 14
-k14 : std.numbers.u32 = std.comptime_to_runtime(c_14)
+c_14 : std.u32 = 14
+k14 : std.u32 = std.comptime_to_runtime(c_14)
 _ : void = fail_if_not(status_cell, k14, ok_thr)
 
 // 5. Print banner via emulated `std.os.files.print` and exit with status.
@@ -728,7 +729,7 @@ banner_st : std.byte_pointer = std.static.allocate_read_only(banner_lit)
 banner : std.byte_pointer = std.comptime_to_runtime(banner_st)
 _ : std.os.result = std.os.files.print(banner)
 
-final_st : std.numbers.u32 = std.pointers.load(status_cell)
+final_st : std.u32 = std.pointers.load(status_cell)
 exit_code : std.u8 = std.numbers.truncate(final_st)
 _ : void = std.os.process.exit(exit_code)
 """.replace(
@@ -859,69 +860,6 @@ _ : void = std.os.process.exit(z8_r)
 	print(f"std_run: os_freestanding_mizu (OS-Comptime page_size={host_page} + OS-Unsupported): ok")
 
 
-def test_os_windows_cross_compile() -> None:
-	"""Test 4: Cross-compiles `std.os` over `os/os.windows.doir` + `abi.x86_64.win64.doir` + `format.pe.doir`."""
-	with tempfile.TemporaryDirectory(prefix="doir_os_win_") as raw_tmp:
-		tmp = pathlib.Path(raw_tmp)
-		r_x86 = rel(ROOT / "architectures/architecture.x86.doir", tmp)
-		r_win64 = rel(ROOT / "abis/abi.x86_64.win64.doir", tmp)
-		r_win_os = rel(ROOT / "os/os.windows.doir", tmp)
-		r_pe = rel(ROOT / "formats/format.pe.doir", tmp)
-
-		(tmp / "backends_win.doir").write_text(f"""
-win64_pe : namespace = {{
-	arch_path : compiler.byte_pointer = "{r_x86}"
-	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
-	abi_path : compiler.byte_pointer = "{r_win64}"
-	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
-	os_path : compiler.byte_pointer = "{r_win_os}"
-	_ : compiler.pointer_sized = compiler.paste_file(os_path)
-	pe_machine : compiler.pointer_sized = 0x8664
-	pe_subsystem : compiler.pointer_sized = 3
-	output_path : compiler.byte_pointer = "os_win.exe"
-	format_path : compiler.byte_pointer = "{r_pe}"
-	_ : compiler.pointer_sized = compiler.paste_file(format_path)
-}}
-export targets : namespace = {{
-	export win64 : compiler.level = compiler.levels.make(win64_pe)
-	_ : compiler.level = compiler.levels.lower_to(win64, compiler.levels.builtin, win64_pe.machine.schedule)
-	_ : compiler.level = compiler.levels.lower_to(std.level, win64, win64_pe.machine.std_schedule)
-}}
-""")
-
-		(tmp / "os_win.doir").write_text("""// backends: backends_win.doir
-msg_lit : std.byte_pointer = "hello win64\\n"
-msg_st : std.byte_pointer = std.static.allocate_read_only(msg_lit)
-msg : std.byte_pointer = std.comptime_to_runtime(msg_st)
-_ : std.os.result = std.os.files.print(msg)
-c_16 : std.pointer_sized = 16
-r_16 : std.pointer_sized = std.comptime_to_runtime(c_16)
-p : std.byte_pointer = std.os.heap.allocate(r_16, r_16)
-_ : void = std.os.heap.free(p)
-pg : std.pointer_sized = std.os.memory.page_size()
-ok_c : std.u8 = 0
-ok_r : std.u8 = std.comptime_to_runtime(ok_c)
-_ : void = std.os.process.exit(ok_r)
-""")
-
-		built = run_doir(["os_win.doir"], tmp, timeout=120)
-		if built.returncode != 0:
-			raise AssertionError(f"Windows std.os cross-compile failed:\n{built.stderr}")
-		exe = tmp / "os_win.exe"
-		if not exe.exists() or exe.read_bytes()[:2] != b"MZ":
-			raise AssertionError("Windows cross-compile did not produce a valid MZ PE32+ image")
-		readobj = shutil.which("llvm-readobj")
-		if readobj is not None:
-			inspected = subprocess.run([readobj, "--coff-imports", str(exe)], capture_output=True, text=True, timeout=30, check=False)
-			if inspected.returncode != 0:
-				raise AssertionError(f"llvm-readobj failed on os_win.exe:\n{inspected.stderr}")
-			for sym in ("kernel32.dll", "ExitProcess", "GetStdHandle", "WriteFile", "GetSystemInfo"):
-				if sym not in inspected.stdout:
-					raise AssertionError(f"os_win.exe missing expected import `{sym}`:\n{inspected.stdout}")
-
-	print("std_run: os_windows_cross_compile (PE32+ std.os imports): ok")
-
-
 def test_simd_and_emulated_parity() -> None:
 	"""Test 5: One 3-target build verifying bit-for-bit `f16`/`bf16` and 32-bit SIMD parity across `x86_64` (SSE2), `x86_32` (software `emulated.vector` + `f16`/`bf16`), `mizu` (Mizu SIMD), and comptime."""
 	with tempfile.TemporaryDirectory(prefix="doir_simd_multi_") as raw_tmp:
@@ -999,49 +937,49 @@ export targets : namespace = {{
 		(tmp / "simd_multi.doir").write_text("""// backends: backends_simd3.doir
 %2 : std.pointer_sized = 2
 %4 : std.pointer_sized = 4
-v4u8 : type = std.types.vector(std.numbers.u8, %4)
-v2i16 : type = std.types.vector(std.numbers.i16, %2)
-v2u16 : type = std.types.vector(std.numbers.u16, %2)
-v2f16 : type = std.types.vector(std.numbers.f16, %2)
-v2bf16 : type = std.types.vector(std.numbers.bf16, %2)
+v4u8 : type = std.types.vector(std.u8, %4)
+v2i16 : type = std.types.vector(std.i16, %2)
+v2u16 : type = std.types.vector(std.u16, %2)
+v2f16 : type = std.types.vector(std.f16, %2)
+v2bf16 : type = std.types.vector(std.bf16, %2)
 
-mix32 : (h: std.numbers.u32, word: std.numbers.u32) -> std.numbers.u32 = {
-	prime_c : std.numbers.u32 = 16777619
-	prime : std.numbers.u32 = std.comptime_to_runtime(prime_c)
-	x : std.numbers.u32 = std.bitwise_xor(h, word)
-	out : std.numbers.u32 = std.integer.multiply(x, prime)
+mix32 : (h: std.u32, word: std.u32) -> std.u32 = {
+	prime_c : std.u32 = 16777619
+	prime : std.u32 = std.comptime_to_runtime(prime_c)
+	x : std.u32 = std.bitwise_xor(h, word)
+	out : std.u32 = std.integer.multiply(x, prime)
 	_ : _ = std.return(out)
 }
 
-canon_f16 : (v: std.numbers.f16) -> std.numbers.u32 = {
-	nan_c : std.numbers.u32 = 0x7E00
-	nan_u : std.numbers.u32 = std.comptime_to_runtime(nan_c)
+canon_f16 : (v: std.f16) -> std.u32 = {
+	nan_c : std.u32 = 0x7E00
+	nan_u : std.u32 = std.comptime_to_runtime(nan_c)
 	is_n : std.u1 = std.is_not_a_number(v)
 	yes_b : block = { _ : _ = std.block_result(nan_u) ; }
 	no_b : block = {
-		raw : std.numbers.u16 = std.reinterpret_bits(v)
-		w : std.numbers.u32 = std.numbers.widen(raw)
+		raw : std.u16 = std.reinterpret_bits(v)
+		w : std.u32 = std.numbers.widen(raw)
 		_ : _ = std.block_result(w)
 	}
-	out : std.numbers.u32 = std.if(is_n, yes_b, no_b)
+	out : std.u32 = std.if(is_n, yes_b, no_b)
 	_ : _ = std.return(out)
 }
 
-canon_bf16 : (v: std.numbers.bf16) -> std.numbers.u32 = {
-	nan_c : std.numbers.u32 = 0x7FC0
-	nan_u : std.numbers.u32 = std.comptime_to_runtime(nan_c)
+canon_bf16 : (v: std.bf16) -> std.u32 = {
+	nan_c : std.u32 = 0x7FC0
+	nan_u : std.u32 = std.comptime_to_runtime(nan_c)
 	is_n : std.u1 = std.is_not_a_number(v)
 	yes_b : block = { _ : _ = std.block_result(nan_u) ; }
 	no_b : block = {
-		raw : std.numbers.u16 = std.reinterpret_bits(v)
-		w : std.numbers.u32 = std.numbers.widen(raw)
+		raw : std.u16 = std.reinterpret_bits(v)
+		w : std.u32 = std.numbers.widen(raw)
 		_ : _ = std.block_result(w)
 	}
-	out : std.numbers.u32 = std.if(is_n, yes_b, no_b)
+	out : std.u32 = std.if(is_n, yes_b, no_b)
 	_ : _ = std.return(out)
 }
 
-run_simd32 : (seed: std.numbers.u32) -> std.numbers.u32 = {
+run_simd32 : (seed: std.u32) -> std.u32 = {
 	c0 : std.pointer_sized = 0
 	c1 : std.pointer_sized = 1
 	c2 : std.pointer_sized = 2
@@ -1052,44 +990,44 @@ run_simd32 : (seed: std.numbers.u32) -> std.numbers.u32 = {
 	i3 : std.pointer_sized = std.comptime_to_runtime(c3)
 
 	// 1. Scalar `f16` & `bf16` arithmetic + conversions (`standard.emulated.doir` on `x86_32`, hardware on `x86_64`/`mizu`).
-	hf_a_c : std.numbers.f16 = 1.5
-	hf_b_c : std.numbers.f16 = -2.25
-	hf_a : std.numbers.f16 = std.comptime_to_runtime(hf_a_c)
-	hf_b : std.numbers.f16 = std.comptime_to_runtime(hf_b_c)
-	hf_sum : std.numbers.f16 = std.float.add(hf_a, hf_b)
-	hf_mul : std.numbers.f16 = std.float.multiply(hf_a, hf_b)
-	hf_div : std.numbers.f16 = std.float.divide(hf_b, hf_a)
-	hf_sq_in_c : std.numbers.f16 = 2.25
-	hf_sq_in : std.numbers.f16 = std.comptime_to_runtime(hf_sq_in_c)
-	hf_sq : std.numbers.f16 = std.square_root(hf_sq_in)
-	hf_f32 : std.numbers.f32 = std.numbers.float_convert(hf_mul)
-	hf_i32 : std.numbers.i32 = std.numbers.float_convert(hf_mul)
-	hf_back : std.numbers.f16 = std.numbers.float_convert(hf_f32)
-	bf_a_c : std.numbers.bf16 = 3.5
-	bf_b_c : std.numbers.bf16 = -1.25
-	bf_a : std.numbers.bf16 = std.comptime_to_runtime(bf_a_c)
-	bf_b : std.numbers.bf16 = std.comptime_to_runtime(bf_b_c)
-	bf_sum : std.numbers.bf16 = std.float.add(bf_a, bf_b)
-	bf_mul : std.numbers.bf16 = std.float.multiply(bf_a, bf_b)
-	bf_div : std.numbers.bf16 = std.float.divide(bf_a, bf_b)
+	hf_a_c : std.f16 = 1.5
+	hf_b_c : std.f16 = -2.25
+	hf_a : std.f16 = std.comptime_to_runtime(hf_a_c)
+	hf_b : std.f16 = std.comptime_to_runtime(hf_b_c)
+	hf_sum : std.f16 = std.float.add(hf_a, hf_b)
+	hf_mul : std.f16 = std.float.multiply(hf_a, hf_b)
+	hf_div : std.f16 = std.float.divide(hf_b, hf_a)
+	hf_sq_in_c : std.f16 = 2.25
+	hf_sq_in : std.f16 = std.comptime_to_runtime(hf_sq_in_c)
+	hf_sq : std.f16 = std.square_root(hf_sq_in)
+	hf_f32 : std.f32 = std.numbers.float_convert(hf_mul)
+	hf_i32 : std.i32 = std.numbers.float_convert(hf_mul)
+	hf_back : std.f16 = std.numbers.float_convert(hf_f32)
+	bf_a_c : std.bf16 = 3.5
+	bf_b_c : std.bf16 = -1.25
+	bf_a : std.bf16 = std.comptime_to_runtime(bf_a_c)
+	bf_b : std.bf16 = std.comptime_to_runtime(bf_b_c)
+	bf_sum : std.bf16 = std.float.add(bf_a, bf_b)
+	bf_mul : std.bf16 = std.float.multiply(bf_a, bf_b)
+	bf_div : std.bf16 = std.float.divide(bf_a, bf_b)
 
 	// 2. 32-bit `vec4<u8>` shuffle, arithmetic, shift, and bitmask.
-	u10_c : std.numbers.u8 = 10
-	u20_c : std.numbers.u8 = 20
-	u30_c : std.numbers.u8 = 30
-	u40_c : std.numbers.u8 = 40
-	u3_c : std.numbers.u8 = 3
-	u9_c : std.numbers.u8 = 9
-	u0_c : std.numbers.u8 = 0
-	u1_c : std.numbers.u8 = 1
-	u10 : std.numbers.u8 = std.comptime_to_runtime(u10_c)
-	u20 : std.numbers.u8 = std.comptime_to_runtime(u20_c)
-	u30 : std.numbers.u8 = std.comptime_to_runtime(u30_c)
-	u40 : std.numbers.u8 = std.comptime_to_runtime(u40_c)
-	u3 : std.numbers.u8 = std.comptime_to_runtime(u3_c)
-	u9 : std.numbers.u8 = std.comptime_to_runtime(u9_c)
-	u0 : std.numbers.u8 = std.comptime_to_runtime(u0_c)
-	u1 : std.numbers.u8 = std.comptime_to_runtime(u1_c)
+	u10_c : std.u8 = 10
+	u20_c : std.u8 = 20
+	u30_c : std.u8 = 30
+	u40_c : std.u8 = 40
+	u3_c : std.u8 = 3
+	u9_c : std.u8 = 9
+	u0_c : std.u8 = 0
+	u1_c : std.u8 = 1
+	u10 : std.u8 = std.comptime_to_runtime(u10_c)
+	u20 : std.u8 = std.comptime_to_runtime(u20_c)
+	u30 : std.u8 = std.comptime_to_runtime(u30_c)
+	u40 : std.u8 = std.comptime_to_runtime(u40_c)
+	u3 : std.u8 = std.comptime_to_runtime(u3_c)
+	u9 : std.u8 = std.comptime_to_runtime(u9_c)
+	u0 : std.u8 = std.comptime_to_runtime(u0_c)
+	u1 : std.u8 = std.comptime_to_runtime(u1_c)
 	b0 : v4u8 = std.vector.splat(u10)
 	b1 : v4u8 = std.vector.insert_lane(b0, u20, i1)
 	b2 : v4u8 = std.vector.insert_lane(b1, u30, i2)
@@ -1099,88 +1037,88 @@ run_simd32 : (seed: std.numbers.u32) -> std.numbers.u32 = {
 	ix2 : v4u8 = std.vector.insert_lane(ix1, u9, i2)
 	ix3 : v4u8 = std.vector.insert_lane(ix2, u0, i3)
 	shuf : v4u8 = std.vector.shuffle_bytes(b3, ix3)
-	shuf_u32 : std.numbers.u32 = std.reinterpret_bits(shuf)
+	shuf_u32 : std.u32 = std.reinterpret_bits(shuf)
 	b_add : v4u8 = std.vector.add(b3, shuf)
-	b_add_u32 : std.numbers.u32 = std.reinterpret_bits(b_add)
+	b_add_u32 : std.u32 = std.reinterpret_bits(b_add)
 
 	// 3. 32-bit `vec2<i16>` signed division (including `/0 -> 0` and `MIN/-1 -> MIN`), shift, compare, bitmask, select.
-	im1_c : std.numbers.i16 = -1
-	im32768_c : std.numbers.i16 = -32768
-	i7_c : std.numbers.i16 = 7
-	i0_16_c : std.numbers.i16 = 0
-	im1 : std.numbers.i16 = std.comptime_to_runtime(im1_c)
-	im32768 : std.numbers.i16 = std.comptime_to_runtime(im32768_c)
-	i7 : std.numbers.i16 = std.comptime_to_runtime(i7_c)
-	i0_16 : std.numbers.i16 = std.comptime_to_runtime(i0_16_c)
+	im1_c : std.i16 = -1
+	im32768_c : std.i16 = -32768
+	i7_c : std.i16 = 7
+	i0_16_c : std.i16 = 0
+	im1 : std.i16 = std.comptime_to_runtime(im1_c)
+	im32768 : std.i16 = std.comptime_to_runtime(im32768_c)
+	i7 : std.i16 = std.comptime_to_runtime(i7_c)
+	i0_16 : std.i16 = std.comptime_to_runtime(i0_16_c)
 	vi0 : v2i16 = std.vector.splat(im32768)
 	vi1 : v2i16 = std.vector.insert_lane(vi0, i7, i1)
 	vd0 : v2i16 = std.vector.splat(im1)
 	vd1 : v2i16 = std.vector.insert_lane(vd0, i0_16, i1)
 	vq : v2i16 = std.vector.divide(vi1, vd1)
-	vq_u32 : std.numbers.u32 = std.reinterpret_bits(vq)
+	vq_u32 : std.u32 = std.reinterpret_bits(vq)
 	vcmp : v2u16 = std.vector.is_less(vi1, vd1)
 	vbm_p : std.pointer_sized = std.vector.lane_bitmask(vcmp)
-	vbm : std.numbers.u32 = std.numbers.truncate(vbm_p)
+	vbm : std.u32 = std.numbers.truncate(vbm_p)
 	vcmp_i : v2i16 = std.reinterpret_bits(vcmp)
 	vsel : v2i16 = std.vector.select_bits(vcmp_i, vi1, vd1)
-	vsel_u32 : std.numbers.u32 = std.reinterpret_bits(vsel)
+	vsel_u32 : std.u32 = std.reinterpret_bits(vsel)
 
 	// 4. 32-bit `vec2<f16>` & `vec2<bf16>` add, fma, sqrt, convert_lanes.
 	vf0 : v2f16 = std.vector.splat(hf_a)
 	vf1 : v2f16 = std.vector.insert_lane(vf0, hf_b, i1)
 	vf2 : v2f16 = std.vector.splat(hf_sq_in)
 	vf_fma : v2f16 = std.vector.fused_multiply_add(vf2, vf1, vf0)
-	vf_e0 : std.numbers.f16 = std.vector.extract_lane(vf_fma, i0)
-	vf_e1 : std.numbers.f16 = std.vector.extract_lane(vf_fma, i1)
+	vf_e0 : std.f16 = std.vector.extract_lane(vf_fma, i0)
+	vf_e1 : std.f16 = std.vector.extract_lane(vf_fma, i1)
 	vbf0 : v2bf16 = std.vector.splat(bf_a)
 	vbf1 : v2bf16 = std.vector.insert_lane(vbf0, bf_b, i1)
 	vbf_sum : v2bf16 = std.vector.add(vbf0, vbf1)
-	vbf_e0 : std.numbers.bf16 = std.vector.extract_lane(vbf_sum, i0)
-	vbf_e1 : std.numbers.bf16 = std.vector.extract_lane(vbf_sum, i1)
+	vbf_e0 : std.bf16 = std.vector.extract_lane(vbf_sum, i0)
+	vbf_e1 : std.bf16 = std.vector.extract_lane(vbf_sum, i1)
 	vconv : v2i16 = std.vector.convert_lanes(vf_fma)
-	vconv_u32 : std.numbers.u32 = std.reinterpret_bits(vconv)
+	vconv_u32 : std.u32 = std.reinterpret_bits(vconv)
 
 	// Digest everything into one `u32`.
-	w0 : std.numbers.u32 = canon_f16(hf_sum)
-	w1 : std.numbers.u32 = canon_f16(hf_mul)
-	w2 : std.numbers.u32 = canon_f16(hf_div)
-	w3 : std.numbers.u32 = canon_f16(hf_sq)
-	w4 : std.numbers.u32 = canon_f16(hf_back)
-	w5 : std.numbers.u32 = std.reinterpret_bits(hf_i32)
-	w6 : std.numbers.u32 = canon_bf16(bf_sum)
-	w7 : std.numbers.u32 = canon_bf16(bf_mul)
-	w8 : std.numbers.u32 = canon_bf16(bf_div)
-	w9 : std.numbers.u32 = canon_f16(vf_e0)
-	w10 : std.numbers.u32 = canon_f16(vf_e1)
-	w11 : std.numbers.u32 = canon_bf16(vbf_e0)
-	w12 : std.numbers.u32 = canon_bf16(vbf_e1)
-	h0 : std.numbers.u32 = mix32(seed, w0)
-	h1 : std.numbers.u32 = mix32(h0, w1)
-	h2 : std.numbers.u32 = mix32(h1, w2)
-	h3 : std.numbers.u32 = mix32(h2, w3)
-	h4 : std.numbers.u32 = mix32(h3, w4)
-	h5 : std.numbers.u32 = mix32(h4, w5)
-	h6 : std.numbers.u32 = mix32(h5, w6)
-	h7 : std.numbers.u32 = mix32(h6, w7)
-	h8 : std.numbers.u32 = mix32(h7, w8)
-	h9 : std.numbers.u32 = mix32(h8, shuf_u32)
-	h10 : std.numbers.u32 = mix32(h9, b_add_u32)
-	h11 : std.numbers.u32 = mix32(h10, vq_u32)
-	h12 : std.numbers.u32 = mix32(h11, vbm)
-	h13 : std.numbers.u32 = mix32(h12, vsel_u32)
-	h14 : std.numbers.u32 = mix32(h13, w9)
-	h15 : std.numbers.u32 = mix32(h14, w10)
-	h16 : std.numbers.u32 = mix32(h15, w11)
-	h17 : std.numbers.u32 = mix32(h16, w12)
-	h18 : std.numbers.u32 = mix32(h17, vconv_u32)
+	w0 : std.u32 = canon_f16(hf_sum)
+	w1 : std.u32 = canon_f16(hf_mul)
+	w2 : std.u32 = canon_f16(hf_div)
+	w3 : std.u32 = canon_f16(hf_sq)
+	w4 : std.u32 = canon_f16(hf_back)
+	w5 : std.u32 = std.reinterpret_bits(hf_i32)
+	w6 : std.u32 = canon_bf16(bf_sum)
+	w7 : std.u32 = canon_bf16(bf_mul)
+	w8 : std.u32 = canon_bf16(bf_div)
+	w9 : std.u32 = canon_f16(vf_e0)
+	w10 : std.u32 = canon_f16(vf_e1)
+	w11 : std.u32 = canon_bf16(vbf_e0)
+	w12 : std.u32 = canon_bf16(vbf_e1)
+	h0 : std.u32 = mix32(seed, w0)
+	h1 : std.u32 = mix32(h0, w1)
+	h2 : std.u32 = mix32(h1, w2)
+	h3 : std.u32 = mix32(h2, w3)
+	h4 : std.u32 = mix32(h3, w4)
+	h5 : std.u32 = mix32(h4, w5)
+	h6 : std.u32 = mix32(h5, w6)
+	h7 : std.u32 = mix32(h6, w7)
+	h8 : std.u32 = mix32(h7, w8)
+	h9 : std.u32 = mix32(h8, shuf_u32)
+	h10 : std.u32 = mix32(h9, b_add_u32)
+	h11 : std.u32 = mix32(h10, vq_u32)
+	h12 : std.u32 = mix32(h11, vbm)
+	h13 : std.u32 = mix32(h12, vsel_u32)
+	h14 : std.u32 = mix32(h13, w9)
+	h15 : std.u32 = mix32(h14, w10)
+	h16 : std.u32 = mix32(h15, w11)
+	h17 : std.u32 = mix32(h16, w12)
+	h18 : std.u32 = mix32(h17, vconv_u32)
 	_ : _ = std.return(h18)
 }
 
-seed_c : std.numbers.u32 = 2166136261
-seed_rt : std.numbers.u32 = std.comptime_to_runtime(seed_c)
-ct_dig_c : std.numbers.u32 = run_simd32(seed_c)
-ct_dig : std.numbers.u32 = std.comptime_to_runtime(ct_dig_c)
-rt_dig : std.numbers.u32 = run_simd32(seed_rt)
+seed_c : std.u32 = 2166136261
+seed_rt : std.u32 = std.comptime_to_runtime(seed_c)
+ct_dig_c : std.u32 = run_simd32(seed_c)
+ct_dig : std.u32 = std.comptime_to_runtime(ct_dig_c)
+rt_dig : std.u32 = run_simd32(seed_rt)
 eq_ok : std.u1 = std.integer.is_equal(rt_dig, ct_dig)
 c42 : std.u8 = 42
 c1 : std.u8 = 1
@@ -1190,11 +1128,11 @@ ok_blk : block = {
 	_ : void = std.os.process.exit(r42)
 }
 bad_blk : block = {
-	z0_c : std.numbers.u32 = 0
-	z1_c : std.numbers.u32 = 1
-	z0 : std.numbers.u32 = std.comptime_to_runtime(z0_c)
-	z1 : std.numbers.u32 = std.comptime_to_runtime(z1_c)
-	_ : std.numbers.u32 = std.integer.divide(z1, z0)
+	z0_c : std.u32 = 0
+	z1_c : std.u32 = 1
+	z0 : std.u32 = std.comptime_to_runtime(z0_c)
+	z1 : std.u32 = std.comptime_to_runtime(z1_c)
+	_ : std.u32 = std.integer.divide(z1, z0)
 	_ : void = std.os.process.exit(r1)
 }
 _ : void = std.if(eq_ok, ok_blk, bad_blk)
@@ -1236,6 +1174,321 @@ _ : _ = std.halt()
 	print("std_run: simd_and_emulated_parity (x86_64 SSE2 + x86_32 emulated + mizu SIMD == comptime): ok")
 
 
+def test_fp_opt_in_libraries() -> None:
+	"""Verifies all 13 opt-in `std/fp/` libraries on native Linux x86-64 AND Layer-0 freestanding Mizu."""
+	test_fp = ROOT / "tests" / "test_fp_libs.doir"
+	with tempfile.TemporaryDirectory(prefix="doir_fp_libs_") as tmp_name:
+		tmp = pathlib.Path(tmp_name)
+		if can_execute_linux_x64():
+			built = run_doir(["--no-cache", "--verify-passes", str(test_fp)], tmp, timeout=180)
+			if built.returncode != 0 or "Warning:" in built.stderr:
+				raise AssertionError(f"test_fp_libs build failed (exit {built.returncode}):\n{built.stderr}\n{built.stdout}")
+			prog = tmp / "program"
+			if not prog.exists():
+				raise AssertionError(f"test_fp_libs did not emit {prog}:\n{built.stderr}")
+			prog.chmod(prog.stat().st_mode | stat.S_IXUSR)
+			ran = subprocess.run([str(prog)], cwd=str(tmp), capture_output=True, text=True, timeout=60, check=False)
+			if ran.returncode != 0 or ran.stdout.strip() != "FP_LIBS_OK":
+				raise AssertionError(f"test_fp_libs failed (exit {ran.returncode}, stdout={ran.stdout!r}, stderr={ran.stderr!r})")
+
+		# Layer-0 freestanding Mizu check: hash, random, sort, search, lifecycle, string, unicode, tree with zero OS/heap.
+		fp_dir = rel(ROOT / "std" / "fp", tmp)
+		mizu_src = f"""_ : compiler.level = compiler.levels.set_host(targets.mizu)
+
+p_hash : std.null_terminated_string = "{fp_dir}/algorithms/hash.doir"
+_ : std.pointer_sized = std.import(p_hash)
+p_rand : std.null_terminated_string = "{fp_dir}/algorithms/random.doir"
+_ : std.pointer_sized = std.import(p_rand)
+p_sort : std.null_terminated_string = "{fp_dir}/algorithms/sort.doir"
+_ : std.pointer_sized = std.import(p_sort)
+p_search : std.null_terminated_string = "{fp_dir}/algorithms/search.doir"
+_ : std.pointer_sized = std.import(p_search)
+p_lc : std.null_terminated_string = "{fp_dir}/lifecycle.doir"
+_ : std.pointer_sized = std.import(p_lc)
+p_str : std.null_terminated_string = "{fp_dir}/string.doir"
+_ : std.pointer_sized = std.import(p_str)
+p_uni : std.null_terminated_string = "{fp_dir}/unicode.doir"
+_ : std.pointer_sized = std.import(p_uni)
+p_tree : std.null_terminated_string = "{fp_dir}/tree.doir"
+_ : std.pointer_sized = std.import(p_tree)
+
+u64_ptr : type = std.types.pointer(std.u64)
+cmp_u64 : (a: u64_ptr, b: u64_ptr) -> std.i32 = {{
+	va : std.u64 = std.pointers.load(a)
+	vb : std.u64 = std.pointers.load(b)
+	lt : std.u1 = std.integer.is_less(va, vb)
+	gt : std.u1 = std.integer.is_greater(va, vb)
+	m1_c : std.i32 = -1
+	z_c : std.i32 = 0
+	p1_c : std.i32 = 1
+	m1 : std.i32 = std.comptime_to_runtime(m1_c)
+	z : std.i32 = std.comptime_to_runtime(z_c)
+	p1 : std.i32 = std.comptime_to_runtime(p1_c)
+	b_lt : block = {{ _ : _ = std.block_result(m1) }}
+	b_gt : block = {{ _ : _ = std.block_result(p1) }}
+	b_eq : block = {{ _ : _ = std.block_result(z) }}
+	b_ge : block = {{
+		r : std.i32 = std.if(gt, b_gt, b_eq)
+		_ : _ = std.block_result(r)
+	}}
+	out : std.i32 = std.if(lt, b_lt, b_ge)
+	_ : _ = std.return(out)
+}}
+
+// 1. Hash parity on Mizu
+hello_c : std.null_terminated_string = "hello"
+hello_s : std.null_terminated_string = std.static.allocate_read_only(hello_c)
+hello_p : std.byte_pointer = std.comptime_to_runtime(hello_s)
+c5_c : std.pointer_sized = 5
+c5 : std.pointer_sized = std.comptime_to_runtime(c5_c)
+h_fnv : std.u64 = fp.algorithms.hash.hash_short_bytes(hello_p, c5)
+want_fnv_c : std.u64 = 11831194018420276491
+want_fnv : std.u64 = std.comptime_to_runtime(want_fnv_c)
+ok1 : std.u1 = std.integer.is_equal(h_fnv, want_fnv)
+
+// 2. Sort + binary search on stack array
+arr_t : type = std.types.array(std.u64, c5_c)
+arr_p_t : type = std.types.pointer(arr_t)
+buf_arr : arr_p_t = std.stack.allocate(arr_t)
+buf : u64_ptr = std.reinterpret_bits(buf_arr)
+i0_c : std.pointer_sized = 0
+i1_c : std.pointer_sized = 1
+i2_c : std.pointer_sized = 2
+i3_c : std.pointer_sized = 3
+i4_c : std.pointer_sized = 4
+i0 : std.pointer_sized = std.comptime_to_runtime(i0_c)
+i1 : std.pointer_sized = std.comptime_to_runtime(i1_c)
+i2 : std.pointer_sized = std.comptime_to_runtime(i2_c)
+i3 : std.pointer_sized = std.comptime_to_runtime(i3_c)
+i4 : std.pointer_sized = std.comptime_to_runtime(i4_c)
+v50_c : std.u64 = 50
+v10_c : std.u64 = 10
+v40_c : std.u64 = 40
+v20_c : std.u64 = 20
+v30_c : std.u64 = 30
+v50 : std.u64 = std.comptime_to_runtime(v50_c)
+v10 : std.u64 = std.comptime_to_runtime(v10_c)
+v40 : std.u64 = std.comptime_to_runtime(v40_c)
+v20 : std.u64 = std.comptime_to_runtime(v20_c)
+v30 : std.u64 = std.comptime_to_runtime(v30_c)
+p0 : u64_ptr = std.pointers.element_pointer(buf, i0)
+p1 : u64_ptr = std.pointers.element_pointer(buf, i1)
+p2 : u64_ptr = std.pointers.element_pointer(buf, i2)
+p3 : u64_ptr = std.pointers.element_pointer(buf, i3)
+p4 : u64_ptr = std.pointers.element_pointer(buf, i4)
+_ : std.u64 = std.pointers.store(p0, v50)
+_ : std.u64 = std.pointers.store(p1, v10)
+_ : std.u64 = std.pointers.store(p2, v40)
+_ : std.u64 = std.pointers.store(p3, v20)
+_ : std.u64 = std.pointers.store(p4, v30)
+cmp_t : type = fp.algorithms.sort.comparator_pointer(std.u64)
+cmp_c : cmp_t = std.functions.address(cmp_u64)
+cmp_fn : cmp_t = std.comptime_to_runtime(cmp_c)
+_ : void = fp.algorithms.sort.quick_sort(buf, c5, cmp_fn)
+ok2a : std.u1 = fp.algorithms.sort.is_sorted(buf, c5, cmp_fn)
+key_slot : u64_ptr = std.stack.allocate(std.u64)
+_ : std.u64 = std.pointers.store(key_slot, v30)
+found_idx : std.pointer_sized = fp.algorithms.search.binary_search(buf, c5, key_slot, cmp_fn)
+ok2b : std.u1 = std.integer.is_equal(found_idx, i2)
+ok2 : std.u1 = std.logical_and(ok2a, ok2b)
+
+// 3. String + Unicode freestanding
+num_c : std.null_terminated_string = "9876"
+num_s : std.null_terminated_string = std.static.allocate_read_only(num_c)
+num_p : std.byte_pointer = std.comptime_to_runtime(num_s)
+parsed : fp.string.parse_u64_result = fp.string.parse_u64(num_p, i4)
+f_val : std.meta.entity = std.meta.entity_of(fp.string.parse_u64_result.value)
+f_ok : std.meta.entity = std.meta.entity_of(fp.string.parse_u64_result.ok)
+ok3a : std.u1 = std.extract_field(parsed, f_ok)
+parsed_v : std.u64 = std.extract_field(parsed, f_val)
+want_n_c : std.u64 = 9876
+want_n : std.u64 = std.comptime_to_runtime(want_n_c)
+ok3b : std.u1 = std.integer.is_equal(parsed_v, want_n)
+cp_a_c : std.u32 = 97
+cp_A_c : std.u32 = 65
+cp_a : std.u32 = std.comptime_to_runtime(cp_a_c)
+cp_A : std.u32 = std.comptime_to_runtime(cp_A_c)
+up_a : std.u32 = fp.unicode.to_upper(cp_a)
+ok3c : std.u1 = std.integer.is_equal(up_a, cp_A)
+ok3ab : std.u1 = std.logical_and(ok3a, ok3b)
+ok3 : std.u1 = std.logical_and(ok3ab, ok3c)
+
+ok12 : std.u1 = std.logical_and(ok1, ok2)
+all_ok : std.u1 = std.logical_and(ok12, ok3)
+ok_u64 : std.u64 = std.numbers.widen(all_ok)
+_ : void = mizu.debug_print(ok_u64)
+_ : void = std.halt()
+"""
+		(tmp / "fp_layer0_mizu.doir").write_text(mizu_src)
+		built_mizu = run_doir(["--no-cache", "fp_layer0_mizu.doir"], tmp, timeout=180)
+		if built_mizu.returncode != 0 or "Warning:" in built_mizu.stderr:
+			raise AssertionError(f"fp Layer-0 Mizu build failed (exit {built_mizu.returncode}):\n{built_mizu.stderr}")
+		mizu_bin = tmp / "program.mizu"
+		if not mizu_bin.exists():
+			raise AssertionError(f"fp Layer-0 Mizu did not emit {mizu_bin}:\n{built_mizu.stderr}")
+		ran_mizu = run_doir(["run", str(mizu_bin)], tmp, timeout=60)
+		if ran_mizu.returncode != 0 or "u64 = 1," not in ran_mizu.stdout:
+			raise AssertionError(f"fp Layer-0 Mizu run failed (exit {ran_mizu.returncode}, stdout={ran_mizu.stdout!r}, stderr={ran_mizu.stderr!r})")
+
+	print("std_run: fp_opt_in_libraries (all 13 std/fp modules on x86_64 + Layer-0 freestanding on Mizu): ok")
+
+
+def test_arbitrarily_sized_integers() -> None:
+	with tempfile.TemporaryDirectory(prefix="doir-std-asi-") as raw:
+		tmp = pathlib.Path(raw)
+		r_x86 = rel(ROOT / "architectures" / "architecture.x86.doir", tmp)
+		r_x64 = rel(ROOT / "architectures" / "architecture.x86.64.doir", tmp)
+		r_sysv64 = rel(ROOT / "abis" / "abi.x86_64.sysv.doir", tmp)
+		r_sysv32 = rel(ROOT / "abis" / "abi.x86_32.sysv.doir", tmp)
+		r_linux = rel(ROOT / "os" / "os.linux.doir", tmp)
+		r_elf = rel(ROOT / "formats" / "format.elf.doir", tmp)
+		r_mizu = rel(ROOT / "architectures" / "architecture.mizu.doir", tmp)
+		r_mabi = rel(ROOT / "abis" / "abi.mizu.doir", tmp)
+		r_free = rel(ROOT / "os" / "os.freestanding.doir", tmp)
+		r_fmizu = rel(ROOT / "formats" / "format.mizu.doir", tmp)
+		r_c_arch = rel(ROOT / "architectures" / "architecture.c.doir", tmp)
+		r_c_abi = rel(ROOT / "abis" / "abi.c.doir", tmp)
+		r_c_os = rel(ROOT / "os" / "os.c.doir", tmp)
+		r_c_fmt = rel(ROOT / "formats" / "format.c.doir", tmp)
+
+		(tmp / "backends_three.doir").write_text(f"""
+x64_linux : namespace = {{
+	arch_path : compiler.byte_pointer = "{r_x86}"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "{r_sysv64}"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "{r_linux}"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "asi_x64.elf"
+	elf_machine : compiler.pointer_sized = 62
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = "/lib64/ld-linux-x86-64.so.2"
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	format_path : compiler.byte_pointer = "{r_elf}"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}}
+x32_linux : namespace = {{
+	arch_path : compiler.byte_pointer = "{r_x86}"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "{r_sysv32}"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "{r_linux}"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "asi_x32.elf"
+	elf_machine : compiler.pointer_sized = 3
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = "/lib/ld-linux.so.2"
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	format_path : compiler.byte_pointer = "{r_elf}"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}}
+mizu_free : namespace = {{
+	arch_path : compiler.byte_pointer = "{r_mizu}"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "{r_mabi}"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "{r_free}"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "asi_mizu.mizu"
+	table_hash : alias = instructions.table_hash
+	format_version : alias = instructions.format_version
+	format_path : compiler.byte_pointer = "{r_fmizu}"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}}
+{bundle_ns_snippet(3, "asi_three.bundle")}
+export targets : namespace = {{
+	export x64 : compiler.level = compiler.levels.make(x64_linux)
+	export x32 : compiler.level = compiler.levels.make(x32_linux)
+	export mizu : compiler.level = compiler.levels.make(mizu_free)
+	export universal : compiler.level = compiler.levels.make(bundle_ns)
+	_ : compiler.level = compiler.levels.lower_to(x64, compiler.levels.builtin, x64_linux.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(x32, compiler.levels.builtin, x32_linux.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(mizu, compiler.levels.builtin, mizu_free.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, x64, x64_linux.machine.std_schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, x32, x32_linux.machine.std_schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, mizu, mizu_free.machine.std_schedule)
+	_ : compiler.level = compiler.levels.bundle(universal, x64, x32, mizu)
+}}
+""")
+
+		source_text = TEST_ASI.read_text()
+		(tmp / "asi_multi.doir").write_text("// backends: backends_three.doir\n" + source_text)
+
+		built_jit = run_doir(["--no-cache", "--comptime-host=jit", "--comptime-timeout", "60", "asi_multi.doir"], tmp, timeout=240)
+		if built_jit.returncode != 0:
+			raise AssertionError(f"3-target arbitrarily_sized_integers build (jit) failed (exit {built_jit.returncode}):\n{built_jit.stderr}\n{built_jit.stdout}")
+		bundle_jit = (tmp / "asi_three.bundle").read_bytes()
+
+		built_mizu_ct = run_doir(["--no-cache", "--comptime-host=mizu", "--comptime-timeout", "60", "asi_multi.doir"], tmp, timeout=240)
+		if built_mizu_ct.returncode != 0:
+			raise AssertionError(f"3-target arbitrarily_sized_integers build (mizu comptime) failed (exit {built_mizu_ct.returncode}):\n{built_mizu_ct.stderr}\n{built_mizu_ct.stdout}")
+		bundle_mizu_ct = (tmp / "asi_three.bundle").read_bytes()
+		if bundle_jit != bundle_mizu_ct:
+			raise AssertionError(f"H-Det mismatch on arbitrarily_sized_integers: jit={len(bundle_jit)}B vs mizu={len(bundle_mizu_ct)}B")
+
+		slices = parse_bundle(bundle_jit)
+		if len(slices) != 3 or [s for s, _ in slices] != [0, 1, 2]:
+			raise AssertionError(f"unexpected 3-target bundle slices for arbitrarily_sized_integers: {[(s, len(b)) for s, b in slices]}")
+
+		elf64 = tmp / "asi_x64.elf"
+		elf32 = tmp / "asi_x32.elf"
+		mizu_bin = tmp / "asi_mizu.mizu"
+		elf64.write_bytes(slices[0][1])
+		elf32.write_bytes(slices[1][1])
+		mizu_bin.write_bytes(slices[2][1])
+
+		if can_execute_linux_x64():
+			elf64.chmod(elf64.stat().st_mode | stat.S_IXUSR)
+			ran64 = subprocess.run([str(elf64)], capture_output=True, text=True, timeout=30, check=False)
+			if ran64.returncode != 0 or ran64.stdout.strip() != "ASI_OK:64":
+				raise AssertionError(f"x86_64 arbitrarily_sized_integers failed: rc={ran64.returncode}, stdout={ran64.stdout!r}")
+
+		if can_execute_linux_x32():
+			elf32.chmod(elf32.stat().st_mode | stat.S_IXUSR)
+			ran32 = subprocess.run([str(elf32)], capture_output=True, text=True, timeout=30, check=False)
+			if ran32.returncode != 0 or ran32.stdout.strip() != "ASI_OK:32":
+				raise AssertionError(f"x86_32 arbitrarily_sized_integers failed: rc={ran32.returncode}, stdout={ran32.stdout!r}")
+
+		ran_mizu = run_doir(["run", str(mizu_bin)], tmp, timeout=60)
+		if ran_mizu.returncode != 0:
+			raise AssertionError(f"mizu arbitrarily_sized_integers trapped/failed:\n{ran_mizu.stderr}\n{ran_mizu.stdout}")
+
+		cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+		if cc:
+			(tmp / "backends_c.doir").write_text(f"""
+c11_target : namespace = {{
+	arch_path : compiler.byte_pointer = "{r_c_arch}"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "{r_c_abi}"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "{r_c_os}"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "asi_c11.c"
+	header_path : compiler.byte_pointer = ""
+	format_path : compiler.byte_pointer = "{r_c_fmt}"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}}
+export targets : namespace = {{
+	export c11 : compiler.level = compiler.levels.make(c11_target)
+	_ : compiler.level = compiler.levels.lower_to(c11, compiler.levels.builtin, c11_target.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, c11, c11_target.machine.std_schedule)
+}}
+""")
+			(tmp / "asi_c11.doir").write_text("// backends: backends_c.doir\n" + source_text)
+			built_c = run_doir(["--no-cache", "--comptime-timeout", "240", "asi_c11.doir"], tmp, timeout=300)
+			if built_c.returncode != 0:
+				raise AssertionError(f"c11 arbitrarily_sized_integers build failed (exit {built_c.returncode}):\n{built_c.stderr}")
+			c_exe = tmp / "asi_c11_bin"
+			comp_c = subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(tmp / "asi_c11.c"), "-o", str(c_exe)], capture_output=True, text=True, timeout=60, check=False)
+			if comp_c.returncode != 0:
+				raise AssertionError(f"c11 gcc compile failed:\n{comp_c.stderr}")
+			ran_c = subprocess.run([str(c_exe)], capture_output=True, text=True, timeout=30, check=False)
+			if ran_c.returncode != 0 or ran_c.stdout.strip() != "ASI_OK:64":
+				raise AssertionError(f"c11 arbitrarily_sized_integers failed: rc={ran_c.returncode}, stdout={ran_c.stdout!r}")
+
+	print("std_run: arbitrarily_sized_integers (x86_64 64b + x86_32 32b + mizu + c11 + comptime H-Det jit==mizu): ok")
+
+
 def main() -> int:
 	if not BIN_DOIR.exists():
 		print(f"std_run: {BIN_DOIR} is missing; build it with `dub build --config=doir --compiler=ldc2`", file=sys.stderr)
@@ -1243,9 +1496,10 @@ def main() -> int:
 	test_multi_target_standard()
 	test_os_linux_live()
 	test_os_freestanding_mizu()
-	test_os_windows_cross_compile()
 	test_simd_and_emulated_parity()
-	print("std_run: all 5 Phase 15/15.5 std, std.os, and SIMD/emulated parity suites passed.")
+	test_fp_opt_in_libraries()
+	test_arbitrarily_sized_integers()
+	print("std_run: all 6 Phase 15/15.5 std, std.os, SIMD/emulated parity, opt-in std/fp, and arbitrarily_sized_integers suites passed.")
 	return 0
 
 

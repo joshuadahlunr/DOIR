@@ -2,15 +2,15 @@
 // End-to-end verification of optional `u128`, `i128`, `f80` (80-bit extended float), and `std.types.complex` (`T-Optional`, `H-Det`, `N-Float`, `N-Overflow`).
 // Runs identically on Linux x86-64 ELF (`tests/native_run.py`) and ISO C11 (`tests/c_run.py`).
 
-u1 : alias = std.numbers.u1
-u8 : alias = std.numbers.u8
-i32 : alias = std.numbers.i32
-u64 : alias = std.numbers.u64
-i64 : alias = std.numbers.i64
-u128 : alias = std.numbers.u128
-i128 : alias = std.numbers.i128
-f64 : alias = std.numbers.f64
-f80 : alias = std.numbers.f80
+u1 : alias = std.u1
+u8 : alias = std.u8
+i32 : alias = std.i32
+u64 : alias = std.u64
+i64 : alias = std.i64
+u128 : alias = std.u128
+i128 : alias = std.i128
+f64 : alias = std.f64
+f80 : alias = std.f80
 ptr_sz : alias = std.pointer_sized
 byte_ptr : alias = std.byte_pointer
 u128_ptr : type = std.types.pointer(u128)
@@ -61,7 +61,7 @@ al_f80 : ptr_sz = std.meta.types.align_bits(e_f80)
 sz_cld : ptr_sz = std.meta.types.size_bits(e_cld)
 al_cld : ptr_sz = std.meta.types.align_bits(e_cld)
 
-msg_avail : std.c_string = "wide types must be available on x86-64/C11"
+msg_avail : std.null_terminated_string = "wide types must be available on x86-64/C11"
 _ : void = std.diagnostics.assert(has_u128, msg_avail)
 _ : void = std.diagnostics.assert(has_i128, msg_avail)
 _ : void = std.diagnostics.assert(has_f80, msg_avail)
@@ -394,8 +394,8 @@ test_f80 : test_f80_t = {
 	fmul : f80 = std.float.multiply(f7_5, f2)
 	fdiv : f80 = std.float.divide(f7_5, f2)
 	frem : f80 = std.float.remainder(f7_5, f2)
-	fmax : f80 = std.float.max(f7_5, f2)
-	fmin : f80 = std.float.min(f7_5, f2)
+	fmax : f80 = std.float.maximum(f7_5, f2)
+	fmin : f80 = std.float.minimum(f7_5, f2)
 	ok22a : u1 = std.float.is_equal(fsub, f5_5_rt)
 	ok22b : u1 = std.float.is_equal(fmul, f15_rt)
 	ok22c : u1 = std.float.is_equal(fdiv, f3_75_rt)
@@ -494,9 +494,9 @@ _ : type = std.functions.runtime_variadic(var_wide_t)
 var_wide : var_wide_t = {
 	ap : va_ptr = std.stack.allocate(std.variadic.list)
 	_ : void = std.variadic.start(ap)
-	v_u : u128 = std.variadic.arg(ap, u128)
-	v_i : i128 = std.variadic.arg(ap, i128)
-	v_f : f80 = std.variadic.arg(ap, f80)
+	v_u : u128 = std.variadic.arg(ap)
+	v_i : i128 = std.variadic.arg(ap)
+	v_f : f80 = std.variadic.arg(ap)
 	_ : void = std.variadic.end(ap)
 	u_lo : u64 = std.numbers.truncate(v_u)
 	i_lo : i64 = std.numbers.truncate(v_i)
@@ -509,7 +509,7 @@ var_wide : var_wide_t = {
 	_ : _ = std.return(s3)
 }
 
-ok_msg : std.c_string = "wide_numbers ok\n"
+ok_msg : std.null_terminated_string = "wide_numbers ok\n"
 ok_buf : byte_ptr = std.static.allocate_read_only(ok_msg)
 
 // Entry point running all 128-bit integer, `f80`, and variadic checks.

@@ -9,5 +9,5 @@ read_packed : () -> std.u1 = {
 }
 early : std.u1 = read_packed()
 _ : type = std.types.packed(record)
-message : std.c_string = "L-Freeze: read_packed ran before the pack, so this assertion fails"
+message : std.null_terminated_string = "L-Freeze: read_packed ran before the pack, so this assertion fails"
 _ : void = std.diagnostics.assert(early, message)

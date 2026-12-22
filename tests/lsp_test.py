@@ -124,7 +124,7 @@ def test_incremental_edits(server):
 	check(client.diagnostics(uri, 2) == [], "fixing the type left a diagnostic", "commitEdit must replace the block's errors")
 	# Semantic checks publish incrementally: WF-Order clears when reordered, and WF-Term clears when a terminator is added.
 	order_uri = "file:///tmp/order.doir"
-	order = open_document(client, order_uri, "y : std.u8 = std.copy(std.u8, v)\nv : std.u8 = 5\n")
+	order = open_document(client, order_uri, "y : std.u8 = std.copy(v)\nv : std.u8 = 5\n")
 	check(len(order) == 1 and order[0].get("code") == "WF-Order" and order[0]["range"]["start"]["line"] == 0, f"the read above its binding published {order}", "WF-Order should be reported at the reading declaration, its tag as the code")
 	change(client, order_uri, 2, (0, 0), (0, 0), "v : std.u8 = 5\n")
 	change(client, order_uri, 3, (2, 0), (3, 0), "")
@@ -181,7 +181,7 @@ def test_features(server):
 	"""Highlighting by range agrees with the whole file's; outline, folding, definition, hover, selection ranges, signature help, completion, inlay hints, highlights, type definitions and workspace symbols read the store; comments fold; formatting lays out the whole file, a range or a line, as the doir.format settings say."""
 	client = Client(server, ["utf-16"])
 	uri = "file:///tmp/features.doir"
-	text = "// a comment\nmath : namespace = {\n\tpi : f64 = 3.14 // the circle constant\n\ttwice : (x: f64) -> f64\n\tuse : f64 = pi\n\tdoubled : f64 = twice(pi)\n}\nouter : f64 = math.pi\nf64 : alias = std.numbers.f64\n"
+	text = "// a comment\nmath : namespace = {\n\tpi : f64 = 3.14 // the circle constant\n\ttwice : (x: f64) -> f64\n\tuse : f64 = pi\n\tdoubled : f64 = twice(pi)\n}\nouter : f64 = math.pi\nf64 : alias = std.f64\n"
 	check(open_document(client, uri, text) == [], "the sample has errors", "it should parse cleanly")
 	legend = client.capabilities["semanticTokensProvider"]["legend"]["tokenTypes"]
 	full = decode(client.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})["data"])
@@ -313,7 +313,7 @@ def test_comptime(server):
 		"_ : type = std.types.never_comptime(unary_t)\n"
 		"after : type = unary_t\n"
 		"x : std.u8 = 5\n"
-		"y : _ = std.copy(std.u8, x)\n"
+		"y : _ = std.copy(x)\n"
 		"e : std.meta.entity = std.meta.entity_of(x)\n")
 	open_document(client, uri, text)
 	def hover(line, character):
@@ -332,7 +332,7 @@ def test_comptime(server):
 	check(prepared and prepared["placeholder"] == "x", f"prepareRename inside entity_of(x) answered {prepared}", "the name passed to std.meta.entity_of renames x")
 	renamed = client.request("textDocument/rename", {"textDocument": {"uri": uri}, "position": {"line": 6, "character": 41}, "newName": "count"})
 	edited = apply_edits(text, renamed["changes"][uri])
-	check("count : std.u8 = 5" in edited and "std.copy(std.u8, count)" in edited and "std.meta.entity_of(count)" in edited, f"renaming through std.meta.entity_of gave {edited!r}", "every place x resolves to is renamed")
+	check("count : std.u8 = 5" in edited and "std.copy(count)" in edited and "std.meta.entity_of(count)" in edited, f"renaming through std.meta.entity_of gave {edited!r}", "every place x resolves to is renamed")
 	client.send({"jsonrpc": "2.0", "id": 98, "method": "textDocument/rename", "params": {"textDocument": {"uri": uri}, "position": {"line": 4, "character": 0}, "newName": "a.b"}})
 	refused = client.wait(lambda m: m.get("id") == 98)
 	check(refused.get("error", {}).get("code") == -32602, f"renaming to a dotted name answered {refused}", "a new name must be one identifier")
@@ -364,7 +364,7 @@ def test_cross_file_modules(server):
 		app_path = root / "app.doir"
 		app_text = (
 			"math : namespace = {\n"
-			'\tp : std.c_string = "math_lib.doir"\n'
+			'\tp : std.null_terminated_string = "math_lib.doir"\n'
 			"\t_ : _ = std.import(p)\n"
 			"}\n"
 			"val : std.u8 = math.factor\n"
@@ -434,7 +434,7 @@ def test_cross_file_modules(server):
 		bin_app_path = root / "bin_app.doir"
 		bin_app_text = (
 			"bmod : namespace = {\n"
-			'\tp : std.c_string = "bin_math.bin.doir"\n'
+			'\tp : std.null_terminated_string = "bin_math.bin.doir"\n'
 			"\t_ : _ = std.import(p)\n"
 			"}\n"
 			"x : std.u8 = bmod.factor\n"
@@ -468,7 +468,7 @@ def test_foreign_doirp_lsp(server):
 	text = (
 		"/* header\n"
 		"   comment */\n"
-		"i64 : alias = std.numbers.i64\n"
+		"i64 : alias = std.i64\n"
 		"base : i64 = 40\n"
 		"add_two := (v: i64) -> i64 => {\n"
 		"\tres := v `std.integer.add` (2 : i64)\n"
@@ -522,14 +522,14 @@ def test_foreign_peg_lsp(server):
 		"  'a'\n"
 		"  / 'b'\n"
 		")\n"
-		"@trivia\n"
+		"@skipped\n"
 		"ws <- [ \\t\\n]*\n"
 	)
 	check(open_document(client, uri, text) == [], "valid .peg document produced diagnostics", "built-in peg frontend should parse cleanly in LSP")
 	legend = client.capabilities["semanticTokensProvider"]["legend"]["tokenTypes"]
 	full = decode(client.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})["data"])
 	kinds = {legend[t[3]] for t in full}
-	check({"variable", "string", "keyword"}.issubset(kinds), f".peg semantic tokens missing expected kinds: {kinds}", "peg.peg semantic tokens should classify identifiers, strings, and @trivia keywords")
+	check({"variable", "string", "keyword"}.issubset(kinds), f".peg semantic tokens missing expected kinds: {kinds}", "peg.peg semantic tokens should classify identifiers, strings, and @skipped keywords")
 	folds = client.request("textDocument/foldingRange", {"textDocument": {"uri": uri}})
 	check(any(f["startLine"] == 2 and f["endLine"] >= 5 for f in folds), f".peg parenthesized group fold missing: {folds}", "multi-line @parens group should fold via libparse")
 	symbols = client.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
@@ -566,22 +566,22 @@ def test_testing_codelens_and_diagnostics(server):
 		doir_file = work / "unit_lsp_test.doir"
 		uri = doir_file.as_uri()
 		text_fail = (
-			f't_path : std.c_string = "{t_path}"\n'
+			f't_path : std.null_terminated_string = "{t_path}"\n'
 			'_ : std.pointer_sized = std.import(t_path)\n'
 			't_ok : (ctx: testing.context_ptr) -> void = {\n'
-			'\ta : std.numbers.u64 = 3\n'
-			'\tb : std.numbers.u64 = 3\n'
+			'\ta : std.u64 = 3\n'
+			'\tb : std.u64 = 3\n'
 			'\tok : std.u1 = std.is_equal(a, b)\n'
-			'\tm : std.c_string = "equal"\n'
+			'\tm : std.null_terminated_string = "equal"\n'
 			'\t_ : std.u1 = testing.expect(ctx, ok, m)\n'
 			'\t_ : _ = std.return(std.nothing)\n'
 			'}\n'
 			'_ : _ = testing.test_fn(t_ok)\n'
 			't_bad : (ctx: testing.context_ptr) -> void = {\n'
-			'\ta : std.numbers.u64 = 3\n'
-			'\tb : std.numbers.u64 = 4\n'
+			'\ta : std.u64 = 3\n'
+			'\tb : std.u64 = 4\n'
 			'\tok : std.u1 = std.is_equal(a, b)\n'
-			'\tm : std.c_string = "lsp comptime mismatch"\n'
+			'\tm : std.null_terminated_string = "lsp comptime mismatch"\n'
 			'\t_ : std.u1 = testing.expect(ctx, ok, m)\n'
 			'\t_ : _ = std.return(std.nothing)\n'
 			'}\n'
@@ -595,8 +595,8 @@ def test_testing_codelens_and_diagnostics(server):
 		check(titles == ["Run test t_ok", "Run test t_bad"], f"expected CodeLenses for t_ok and t_bad, got {lenses}", "textDocument/codeLens should discover every unit_test via ECRS")
 		check(all(l["command"]["command"] == "doir.runTest" and l["command"]["arguments"][0] == uri for l in lenses), f"unexpected CodeLens command payloads: {lenses}", "each CodeLens should invoke doir.runTest with [uri, name]")
 
-		# Editing `b : std.numbers.u64 = 4` -> `3` clears the live comptime test diagnostic.
-		text_fixed = text_fail.replace("b : std.numbers.u64 = 4", "b : std.numbers.u64 = 3")
+		# Editing `b : std.u64 = 4` -> `3` clears the live comptime test diagnostic.
+		text_fixed = text_fail.replace("b : std.u64 = 4", "b : std.u64 = 3")
 		client.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": text_fixed}]})
 		diags_fixed = client.diagnostics(uri, 2)
 		check(diags_fixed == [], f"fixing failing comptime test left diagnostics: {diags_fixed}", "incremental RunComptimeTest query should clear diagnostics once fixed")
@@ -605,13 +605,13 @@ def test_testing_codelens_and_diagnostics(server):
 		doirp_file = work / "plus_lsp_test.doirp"
 		uri_p = doirp_file.as_uri()
 		text_p = (
-			f't_path : std.c_string = "{t_path}"\n'
+			f't_path : std.null_terminated_string = "{t_path}"\n'
 			'_ : std.pointer_sized = std.import(t_path)\n'
 			't_plus : (ctx: testing.context_ptr) -> void = {\n'
-			'\tx := 7 : std.numbers.u64\n'
-			'\ty := 7 : std.numbers.u64\n'
+			'\tx := 7 : std.u64\n'
+			'\ty := 7 : std.u64\n'
 			'\tok := std.is_equal(x, y)\n'
-			'\ttesting.expect(ctx, ok, "plus ok" : std.c_string)\n'
+			'\ttesting.expect(ctx, ok, "plus ok" : std.null_terminated_string)\n'
 			'\tstd.return(std.nothing)\n'
 			'}\n'
 			'_ : _ = testing.test_fn(t_plus)\n'
@@ -639,7 +639,7 @@ def test_errors(server):
 
 def main():
 	"""Runs every check; returns 0 if all pass."""
-	server = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "bin" / ("doir.exe" if sys.platform == "win32" else "doir")
+	server = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "bin" / "doir"
 	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_comptime, test_cross_file_modules, test_foreign_doirp_lsp, test_foreign_peg_lsp, test_testing_codelens_and_diagnostics, test_errors]
 	for test in tests:
 		try:

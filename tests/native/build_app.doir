@@ -1,41 +1,41 @@
 // Standalone PIE executable fixture built via `compiler.build.executable`, verifying `.init_array` priority order.
 
-u64_ptr : type = std.types.pointer(std.numbers.u64)
-state_slot : u64_ptr = std.static.allocate(std.numbers.u64)
+u64_ptr : type = std.types.pointer(std.u64)
+state_slot : u64_ptr = std.static.allocate(std.u64)
 
 ctor_t : type = () -> void
 _ : type = std.types.never_comptime(ctor_t)
 
 // Runs first (priority 101): writes `10` into `state_slot`.
 ctor_first : ctor_t = {
-	c10 : std.numbers.u64 = 10
-	r10 : std.numbers.u64 = std.comptime_to_runtime(c10)
+	c10 : std.u64 = 10
+	r10 : std.u64 = std.comptime_to_runtime(c10)
 	slot : u64_ptr = std.comptime_to_runtime(state_slot)
-	cur : std.numbers.u64 = std.pointers.load(slot)
-	nxt : std.numbers.u64 = std.integer.add(cur, r10)
-	_ : std.numbers.u64 = std.pointers.store(slot, nxt)
+	cur : std.u64 = std.pointers.load(slot)
+	nxt : std.u64 = std.integer.add(cur, r10)
+	_ : std.u64 = std.pointers.store(slot, nxt)
 	_ : _ = std.return(std.nothing)
 }
 p101 : compiler.i32 = 101
-_ : ctor_t = std.functions.set_initialization_priority(ctor_first, p101)
+_ : ctor_t = std.symbols.set_initialization_priority(ctor_first, p101)
 
 // Runs second (priority 200): multiplies `state_slot` by `3` (`10 * 3 == 30`, confirming order and single run).
 ctor_second : ctor_t = {
-	c3 : std.numbers.u64 = 3
-	r3 : std.numbers.u64 = std.comptime_to_runtime(c3)
+	c3 : std.u64 = 3
+	r3 : std.u64 = std.comptime_to_runtime(c3)
 	slot : u64_ptr = std.comptime_to_runtime(state_slot)
-	cur : std.numbers.u64 = std.pointers.load(slot)
-	nxt : std.numbers.u64 = std.integer.multiply(cur, r3)
-	_ : std.numbers.u64 = std.pointers.store(slot, nxt)
+	cur : std.u64 = std.pointers.load(slot)
+	nxt : std.u64 = std.integer.multiply(cur, r3)
+	_ : std.u64 = std.pointers.store(slot, nxt)
 	_ : _ = std.return(std.nothing)
 }
 p200 : compiler.i32 = 200
-_ : ctor_t = std.functions.set_initialization_priority(ctor_second, p200)
+_ : ctor_t = std.symbols.set_initialization_priority(ctor_second, p200)
 
 slot_rt : u64_ptr = std.comptime_to_runtime(state_slot)
-seen : std.numbers.u64 = std.pointers.load(slot_rt)
-c30 : std.numbers.u64 = 30
-r30 : std.numbers.u64 = std.comptime_to_runtime(c30)
+seen : std.u64 = std.pointers.load(slot_rt)
+c30 : std.u64 = 30
+r30 : std.u64 = std.comptime_to_runtime(c30)
 ok : std.u1 = std.integer.is_equal(seen, r30)
 
 msg_lit : std.byte_pointer = "build_app ok\n"

@@ -45,7 +45,7 @@ struct PointerInformation {
 	PointerKind kind = PointerKind.pointer; /// Container or indirection kind.
 }
 
-/// Reserved positive attribute IDs pinned for Level-0 core ECRS components (`AT-Core`, `AT-Id`, IDs 1..35; IDs 36..63 reserved).
+/// Reserved positive attribute IDs pinned for Level-0 core ECRS components (`AT-Core`, `AT-Id`, IDs 1..37; IDs 38..63 reserved).
 enum CoreAttributeId : ulong {
 	location = 1, /// Source span (`Location` / `std.meta.source_location.location`).
 	flags = 2, /// 64-bit declaration/type flag mask (`Flags` / `FrozenFlags`).
@@ -82,6 +82,8 @@ enum CoreAttributeId : ulong {
 	gcRoot = 33, /// Garbage-collected root binding classification (`GcRoot`, `AT-Core`).
 	gcSafepoint = 34, /// Target-keyed GC safepoint statepoint metadata (`GcSafepoint_τ`, `AT-Core`).
 	unwindLsda = 35, /// Target-keyed exception landing pad and action metadata (`UnwindLsda_τ`, `AT-Core`).
+	abi = 36, /// Calling-convention ABI namespace override (`AbiOverride`, `ABI-Override`, `AT-Core`).
+	mangler = 37, /// Symbol mangler hook or unmangled override (`ManglerOverride`, `SYM-Mangle`, `AT-Core`).
 }
 
 /// First auto-allocated attribute ID for user-defined attributes (`AT-Id`, `AT-Core`; IDs 1..63 are reserved).
@@ -442,26 +444,31 @@ struct BlockPasses {
 	doir.core.strings.StringId passNames = doir.core.strings.unnamed; /// Interned pass schedule expression.
 }
 
-/// Symbol linkage binding for `LinkerMetadata` (`O-Visibility`, `O-Linker`, `AT-Core` ID 19).
+/// Symbol linkage binding for `LinkerMetadata` (`O-Visibility`, `O-Linker`, `AT-Inherit`, `AT-Core` ID 19).
 enum LinkerBinding : ubyte {
-	default_ = 0, /// Ordinary linkage derived from `Flags.Export`.
+	default_ = 0, /// Unset linkage (inherits enclosing binding; resolves to ordinary linkage derived from `Flags.Export`).
 	weak = 1, /// Weak linkage (`STB_WEAK`).
+	strong = 2, /// Explicit strong linkage overriding an inherited `weak` binding.
 }
 
-/// Symbol visibility override for `LinkerMetadata` (`O-Visibility`, `O-Linker`, `AT-Core` ID 19).
+/// Symbol visibility override for `LinkerMetadata` (`O-Visibility`, `O-Linker`, `AT-Inherit`, `AT-Core` ID 19).
 enum LinkerVisibility : ubyte {
-	default_ = 0, /// Default visibility (`STV_DEFAULT`).
+	default_ = 0, /// Unset visibility (inherits enclosing visibility; resolves to `STV_DEFAULT`).
 	hidden = 1, /// Hidden visibility (`STV_HIDDEN`).
 	protected_ = 2, /// Protected visibility (`STV_PROTECTED`).
+	explicitDefault = 3, /// Explicit `STV_DEFAULT` overriding an inherited `hidden` or `protected_` visibility.
 }
 
-/// Linker visibility, binding, COMDAT group, symbol version, and init priority metadata (`O-Visibility`, `O-Linker`, `AT-Core` ID 19).
+/// Linker visibility, binding, COMDAT group, symbol version, init priority, custom section, alias target, and used retention metadata (`O-Visibility`, `O-Linker`, `AT-Core` ID 19).
 struct LinkerMetadata {
 	doir.core.strings.StringId sectionGroup = doir.core.strings.unnamed; /// Optional COMDAT section group name.
 	doir.core.strings.StringId symbolVersion = doir.core.strings.unnamed; /// Optional ELF symbol version tag.
+	doir.core.strings.StringId sectionName = doir.core.strings.unnamed; /// Optional custom output section name from `compiler.sections.make`.
+	doir.core.strings.StringId aliasTarget = doir.core.strings.unnamed; /// Optional target symbol name for symbol alias emission (`std.symbols.set_alias`).
 	int initializationPriority = 0; /// Priority for `.init_array` / `.fini_array` ordering (0 = unset).
 	LinkerBinding binding = LinkerBinding.default_; /// Symbol binding.
 	LinkerVisibility visibility = LinkerVisibility.default_; /// Symbol visibility.
+	ubyte isUsed = 0; /// Non-zero when retained against dead-symbol stripping (`std.symbols.mark_used`).
 }
 
 /// Exception personality routine attached to a function for `.eh_frame` CIE emission (`AT-Core` ID 20).
@@ -672,6 +679,27 @@ struct GcRoot {
 	GcRootKind kind = GcRootKind.exactPointer; /// GC root classification.
 }
 
+/// Calling-convention ABI namespace override attached to a namespace, function, prototype, or function type (`ABI-Override`, `ABI-Ptr`, `AT-Core` ID 36, `E-Remap`).
+/// Setting `abiNamespace` to `ecrs.registry.invalidEntity` explicitly resets to the target default ABI, blocking inheritance from enclosing namespaces.
+struct AbiOverride {
+	mixin ecrs.relation.Relates!"abiNamespace";
+}
+
+/// Symbol mangling override mode for `ManglerOverride` (`SYM-Mangle`, `AT-Core` ID 37).
+enum ManglerMode : ubyte {
+	unmangled = 0, /// Emit the declaration's plain `Name` without calling any inherited mangler hook.
+	hook = 1, /// Invoke `mangler` (a comptime function or a namespace exporting `mangle`) during symbol placement.
+}
+
+/// Symbol mangler override attached to a namespace or declaration (`SYM-Mangle`, `AT-Core` ID 37, `E-Remap`).
+struct ManglerOverride {
+	mixin ecrs.relation.Relates!"mangler";
+	ManglerMode mode = ManglerMode.unmangled; /// Whether to invoke `mangler` or reset to unmangled plain names.
+}
+
+/// Marker component on a user-defined attribute type enabling lexical `Parent`-chain inheritance via `has_effective` / `get_effective` (`AT-Inherit`).
+struct InheritableAttribute {}
+
 @system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
 	static assert(ecrs.registry.hasRemapEntities!PointerInformation, "PointerInformation must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Library, "Library must have remapEntities");
@@ -690,6 +718,8 @@ struct GcRoot {
 	static assert(ecrs.registry.hasRemapEntities!TbaaType, "TbaaType must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!PointerProvenance, "PointerProvenance must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!GcRoot, "GcRoot must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!AbiOverride, "AbiOverride must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!ManglerOverride, "ManglerOverride must have remapEntities");
 	static assert(ecrs.registry.hasSerialize!Library, "Library must have serialize hooks");
 	static assert(ecrs.registry.hasSerialize!StaticSlot, "StaticSlot must have serialize hooks");
 	static assert(ecrs.registry.hasSerialize!SyntaxTokens, "SyntaxTokens must have serialize hooks");
@@ -722,11 +752,15 @@ version(unittest) static import doir.core.testing;
 	immutable slot = doir.core.testing.addEntity(store);
 	immutable secPtr = doir.core.testing.addEntity(store);
 	immutable personality = doir.core.testing.addEntity(store);
+	immutable abiEnt = doir.core.testing.addEntity(store);
+	immutable manglerEnt = doir.core.testing.addEntity(store);
 	doir.core.testing.addComponent!Library(store, lib) = Library([site]);
 	doir.core.testing.addComponent!ImportedFrom(store, routine) = ImportedFrom([lib, site]);
 	doir.core.testing.addComponent!StaticSlot(store, slot) = StaticSlot([moved, site], StaticRole.readOnly, 4, 1);
 	doir.core.testing.addComponent!SectionPointer(store, secPtr) = SectionPointer([site], 2, 16);
 	doir.core.testing.addComponent!ExceptionPersonality(store, personality) = ExceptionPersonality([site]);
+	doir.core.testing.addComponent!AbiOverride(store, abiEnt) = AbiOverride([site]);
+	doir.core.testing.addComponent!ManglerOverride(store, manglerEnt) = ManglerOverride([site], ManglerMode.hook);
 	assert(ecrs.context.removeEntity(store, spareTwo), "removes spare entity");
 	assert(ecrs.context.compact(store), "compacts store with new metadata components");
 	assert(ecrs.context.getComponent!Library(store, cast(ecrs.registry.EntityId) (lib - 1)).site == site - 1, "Library remaps site");
@@ -736,4 +770,7 @@ version(unittest) static import doir.core.testing;
 	assert(ecrs.context.getComponent!StaticSlot(store, cast(ecrs.registry.EntityId) (slot - 1)).site == site - 1, "StaticSlot remaps site");
 	assert(ecrs.context.getComponent!SectionPointer(store, cast(ecrs.registry.EntityId) (secPtr - 1)).site == site - 1, "SectionPointer remaps site");
 	assert(ecrs.context.getComponent!ExceptionPersonality(store, cast(ecrs.registry.EntityId) (personality - 1)).personalityFunction == site - 1, "ExceptionPersonality remaps personalityFunction");
+	assert(ecrs.context.getComponent!AbiOverride(store, cast(ecrs.registry.EntityId) (abiEnt - 1)).abiNamespace == site - 1, "AbiOverride remaps abiNamespace");
+	assert(ecrs.context.getComponent!ManglerOverride(store, cast(ecrs.registry.EntityId) (manglerEnt - 1)).mangler == site - 1, "ManglerOverride remaps mangler");
+	assert(ecrs.context.getComponent!ManglerOverride(store, cast(ecrs.registry.EntityId) (manglerEnt - 1)).mode == ManglerMode.hook, "ManglerOverride preserves mode");
 }

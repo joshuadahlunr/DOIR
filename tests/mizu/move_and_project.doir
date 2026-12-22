@@ -1,0 +1,83 @@
+// Mizu end-to-end test for `V-Move` and `std.extract_field` / `std.insert_field` / `std.extract_element` / `std.insert_element`.
+// expect: u64 = 462,
+
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
+
+Pair : type = {
+	x : std.u64
+	y : std.u64
+}
+f_x : std.meta.entity = std.meta.entity_of(Pair.x)
+f_y : std.meta.entity = std.meta.entity_of(Pair.y)
+
+u64_ptr : type = std.types.pointer(std.u64)
+len4 : std.pointer_sized = 4
+u64_arr4 : type = std.types.array(std.u64, len4)
+
+run_all : (a: std.u64, b: std.u64, dyn_idx: std.pointer_sized, flag: std.u1) -> std.u64 = {
+	p : Pair = Pair(a, b)
+	fx : std.u64 = std.extract_field(p, f_x)
+	fy : std.u64 = std.extract_field(p, f_y)
+	c5 : std.u64 = 5
+	five : std.u64 = std.comptime_to_runtime(c5)
+	p2 : Pair = std.insert_field(p, f_x, five)
+	nx : std.u64 = std.extract_field(p2, f_x)
+	ny : std.u64 = std.extract_field(p2, f_y)
+	then_b : block = {
+		m1 : std.u64 = std.move(nx)
+		r1 : std.u64 = std.integer.add(m1, ny)
+		_ : _ = std.block_result(r1)
+	}
+	else_b : block = {
+		m2 : std.u64 = std.move(nx)
+		r2 : std.u64 = std.integer.add(m2, fx)
+		_ : _ = std.block_result(r2)
+	}
+	chosen : std.u64 = std.if(flag, then_b, else_b)
+	c0 : std.u64 = 0
+	c1 : std.u64 = 1
+	c4 : std.u64 = 4
+	c100 : std.u64 = 100
+	c77 : std.u64 = 77
+	z : std.u64 = std.comptime_to_runtime(c0)
+	one : std.u64 = std.comptime_to_runtime(c1)
+	four : std.u64 = std.comptime_to_runtime(c4)
+	base_v : std.u64 = std.comptime_to_runtime(c100)
+	rep_v : std.u64 = std.comptime_to_runtime(c77)
+	idx_cell : u64_ptr = std.stack.allocate(std.u64)
+	init_b : block = { _ : std.u64 = std.pointers.store(idx_cell, z) ; _ : _ = std.block_result(std.nothing) ; }
+	cond_b : block = { i : std.u64 = std.pointers.load(idx_cell) ; ok : std.u1 = std.integer.is_less(i, four) ; _ : _ = std.block_result(ok) ; }
+	step_b : block = { i : std.u64 = std.pointers.load(idx_cell) ; ni : std.u64 = std.integer.add(i, one) ; _ : std.u64 = std.pointers.store(idx_cell, ni) ; _ : _ = std.block_result(std.nothing) ; }
+	body_b : block = { i : std.u64 = std.pointers.load(idx_cell) ; val : std.u64 = std.integer.add(base_v, i) ; _ : _ = std.block_result(val) ; }
+	arr : u64_arr4 = std.for(init_b, cond_b, step_b, body_b)
+	arr2 : u64_arr4 = std.insert_element(arr, dyn_idx, rep_v)
+	i0_c : std.pointer_sized = 0
+	i3_c : std.pointer_sized = 3
+	a0 : std.u64 = std.extract_element(arr, i0_c)
+	orig2 : std.u64 = std.extract_element(arr, dyn_idx)
+	new2 : std.u64 = std.extract_element(arr2, dyn_idx)
+	a3 : std.u64 = std.extract_element(arr2, i3_c)
+	// With a=10, b=20, dyn_idx=2, flag=1: fx=10, fy=20, chosen=25, plus 25 extra + array(100+102+77+103=382) => 10+20+25+25+382 = 462
+	c25 : std.u64 = 25
+	v25 : std.u64 = std.comptime_to_runtime(c25)
+	s1 : std.u64 = std.integer.add(fx, fy)
+	s2 : std.u64 = std.integer.add(s1, chosen)
+	s3 : std.u64 = std.integer.add(s2, v25)
+	s4 : std.u64 = std.integer.add(s3, a0)
+	s5 : std.u64 = std.integer.add(s4, orig2)
+	s6 : std.u64 = std.integer.add(s5, new2)
+	out : std.u64 = std.integer.add(s6, a3)
+	_ : _ = std.return(out)
+}
+
+c10 : std.u64 = 10
+c20 : std.u64 = 20
+c2_ps : std.pointer_sized = 2
+c1_u1 : std.u1 = 1
+a : std.u64 = std.comptime_to_runtime(c10)
+b : std.u64 = std.comptime_to_runtime(c20)
+di : std.pointer_sized = std.comptime_to_runtime(c2_ps)
+fl : std.u1 = std.comptime_to_runtime(c1_u1)
+res : std.u64 = run_all(a, b, di, fl)
+_ : void = mizu.debug_print(res)
+_ : _ = std.halt()

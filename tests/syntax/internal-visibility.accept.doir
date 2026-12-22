@@ -1,0 +1,4 @@
+export ns : namespace = {
+	internal hidden : T = 1
+	shown : T = 2
+}

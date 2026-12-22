@@ -1,0 +1,6 @@
+// Reaching `std.unreachable()` during comptime evaluation is a compile error (`C-Interpret`).
+boom : () -> void = {
+	_ : void = std.unreachable()
+}
+_ : void = boom()
+_ : void = std.halt()

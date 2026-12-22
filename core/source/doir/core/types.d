@@ -332,11 +332,43 @@ size_t runtimeVariadicFixedCount(ref doir.core.evaluation.Evaluation evaluation,
 			|| def.unique == doir.core.components.ast.ReservedUnique.block
 			|| def.unique == doir.core.components.ast.ReservedUnique.pack))
 			continue;
-		if ((flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
+		if (isComptimeParameter(evaluation, parameter, paramType))
 			continue;
 		++fixedCount;
 	}
 	return fixedCount;
+}
+
+/// Reports whether function parameter `parameter` (or its resolved `paramType`) requires compile-time specialization via `Flags.AlwaysComptime` (`C-Specialize`, `F-ComptimeParam`).
+///
+/// Params:
+///   evaluation = Core evaluation holding the entity store.
+///   parameter = Parameter declaration entity id, or `ecrs.registry.invalidEntity`.
+///   paramType = Resolved parameter type entity id, or `ecrs.registry.invalidEntity`.
+///
+/// Returns: True when `Flags.AlwaysComptime` is set on `parameter` or `paramType`.
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.components.ast;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable parameter = ecrs.context.addEntity(store);
+/// assert(!isComptimeParameter(evaluation, parameter, ecrs.registry.invalidEntity));
+/// assert(doir.core.builders.addFlags(store, parameter, doir.core.components.ast.Flags.AlwaysComptime));
+/// assert(isComptimeParameter(evaluation, parameter, ecrs.registry.invalidEntity));
+/// ---
+bool isComptimeParameter(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parameter, ecrs.registry.EntityId paramType) {
+	if (parameter != ecrs.registry.invalidEntity
+		&& (flagsAt(evaluation, parameter, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
+		return true;
+	return paramType != ecrs.registry.invalidEntity
+		&& (flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
 }
 
 /// The flags of `e` a read at `at` sees: those the parser wrote and every modifier applied before `at` (`M-Flag`, `C-Order`); `doir.core.positions.end` sees every one.
@@ -754,6 +786,9 @@ private bool sameFunctionInputs(ref doir.core.evaluation.Evaluation evaluation, 
 	if (firstParams.length != secondParams.length) return false;
 	auto store = evaluation.store;
 	foreach (i; 0 .. firstParams.length) {
+		if (isComptimeParameter(evaluation, firstParams[i], ecrs.registry.invalidEntity)
+			!= isComptimeParameter(evaluation, secondParams[i], ecrs.registry.invalidEntity))
+			return false;
 		auto firstLayout = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, firstParams[i]);
 		auto secondLayout = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, secondParams[i]);
 		if (firstLayout is null || secondLayout is null) return false;
@@ -780,9 +815,15 @@ private bool sameReturns(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	return compare(evaluation, firstLayout.type, y.type, assumed);
 }
 
+private ecrs.registry.EntityId directAbiOf(ref const ecrs.context.Context store, ecrs.registry.EntityId typeEntity) {
+	if (const ov = ecrs.context.findComponent!(doir.core.components.types.AbiOverride)(store, typeEntity))
+		return ov.abiNamespace == ecrs.registry.invalidEntity ? ecrs.registry.invalidEntity : through(store, ov.abiNamespace);
+	return ecrs.registry.invalidEntity;
+}
+
 // S-Struct, read coinductively: a pair already under comparison is assumed equal (TF-Self).
 // bounded: `IL-Chain`, the pairs `assumed` holds
-private bool compare(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId firstType, ecrs.registry.EntityId secondType, ref fp.dynarray.DynamicArray!Assumed assumed) {
+private bool compare(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId firstType, ecrs.registry.EntityId secondType, ref fp.dynarray.DynamicArray!Assumed assumed, bool ignoreOuterAbi = false) {
 	auto store = evaluation.store;
 	// Each is evaluated before it is read: an unfolded base type has no shape yet, and a fold may make it an alias (A-Bind).
 	demand(evaluation, firstType);
@@ -825,6 +866,7 @@ private bool compare(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 			}
 			return fieldsOf(evaluation, firstType, fieldEntity) && fieldsOf(evaluation, secondType, formerEntity) && sameTypes(evaluation, fp.dynarray.slice(fieldEntity), fp.dynarray.slice(formerEntity), assumed);
 		case Shape.function_:
+			if (!ignoreOuterAbi && directAbiOf(*store, firstType) != directAbiOf(*store, secondType)) return false;
 			immutable firstVariadic = (flagsAt(evaluation, firstType, doir.core.positions.end) & doir.core.components.ast.Flags.RuntimeVariadic) != 0;
 			immutable secondVariadic = (flagsAt(evaluation, secondType, doir.core.positions.end) & doir.core.components.ast.Flags.RuntimeVariadic) != 0;
 			if (firstVariadic != secondVariadic) return false;
@@ -859,6 +901,40 @@ bool equivalent(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.En
 	fp.dynarray.DynamicArray!Assumed assumed;
 	scope(exit) fp.dynarray.free(assumed);
 	return compare(evaluation, firstType, secondType, assumed);
+}
+
+/// Like `equivalent`, but ignores any top-level `AbiOverride` directly attached to `firstType` or `secondType` while still checking ABI equivalence on nested parameter and return types (`ABI-Ptr`).
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   firstType = The first type entity id.
+///   secondType = The second type entity id.
+///
+/// Returns: True when `firstType` and `secondType` are structurally equivalent ignoring any outermost `AbiOverride`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.components.types;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable abiNs = ecrs.context.addEntity(store);
+/// immutable firstType = ecrs.context.addEntity(store), secondType = ecrs.context.addEntity(store);
+/// ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, firstType);
+/// ecrs.context.addComponent!(doir.core.components.ast.FunctionInputs)(store, firstType);
+/// ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, secondType);
+/// ecrs.context.addComponent!(doir.core.components.ast.FunctionInputs)(store, secondType);
+/// *ecrs.context.addComponent!(doir.core.components.types.AbiOverride)(store, firstType) = doir.core.components.types.AbiOverride([abiNs]);
+/// assert(!equivalent(evaluation, firstType, secondType));
+/// assert(equivalentIgnoringAbi(evaluation, firstType, secondType));
+/// ---
+bool equivalentIgnoringAbi(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId firstType, ecrs.registry.EntityId secondType) {
+	fp.dynarray.DynamicArray!Assumed assumed;
+	scope(exit) fp.dynarray.free(assumed);
+	return compare(evaluation, firstType, secondType, assumed, true);
 }
 
 /// Reports whether `typeEntity` (following aliases) is the Level-0 poison sentinel `compiler.error_type` (`S-Error`).
@@ -982,9 +1058,11 @@ bool rememberFormerResult(ref ecrs.context.Context store, ecrs.registry.EntityId
 			return false;
 		}
 	auto results = ecrs.context.ensureComponent!FormerResults(store, formerEntity);
-	if (results !is null && fp.dynarray.pushBack(results.entries, entry)) return true;
-	entry.finalize();
-	return false;
+	if (results is null) {
+		entry.finalize();
+		return false;
+	}
+	return fp.dynarray.pushBack(results.entries, entry);
 }
 
 /// Computes the bit layout of a fixed-width SIMD vector of `laneCount` elements with element layout `element` (`SIMD-Vector`): `size = laneCount * element.size`, `alignment = max(element.alignment, min(nextPow2(size), 128))`.
@@ -1070,8 +1148,12 @@ ecrs.registry.EntityId constructed(ref doir.core.evaluation.Evaluation evaluatio
 			&& doir.core.evaluation.wrote!(doir.core.components.ast.Flags)(evaluation, made);
 	}
 	auto results = built ? ecrs.context.ensureComponent!FormerResults(*store, former) : null;
-	if (results !is null && fp.dynarray.pushBack(results.entries, entry) && doir.core.evaluation.wrote!FormerResults(evaluation, former)) return made;
-	entry.finalize();
+	if (results is null) {
+		entry.finalize();
+	} else if (fp.dynarray.pushBack(results.entries, entry)) {
+		if (doir.core.evaluation.wrote!FormerResults(evaluation, former)) return made;
+		cast(void) fp.dynarray.removeLast(results.entries, 1);
+	}
 	if (made != ecrs.registry.invalidEntity && evaluation.demand.createEntity is null) ecrs.context.removeEntity(*store, made);
 	evaluation.refused = true;
 	return ecrs.registry.invalidEntity;
@@ -1323,4 +1405,58 @@ version(unittest) {
 	assert(doir.core.evaluation.stateOf(evaluation, root, doir.core.evaluation.Question.value) == doir.core.evaluation.State.unasked, "detached lowered root is not semantically evaluated");
 	assert(doir.core.evaluation.stateOf(evaluation, stmt, doir.core.evaluation.Question.value) == doir.core.evaluation.State.unasked, "detached lowered child statement is not semantically evaluated");
 	assert(doir.core.evaluation.stateOf(evaluation, provenanceStmt, doir.core.evaluation.Question.value) == doir.core.evaluation.State.unasked, "entity with LoweredFrom is not semantically evaluated");
+}
+
+@system unittest { // ABI-Ptr: function types and function_pointers carry direct AbiOverride in structural identity, while equivalentIgnoringAbi ignores only the outermost function ABI
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	auto evaluation = doir.core.evaluation.Evaluation(&store);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable i64Type = ecrs.context.addEntity(store);
+	*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, i64Type) = doir.core.components.ast.TypeDefinition(64, 64);
+
+	static ecrs.registry.EntityId makeUnaryFnType(ref ecrs.context.Context context, ecrs.registry.EntityId paramType, ecrs.registry.EntityId retType) {
+		immutable fnType = ecrs.context.addEntity(context);
+		immutable paramEntity = ecrs.context.addEntity(context);
+		*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(context, fnType) = doir.core.components.ast.TypeDefinition(0, 8);
+		*ecrs.context.addComponent!(doir.core.components.ast.TypeOf)(context, paramEntity) = doir.core.components.ast.TypeOf([paramType]);
+		auto inputs = ecrs.context.addComponent!(doir.core.components.ast.FunctionInputs)(context, fnType);
+		assert(fp.dynarray.pushBack(inputs.related, paramEntity), "adds function param");
+		*ecrs.context.addComponent!(doir.core.components.ast.FunctionReturn)(context, fnType) = doir.core.components.ast.FunctionReturn([retType]);
+		return fnType;
+	}
+	static ecrs.registry.EntityId makeFnPtrType(ref ecrs.context.Context context, ecrs.registry.EntityId pointeeFn) {
+		immutable ptrType = ecrs.context.addEntity(context);
+		*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(context, ptrType) = doir.core.components.ast.TypeDefinition(64, 64);
+		*ecrs.context.addComponent!(doir.core.components.types.PointerInformation)(context, ptrType) = doir.core.components.types.PointerInformation([pointeeFn], 0, doir.core.components.types.PointerKind.functionPointer);
+		return ptrType;
+	}
+
+	immutable altAbi = ecrs.context.addEntity(store);
+	immutable sysvAbi = ecrs.context.addEntity(store);
+	immutable fnDefault = makeUnaryFnType(store, i64Type, i64Type);
+	immutable fnAlt = makeUnaryFnType(store, i64Type, i64Type);
+	immutable fnAltSecond = makeUnaryFnType(store, i64Type, i64Type);
+	immutable ptrDefault = makeFnPtrType(store, fnDefault);
+	immutable ptrAlt = makeFnPtrType(store, fnAlt);
+	immutable ptrAltSecond = makeFnPtrType(store, fnAltSecond);
+
+	assert(equivalent(evaluation, fnDefault, fnAlt), "matching default function types are equivalent");
+	assert(equivalent(evaluation, ptrDefault, ptrAlt), "matching default function pointers are equivalent");
+
+	*ecrs.context.addComponent!(doir.core.components.types.AbiOverride)(store, fnAlt) = doir.core.components.types.AbiOverride([altAbi]);
+	*ecrs.context.addComponent!(doir.core.components.types.AbiOverride)(store, fnAltSecond) = doir.core.components.types.AbiOverride([altAbi]);
+	assert(!equivalent(evaluation, fnDefault, fnAlt), "default vs alternate ABI function types are distinct");
+	assert(!equivalent(evaluation, ptrDefault, ptrAlt), "default vs alternate ABI function_pointers are distinct");
+	assert(equivalent(evaluation, fnAlt, fnAltSecond), "identical alternate ABI function types are equivalent");
+	assert(equivalent(evaluation, ptrAlt, ptrAltSecond), "identical alternate ABI function_pointers are equivalent");
+	assert(equivalentIgnoringAbi(evaluation, fnDefault, fnAlt), "equivalentIgnoringAbi accepts outermost ABI difference");
+
+	// Nested callback pointer ABI differences are never ignored by equivalentIgnoringAbi.
+	immutable outerDefaultCb = makeUnaryFnType(store, ptrDefault, i64Type);
+	immutable outerAltCb = makeUnaryFnType(store, ptrAlt, i64Type);
+	*ecrs.context.addComponent!(doir.core.components.types.AbiOverride)(store, outerAltCb) = doir.core.components.types.AbiOverride([sysvAbi]);
+	assert(!equivalent(evaluation, outerDefaultCb, outerAltCb), "nested callback ABI difference rejects equivalent");
+	assert(!equivalentIgnoringAbi(evaluation, outerDefaultCb, outerAltCb), "equivalentIgnoringAbi rejects nested callback ABI mismatch");
 }

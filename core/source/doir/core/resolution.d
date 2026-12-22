@@ -531,7 +531,7 @@ private Found lookupFirst(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 }
 
 // How many namespaces one merged namespace may be written as (R-Merge); more are not searched.
-private enum size_t maxMerged = 32;
+private enum size_t maxMerged = 256;
 
 // `entity` and every namespace it merges with (R-Merge), including those of its name in any block its parent merges with: `std.integer` in two `std` blocks.
 // bounded: maxMerged entries, and the nesting of namespaces, each step one block outward

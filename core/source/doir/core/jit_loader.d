@@ -452,10 +452,7 @@ private bool recordDefinedSymbols(ref const doir.core.emission.PlacedObject plac
 		auto ownedName = fp.string.clone(nameSlice);
 		if (ownedName.isNull && nameSlice.length > 0) return false;
 		auto entry = LoadedSymbol([symbol.entity], ownedName.isNull ? fp.string.String.init : ownedName.get, address);
-		if (!fp.dynarray.pushBack(image.symbols, entry)) {
-			fp.string.free(entry.name);
-			return false;
-		}
+		if (!fp.dynarray.pushBack(image.symbols, entry)) return false;
 	}
 	return true;
 }

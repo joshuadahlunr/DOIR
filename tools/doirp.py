@@ -70,9 +70,9 @@ def merge(first, second):
 
 
 def identifiers(node):
-	"""Every `Identifier` node under `node`, in source order."""
+	"""Every `Path` or standalone `Identifier` node under `node`, in source order."""
 	for child in node.nodes:
-		if child.name == "Identifier":
+		if child.name in ("Path", "Identifier"):
 			yield child
 		else:
 			yield from identifiers(child)
@@ -232,7 +232,8 @@ class Lowering:
 			return Statement(hoists, f"_ : {dst_type} = {value.text}", tag, value, is_terminator=value.is_tail)
 		name = inner.child("Identifier")
 		name_text = self.text(name)
-		export = "export " if inner.child("exported") else ""
+		vis_node = inner.child("exported")
+		export = f"{self.text(vis_node).strip()} " if vis_node else ""
 		form = inner.child("inferred") or inner.child("declared")
 		if form.name == "inferred":
 			hoists, final_type, text, span = self.decl_value(form.child("expr"), None)
@@ -392,7 +393,7 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 			if inner.name == "type_call":
 				hoists, call_args = self.call_args(inner.child("call_suffix"))
 				tmp = self.fresh("_t_type")
-				hoists.append((f"{tmp} : type = {self.text(inner.child('Identifier'))}({', '.join(call_args)})", span_of(inner)))
+				hoists.append((f"{tmp} : type = {self.text(inner.child('Path'))}({', '.join(call_args)})", span_of(inner)))
 				return hoists, tmp, span_of(inner)
 			return [], self.text(inner), span_of(inner)
 		finally:
@@ -411,11 +412,11 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 		finally:
 			self.in_type_expr -= 1
 		parameter, built, condition, message = self.fresh("_t_type"), self.fresh("_t_type"), self.fresh("_c"), self.fresh("_c")
-		span, former = span_of(node), self.text(node.child("Identifier"))
+		span, former = span_of(node), self.text(node.child("Path"))
 		prologue += hoists + [
 			(f"{built} : type = {former}({', '.join(call_args)})", span),
 			(f"{condition} : std.u1 = std.types.is_same_type({parameter}, {built})", span),
-			(f'{message} : std.c_string = "D-Assert: {owner} has a type {former} did not build; give it one that {former} built"', span),
+			(f'{message} : std.null_terminated_string = "D-Assert: {owner} has a type {former} did not build; give it one that {former} built"', span),
 			(f"_ : void = std.diagnostics.assert({condition}, {message})", span),
 		]
 		return parameter
@@ -449,7 +450,7 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 			else:
 				type_hoists, type_str, _ = self.type(type_node)
 				hoists += type_hoists
-			default = param_node.child("Constant") or (param_node.children("Identifier")[1:] or [None])[0]
+			default = param_node.child("Constant") or param_node.child("Path")
 			parameters.append(f"{name} : {type_str}" + (f" = {self.text(default)}" if default else ""))
 			names.add(name)
 		return_node = node.child("plus_type")
@@ -497,7 +498,7 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 			call_args = [self.ensure_name(left, hoists)]
 			mod_node = pipe.child("call_modifier")
 			mod_prefix = f"{self.text(mod_node).strip()} " if mod_node else ""
-			fn = pipe.child("Identifier")
+			fn = pipe.child("Path")
 			end = span_of(fn)
 			call = pipe.child("call_suffix")
 			if call:
@@ -520,7 +521,7 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 			hoists += right_hoists
 			left_name = self.ensure_name(left, hoists)
 			right_name = self.ensure_name(right, hoists)
-			left = Value(f"{self.text(infix.child('Identifier'))}({left_name}, {right_name})", merge(left.span, right.span))
+			left = Value(f"{self.text(infix.child('Path'))}({left_name}, {right_name})", merge(left.span, right.span))
 		return hoists, left
 
 	def call_expr(self, node):
@@ -574,7 +575,7 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 		if inner.name == "plus_block":
 			text, span = self.block(inner, "std.block_result")
 			return [], Value(text, span, is_block=True)
-		return [], Value(self.text(inner), span_of(inner), is_name=inner.name == "Identifier", is_constant=inner.name == "Constant")
+		return [], Value(self.text(inner), span_of(inner), is_name=inner.name in ("Path", "Identifier"), is_constant=inner.name == "Constant")
 
 
 def preprocess(source, filename="", auto_runtime=True):

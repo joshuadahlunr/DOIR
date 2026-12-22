@@ -91,7 +91,7 @@ export std : namespace = {
 			size_bits : (e: compiler.entity) -> compiler.pointer_sized
 			align_bits : (e: compiler.entity) -> compiler.pointer_sized
 			stride_bits : (e: compiler.entity) -> compiler.pointer_sized
-			pointed_to_type : (e: compiler.entity) -> compiler.entity
+			element_type : (e: compiler.entity) -> compiler.entity
 			field_offset_bits : (e: compiler.entity, field: compiler.entity) -> compiler.pointer_sized
 		}
 		numbers : namespace = {
@@ -107,7 +107,7 @@ export std : namespace = {
 	}
 
 	reinterpret_bits : (Tin: deduced type, in: Tin, Tout: deduced type) -> Tout
-	copy : (T: type, v: T) -> T
+	copy : (T: deduced type, v: T) -> T
 	comptime_to_runtime : (T: deduced type, v: T) -> T
 
 	// Control-flow terminators, labels, and branches (`B-Inline`, `B-Defer`, `B-Label`).
@@ -117,15 +117,15 @@ export std : namespace = {
 	block_result : (T: deduced type, value: T) -> T
 	place_label : () -> compiler.entity
 	halt : ()
-	jump_relative : (instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
-	jump_to : (destination: compiler.entity) -> compiler.byte_pointer
-	jump_relative_if : (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
-	jump_to_if : (condition: machine.u1, destination: compiler.entity) -> compiler.byte_pointer
+	jump_relative : (instructions_to_jump: machine.pointer_sized) -> void
+	jump_to : (destination: compiler.entity) -> void
+	jump_relative_if : (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> void
+	jump_to_if : (condition: machine.u1, destination: compiler.entity) -> void
 
 	// Pointer loads, stores, offsets, and null (`MEM-Load`).
 	pointers : namespace = {
-		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue
-		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue
+		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, alignment: machine.pointer_sized = 0) -> Tvalue
+		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, alignment: machine.pointer_sized = 0) -> Tvalue
 		offset : (Tptr: deduced type, pointer: Tptr, byte_offset: machine.pointer_difference) -> Tptr
 		load_field : (Tptr: deduced type, Tvalue: deduced type, object: Tptr, field: compiler.entity) -> Tvalue
 		store_field : (Tptr: deduced type, Tvalue: deduced type, object: Tptr, field: compiler.entity, value: Tvalue) -> Tvalue
@@ -142,8 +142,8 @@ export std : namespace = {
 		load : (T: deduced type, stack_offset: machine.pointer_sized) -> T
 		store : (T: deduced type, value: T, stack_offset: machine.pointer_sized) -> T
 		push : (amount: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer
-		pop : (amount: machine.pointer_sized) -> compiler.byte_pointer
-		allocate : (T: type) -> _
+		restore : (pointer: compiler.byte_pointer) -> void
+		allocate : (T: type, alignment_bytes: machine.pointer_sized = 0) -> _
 		top : () -> compiler.byte_pointer
 	}
 
@@ -151,9 +151,9 @@ export std : namespace = {
 	integer : namespace = {
 		add : (T: deduced type, a: T, b: T) -> T
 		is_less : (T: deduced type, a: T, b: T) -> machine.u1
+		bitwise_and : (T: deduced type, a: T, b: T) -> T
+		bitwise_not : (T: deduced type, v: T) -> T
 	}
-	bitwise_and : (T: deduced type, a: T, b: T) -> T
-	bitwise_not : (T: deduced type, v: T) -> T
 }
 
 // Optional hardware overrides (`I-Extern`): uncomment inside a second `export std : namespace = { ... }` to replace software bodies in `std/standard.emulated.doir`.
@@ -162,7 +162,7 @@ export std : namespace = {
 //   would_overflow.add, subtract, multiply, divide, remainder, shift_left, negate, truncate
 
 // Optional structured control flow and loop results (`B-If`, `B-Loop`):
-//   if, while, for, loop_size, free_loop_result
+//   if, while, for
 
 // Optional pointer helpers:
 //   pointers.element_pointer, pointers.difference, pointers.is_null
@@ -171,7 +171,7 @@ export std : namespace = {
 //   integer.is_equal, is_not_equal, is_less_equal, is_greater, is_greater_equal
 
 // Optional integer arithmetic:
-//   integer.subtract, multiply, divide, remainder, negate, max, min, is_negative, is_positive
+//   integer.subtract, multiply, divide, remainder, negate, maximum, minimum, is_negative, is_positive
 
 // Optional IEEE 754 float comparisons (`N-Float`):
 //   float.is_equal, is_not_equal, is_less, is_less_equal, is_greater, is_greater_equal
@@ -181,7 +181,7 @@ export std : namespace = {
 //   numbers.float_convert, square_root, is_infinite, is_not_a_number
 
 // Optional shift, bitwise, and logical operations:
-//   shift_left, shift_right, bitwise_xor, bitwise_or, logical_not, logical_and, logical_or
+//   integer.shift_left, integer.shift_right, integer.bitwise_xor, integer.bitwise_or, logical_not, logical_and, logical_or
 
 // Optional SIMD vector lane and bitwise overrides (`SIMD-Vector`, `SIMD-Legalize`):
 //   vector.splat, extract_lane, insert_lane, shuffle_bytes, lane_bitmask, bitwise_and, bitwise_or, bitwise_xor, select_bits

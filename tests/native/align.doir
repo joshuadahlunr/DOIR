@@ -4,11 +4,11 @@
 
 S64 : type = {
 	a : std.u8
-	b : std.numbers.u32
+	b : std.u32
 }
 SUnaligned : type = {
 	a : std.u8
-	b : std.numbers.u32
+	b : std.u32
 }
 c512 : std.pointer_sized = 512
 _ : type = std.types.set_alignment_bits(S64, c512)
@@ -22,17 +22,17 @@ eq_al : std.u1 = std.integer.is_equal(s64_align, c512)
 eq_st : std.u1 = std.integer.is_equal(s64_stride, c512)
 same_struct : std.u1 = std.types.is_same_type(S64, SUnaligned)
 diff_struct : std.u1 = std.logical_not(same_struct)
-m_sz : std.c_string = "S64 size_bits == 512"
-m_al : std.c_string = "S64 align_bits == 512"
-m_st : std.c_string = "S64 stride_bits == 512"
-m_diff : std.c_string = "S64 and SUnaligned are distinct types"
+m_sz : std.null_terminated_string = "S64 size_bits == 512"
+m_al : std.null_terminated_string = "S64 align_bits == 512"
+m_st : std.null_terminated_string = "S64 stride_bits == 512"
+m_diff : std.null_terminated_string = "S64 and SUnaligned are distinct types"
 _ : void = std.diagnostics.assert(eq_sz, m_sz)
 _ : void = std.diagnostics.assert(eq_al, m_al)
 _ : void = std.diagnostics.assert(eq_st, m_st)
 _ : void = std.diagnostics.assert(diff_struct, m_diff)
 
 // Over-aligned scalar distinct copy and array stride check.
-AlignedU32 : type = std.types.distinct_copy(std.numbers.u32)
+AlignedU32 : type = std.types.distinct_copy(std.u32)
 _ : type = std.types.set_alignment_bits(AlignedU32, c512)
 c3 : std.pointer_sized = 3
 c1536 : std.pointer_sized = 1536
@@ -41,30 +41,30 @@ arr_sz : std.pointer_sized = std.types.size_bits(AlignedArr3)
 arr_al : std.pointer_sized = std.types.align_bits(AlignedArr3)
 eq_asz : std.u1 = std.integer.is_equal(arr_sz, c1536)
 eq_aal : std.u1 = std.integer.is_equal(arr_al, c512)
-m_asz : std.c_string = "array(AlignedU32, 3) size_bits == 1536"
-m_aal : std.c_string = "array(AlignedU32, 3) align_bits == 512"
+m_asz : std.null_terminated_string = "array(AlignedU32, 3) size_bits == 1536"
+m_aal : std.null_terminated_string = "array(AlignedU32, 3) align_bits == 512"
 _ : void = std.diagnostics.assert(eq_asz, m_asz)
 _ : void = std.diagnostics.assert(eq_aal, m_aal)
 
 u8_ptr : type = std.types.pointer(std.u8)
 s64_ptr : type = std.types.pointer(S64)
-u64_ptr : type = std.types.pointer(std.numbers.u64)
+u64_ptr : type = std.types.pointer(std.u64)
 
 c64 : std.pointer_sized = 64
 c128 : std.pointer_sized = 128
 c256 : std.pointer_sized = 256
 
-seed_u64_t : type = (slot: u64_ptr, value: std.numbers.u64) -> std.numbers.u64
+seed_u64_t : type = (slot: u64_ptr, value: std.u64) -> std.u64
 _ : type = std.types.always_comptime(seed_u64_t)
 seed_u64 : seed_u64_t = {
-	out : std.numbers.u64 = std.pointers.store(slot, value)
+	out : std.u64 = std.pointers.store(slot, value)
 	_ : _ = std.return(out)
 }
 
 // Misaligning 1-byte prefixes force padding before every aligned slot in `.bss`, `.data`, `.tdata`, `.tbss`.
 g_bss_pad : u8_ptr = std.static.allocate(std.u8)
 g_s64 : s64_ptr = std.static.allocate(S64)
-g_bss128 : u64_ptr = std.static.allocate_aligned(std.numbers.u64, c128)
+g_bss128 : u64_ptr = std.static.allocate(std.u64, c128)
 
 g_data_pad : u8_ptr = std.static.allocate(std.u8)
 c1_u8 : std.u8 = 1
@@ -75,42 +75,42 @@ seed_u8 : seed_u8_t = {
 	_ : _ = std.return(out)
 }
 _ : std.u8 = seed_u8(g_data_pad, c1_u8)
-g_data64 : u64_ptr = std.static.allocate_aligned(std.numbers.u64, c64)
-c777 : std.numbers.u64 = 777
-_ : std.numbers.u64 = seed_u64(g_data64, c777)
+g_data64 : u64_ptr = std.static.allocate(std.u64, c64)
+c777 : std.u64 = 777
+_ : std.u64 = seed_u64(g_data64, c777)
 
 t_tbss_pad : u8_ptr = std.static.allocate_thread_local(std.u8)
-t_tbss64 : u64_ptr = std.static.allocate_thread_local_aligned(std.numbers.u64, c64)
+t_tbss64 : u64_ptr = std.static.allocate_thread_local(std.u64, c64)
 
 t_tdata_pad : u8_ptr = std.static.allocate_thread_local(std.u8)
 _ : std.u8 = seed_u8(t_tdata_pad, c1_u8)
-t_tdata64 : u64_ptr = std.static.allocate_thread_local_aligned(std.numbers.u64, c64)
-c888 : std.numbers.u64 = 888
-_ : std.numbers.u64 = seed_u64(t_tdata64, c888)
+t_tdata64 : u64_ptr = std.static.allocate_thread_local(std.u64, c64)
+c888 : std.u64 = 888
+_ : std.u64 = seed_u64(t_tdata64, c888)
 
 // Nested callee with callee-saved register pressure to exercise aligned frame + spills.
-helper_t : type = (x: std.numbers.u64) -> std.numbers.u64
+helper_t : type = (x: std.u64) -> std.u64
 _ : type = std.types.never_comptime(helper_t)
 helper : helper_t = {
-	c1 : std.numbers.u64 = 1
-	one : std.numbers.u64 = std.comptime_to_runtime(c1)
-	out : std.numbers.u64 = std.integer.add(x, one)
+	c1 : std.u64 = 1
+	one : std.u64 = std.comptime_to_runtime(c1)
+	out : std.u64 = std.integer.add(x, one)
 	_ : _ = std.return(out)
 }
 
-check_fn_t : type = (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64) -> std.u1
+check_fn_t : type = (a: std.u64, b: std.u64, c: std.u64) -> std.u1
 _ : type = std.types.never_comptime(check_fn_t)
 check_align : check_fn_t = {
 	s_pad : u8_ptr = std.stack.allocate(std.u8)
 	s1 : s64_ptr = std.stack.allocate(S64)
-	s2 : u64_ptr = std.stack.allocate_aligned(std.numbers.u64, c256)
-	h1 : std.numbers.u64 = helper(a)
-	h2 : std.numbers.u64 = helper(b)
-	h3 : std.numbers.u64 = helper(c)
-	sum0 : std.numbers.u64 = std.integer.add(h1, h2)
-	sum : std.numbers.u64 = std.integer.add(sum0, h3)
-	_ : std.numbers.u64 = std.pointers.store(s2, sum)
-	loaded_s2 : std.numbers.u64 = std.pointers.load(s2)
+	s2 : u64_ptr = std.stack.allocate(std.u64, c256)
+	h1 : std.u64 = helper(a)
+	h2 : std.u64 = helper(b)
+	h3 : std.u64 = helper(c)
+	sum0 : std.u64 = std.integer.add(h1, h2)
+	sum : std.u64 = std.integer.add(sum0, h3)
+	_ : std.u64 = std.pointers.store(s2, sum)
+	loaded_s2 : std.u64 = std.pointers.load(s2)
 
 	rt_gs64 : s64_ptr = std.comptime_to_runtime(g_s64)
 	rt_gb128 : u64_ptr = std.comptime_to_runtime(g_bss128)
@@ -118,8 +118,8 @@ check_align : check_fn_t = {
 	rt_tb64 : u64_ptr = std.comptime_to_runtime(t_tbss64)
 	rt_td64 : u64_ptr = std.comptime_to_runtime(t_tdata64)
 
-	val_gd64 : std.numbers.u64 = std.pointers.load(rt_gd64)
-	val_td64 : std.numbers.u64 = std.pointers.load(rt_td64)
+	val_gd64 : std.u64 = std.pointers.load(rt_gd64)
+	val_td64 : std.u64 = std.pointers.load(rt_td64)
 
 	a_s1 : std.pointer_sized = std.reinterpret_bits(s1)
 	a_s2 : std.pointer_sized = std.reinterpret_bits(s2)
@@ -155,22 +155,46 @@ check_align : check_fn_t = {
 
 	ok_addr : std.u1 = std.integer.is_equal(all_rem, zero)
 	ok_sum : std.u1 = std.integer.is_equal(loaded_s2, sum)
-	c777_rt : std.numbers.u64 = std.comptime_to_runtime(c777)
-	c888_rt : std.numbers.u64 = std.comptime_to_runtime(c888)
+	c777_rt : std.u64 = std.comptime_to_runtime(c777)
+	c888_rt : std.u64 = std.comptime_to_runtime(c888)
 	ok_gd : std.u1 = std.integer.is_equal(val_gd64, c777_rt)
 	ok_td : std.u1 = std.integer.is_equal(val_td64, c888_rt)
+
+	// Unaligned `std.pointers.{load, store, load_volatile, store_volatile}` with explicit `alignment = 1` (Item 3.3e).
+	c16_arr : std.pointer_sized = 16
+	c1_align : std.pointer_sized = 1
+	u8_arr16 : type = std.types.array(std.u8, c16_arr)
+	u8_arr16_ptr : type = std.types.pointer(u8_arr16)
+	raw_buf : u8_arr16_ptr = std.stack.allocate(u8_arr16)
+	raw_bytes : u8_ptr = std.reinterpret_bits(raw_buf)
+	off1_rt : std.pointer_sized = std.comptime_to_runtime(c1_align)
+	unaligned_b : u8_ptr = std.pointers.element_pointer(raw_bytes, off1_rt)
+	unaligned_u64 : u64_ptr = std.reinterpret_bits(unaligned_b)
+	magic_c : std.u64 = 0x1122334455667788
+	magic_rt : std.u64 = std.comptime_to_runtime(magic_c)
+	_ : std.u64 = std.pointers.store(unaligned_u64, magic_rt, c1_align)
+	got_u : std.u64 = std.pointers.load(unaligned_u64, c1_align)
+	magic2_c : std.u64 = 0x8877665544332211
+	magic2_rt : std.u64 = std.comptime_to_runtime(magic2_c)
+	_ : std.u64 = std.pointers.store_volatile(unaligned_u64, magic2_rt, c1_align)
+	got_uv : std.u64 = std.pointers.load_volatile(unaligned_u64, c1_align)
+	ok_u1 : std.u1 = std.integer.is_equal(got_u, magic_rt)
+	ok_u2 : std.u1 = std.integer.is_equal(got_uv, magic2_rt)
+	ok_unaligned : std.u1 = std.logical_and(ok_u1, ok_u2)
+
 	p0 : std.u1 = std.logical_and(ok_addr, ok_sum)
 	p1 : std.u1 = std.logical_and(ok_gd, ok_td)
-	ok : std.u1 = std.logical_and(p0, p1)
+	p2 : std.u1 = std.logical_and(p0, p1)
+	ok : std.u1 = std.logical_and(p2, ok_unaligned)
 	_ : _ = std.return(ok)
 }
 
-k10 : std.numbers.u64 = 10
-k20 : std.numbers.u64 = 20
-k30 : std.numbers.u64 = 30
-r10 : std.numbers.u64 = std.comptime_to_runtime(k10)
-r20 : std.numbers.u64 = std.comptime_to_runtime(k20)
-r30 : std.numbers.u64 = std.comptime_to_runtime(k30)
+k10 : std.u64 = 10
+k20 : std.u64 = 20
+k30 : std.u64 = 30
+r10 : std.u64 = std.comptime_to_runtime(k10)
+r20 : std.u64 = std.comptime_to_runtime(k20)
+r30 : std.u64 = std.comptime_to_runtime(k30)
 passed : std.u1 = check_align(r10, r20, r30)
 
 ok_msg : std.byte_pointer = "align ok\n"

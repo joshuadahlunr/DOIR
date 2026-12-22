@@ -8,6 +8,6 @@ build_page_size : page_size_t = {
 size : std.pointer_sized = build_page_size()
 zero : std.pointer_sized = 0
 positive : std.u1 = std.is_less(zero, size)
-message : std.c_string = "OS-Comptime: the native operating system reports a page size at compile time"
+message : std.null_terminated_string = "OS-Comptime: the native operating system reports a page size at compile time"
 _ : void = std.diagnostics.assert(positive, message)
 _ : _ = std.halt()

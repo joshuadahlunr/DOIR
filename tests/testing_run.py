@@ -57,52 +57,52 @@ def check_comptime_multi_failure():
 		work = pathlib.Path(tmp)
 		t_rel = rel(STD_TESTING, work)
 		src = work / "comptime_multi_test.doir"
-		src.write_text(f"""t_path : std.c_string = "{t_rel}"
+		src.write_text(f"""t_path : std.null_terminated_string = "{t_rel}"
 _ : std.pointer_sized = std.import(t_path)
 
 t_pass : (ctx: testing.context_ptr) -> void = {{
-	lhs : std.numbers.u64 = 20
-	rhs : std.numbers.u64 = 22
-	got : std.numbers.u64 = std.integer.add(lhs, rhs)
-	want : std.numbers.u64 = 42
+	lhs : std.u64 = 20
+	rhs : std.u64 = 22
+	got : std.u64 = std.integer.add(lhs, rhs)
+	want : std.u64 = 42
 	ok : std.u1 = std.is_equal(got, want)
-	m : std.c_string = "sum should be 42"
+	m : std.null_terminated_string = "sum should be 42"
 	_ : std.u1 = testing.expect(ctx, ok, m)
 	_ : _ = std.return(std.nothing)
 }}
-tg_math : std.c_string = "math"
+tg_math : std.null_terminated_string = "math"
 _ : _ = testing.test_fn_with(t_pass, testing.stages.comptime, std.false, tg_math)
 
 t_soft_fail : (ctx: testing.context_ptr) -> void = {{
-	actual_sum : std.numbers.u64 = 10
-	expected_sum : std.numbers.u64 = 99
+	actual_sum : std.u64 = 10
+	expected_sum : std.u64 = 99
 	sum_matches : std.u1 = std.is_equal(actual_sum, expected_sum)
-	m1 : std.c_string = "soft eq mismatch"
+	m1 : std.null_terminated_string = "soft eq mismatch"
 	_ : std.u1 = testing.expect(ctx, sum_matches, m1)
 	bad_flag : std.u1 = std.false
-	m2 : std.c_string = "second soft failure in same test"
+	m2 : std.null_terminated_string = "second soft failure in same test"
 	_ : std.u1 = testing.expect(ctx, bad_flag, m2)
 	_ : _ = std.return(std.nothing)
 }}
-tg_soft : std.c_string = "soft"
+tg_soft : std.null_terminated_string = "soft"
 _ : _ = testing.test_fn_with(t_soft_fail, testing.stages.comptime, std.false, tg_soft)
 
 t_hard_fail : () -> void = {{
 	nope : std.u1 = std.false
-	m : std.c_string = "hard assert after soft test"
+	m : std.null_terminated_string = "hard assert after soft test"
 	_ : void = std.diagnostics.assert(nope, m)
 	_ : _ = std.return(std.nothing)
 }}
-tg_hard : std.c_string = "hard"
+tg_hard : std.null_terminated_string = "hard"
 _ : _ = testing.test_fn_with(t_hard_fail, testing.stages.comptime, std.false, tg_hard)
 
 t_expected_trap : () -> void = {{
 	nope : std.u1 = std.false
-	m : std.c_string = "intentional comptime trap"
+	m : std.null_terminated_string = "intentional comptime trap"
 	_ : void = std.diagnostics.assert(nope, m)
 	_ : _ = std.return(std.nothing)
 }}
-tg_trap : std.c_string = "trap"
+tg_trap : std.null_terminated_string = "trap"
 _ : _ = testing.test_fn_with(t_expected_trap, testing.stages.comptime, std.true, tg_trap)
 """, encoding="utf-8")
 
@@ -137,16 +137,16 @@ _ : _ = testing.test_fn_with(t_expected_trap, testing.stages.comptime, std.true,
 
 		# Production build (`doir <file>`) does NOT run unit_tests (zero production overhead).
 		prod_src = work / "prod_only.doir"
-		prod_src.write_text(f"""t_path : std.c_string = "{t_rel}"
+		prod_src.write_text(f"""t_path : std.null_terminated_string = "{t_rel}"
 _ : std.pointer_sized = std.import(t_path)
 
 t_never_runs_in_prod : () -> void = {{
 	nope : std.u1 = std.false
-	m : std.c_string = "must not fail production build"
+	m : std.null_terminated_string = "must not fail production build"
 	_ : void = std.diagnostics.assert(nope, m)
 	_ : _ = std.return(std.nothing)
 }}
-tg_prod : std.c_string = "prod"
+tg_prod : std.null_terminated_string = "prod"
 _ : _ = testing.test_fn_with(t_never_runs_in_prod, testing.stages.comptime, std.false, tg_prod)
 
 _ : compiler.level = compiler.levels.set_host(targets.mizu)
@@ -166,110 +166,110 @@ def check_multi_target_runners():
 		work = pathlib.Path(tmp)
 		t_rel = rel(STD_TESTING, work)
 		src = work / "suite_test.doir"
-		src.write_text(f"""t_path : std.c_string = "{t_rel}"
+		src.write_text(f"""t_path : std.null_terminated_string = "{t_rel}"
 _ : std.pointer_sized = std.import(t_path)
 
 // Pure helper usable identically at comptime and runtime (`H-Det`).
-tri_sum_t : type = (n: std.numbers.u64) -> std.numbers.u64
+tri_sum_t : type = (n: std.u64) -> std.u64
 tri_sum : tri_sum_t = {{
-	c0 : std.numbers.u64 = 0
-	c1 : std.numbers.u64 = 1
-	r0 : std.numbers.u64 = std.comptime_to_runtime_if_needed(c0)
-	r1 : std.numbers.u64 = std.comptime_to_runtime_if_needed(c1)
-	u64_ptr : type = std.types.pointer(std.numbers.u64)
-	acc_s : u64_ptr = std.stack.allocate(std.numbers.u64)
-	i_s : u64_ptr = std.stack.allocate(std.numbers.u64)
-	_ : std.numbers.u64 = std.pointers.store(acc_s, r0)
-	_ : std.numbers.u64 = std.pointers.store(i_s, r1)
+	c0 : std.u64 = 0
+	c1 : std.u64 = 1
+	r0 : std.u64 = std.comptime_to_runtime_if_needed(c0)
+	r1 : std.u64 = std.comptime_to_runtime_if_needed(c1)
+	u64_ptr : type = std.types.pointer(std.u64)
+	acc_s : u64_ptr = std.stack.allocate(std.u64)
+	i_s : u64_ptr = std.stack.allocate(std.u64)
+	_ : std.u64 = std.pointers.store(acc_s, r0)
+	_ : std.u64 = std.pointers.store(i_s, r1)
 	cond : block = {{
-		i : std.numbers.u64 = std.pointers.load(i_s)
+		i : std.u64 = std.pointers.load(i_s)
 		ok : std.u1 = std.integer.is_less_equal(i, n)
 		_ : _ = std.block_result(ok)
 	}}
 	step : block = {{
-		i : std.numbers.u64 = std.pointers.load(i_s)
-		acc : std.numbers.u64 = std.pointers.load(acc_s)
-		nacc : std.numbers.u64 = std.integer.add(acc, i)
-		ni : std.numbers.u64 = std.integer.add(i, r1)
-		_ : std.numbers.u64 = std.pointers.store(acc_s, nacc)
-		_ : std.numbers.u64 = std.pointers.store(i_s, ni)
+		i : std.u64 = std.pointers.load(i_s)
+		acc : std.u64 = std.pointers.load(acc_s)
+		nacc : std.u64 = std.integer.add(acc, i)
+		ni : std.u64 = std.integer.add(i, r1)
+		_ : std.u64 = std.pointers.store(acc_s, nacc)
+		_ : std.u64 = std.pointers.store(i_s, ni)
 		_ : _ = std.block_result(std.nothing)
 	}}
 	_ : void = std.while(cond, step)
-	out : std.numbers.u64 = std.pointers.load(acc_s)
+	out : std.u64 = std.pointers.load(acc_s)
 	_ : _ = std.return(out)
 }}
 
-c10 : std.numbers.u64 = 10
-ct_tri10 : std.numbers.u64 = tri_sum(c10)
+c10 : std.u64 = 10
+ct_tri10 : std.u64 = tri_sum(c10)
 
 // 1. Dual-stage `stages.both` `H-Det` parity test.
 test_hdet_tri : (ctx: testing.context_ptr) -> void = {{
-	n_val : std.numbers.u64 = std.comptime_to_runtime_if_needed(c10)
-	got : std.numbers.u64 = tri_sum(n_val)
-	c55 : std.numbers.u64 = 55
-	want : std.numbers.u64 = std.comptime_to_runtime_if_needed(c55)
+	n_val : std.u64 = std.comptime_to_runtime_if_needed(c10)
+	got : std.u64 = tri_sum(n_val)
+	c55 : std.u64 = 55
+	want : std.u64 = std.comptime_to_runtime_if_needed(c55)
 	ok : std.u1 = std.is_equal(got, want)
-	m1 : std.c_string = "tri_sum(10) must equal 55"
+	m1 : std.null_terminated_string = "tri_sum(10) must equal 55"
 	_ : std.u1 = testing.expect(ctx, ok, m1)
-	m2 : std.c_string = "comptime and runtime must agree (H-Det)"
+	m2 : std.null_terminated_string = "comptime and runtime must agree (H-Det)"
 	_ : std.u1 = testing.expect_hdet_parity(ctx, ct_tri10, got, m2)
 	_ : _ = std.return(std.nothing)
 }}
-tg1 : std.c_string = "math,hdet"
+tg1 : std.null_terminated_string = "math,hdet"
 _ : _ = testing.test_fn_with(test_hdet_tri, testing.stages.both, std.false, tg1)
 
 // 2. Runtime-only context test.
 test_rt_math : (ctx: testing.context_ptr) -> void = {{
-	c6 : std.numbers.u64 = 6
-	c7 : std.numbers.u64 = 7
-	c42 : std.numbers.u64 = 42
-	c99 : std.numbers.u64 = 99
-	r6 : std.numbers.u64 = std.comptime_to_runtime(c6)
-	r7 : std.numbers.u64 = std.comptime_to_runtime(c7)
-	r42 : std.numbers.u64 = std.comptime_to_runtime(c42)
-	r99 : std.numbers.u64 = std.comptime_to_runtime(c99)
-	prod : std.numbers.u64 = std.integer.multiply(r6, r7)
+	c6 : std.u64 = 6
+	c7 : std.u64 = 7
+	c42 : std.u64 = 42
+	c99 : std.u64 = 99
+	r6 : std.u64 = std.comptime_to_runtime(c6)
+	r7 : std.u64 = std.comptime_to_runtime(c7)
+	r42 : std.u64 = std.comptime_to_runtime(c42)
+	r99 : std.u64 = std.comptime_to_runtime(c99)
+	prod : std.u64 = std.integer.multiply(r6, r7)
 	prod_ok : std.u1 = std.is_equal(prod, r42)
-	m1 : std.c_string = "6 * 7 == 42"
+	m1 : std.null_terminated_string = "6 * 7 == 42"
 	_ : std.u1 = testing.expect(ctx, prod_ok, m1)
-	m2 : std.c_string = "42 != 99"
+	m2 : std.null_terminated_string = "42 != 99"
 	_ : std.u1 = testing.expect_not_equal(ctx, prod, r99, m2)
 	_ : _ = std.return(std.nothing)
 }}
-tg2 : std.c_string = "math,fast"
+tg2 : std.null_terminated_string = "math,fast"
 _ : _ = testing.test_fn_with(test_rt_math, testing.stages.runtime, std.false, tg2)
 
 // 3. Zero-argument runtime test.
 test_void_smoke : () -> void = {{
 	_ : _ = std.return(std.nothing)
 }}
-tg3 : std.c_string = "smoke,fast"
+tg3 : std.null_terminated_string = "smoke,fast"
 _ : _ = testing.test_fn_with(test_void_smoke, testing.stages.runtime, std.false, tg3)
 
 // 4. Fourth runtime test for parallel worker pool coverage (`--jobs=4`).
 test_parallel_work : (ctx: testing.context_ptr) -> void = {{
-	c100 : std.numbers.u64 = 100
-	r100 : std.numbers.u64 = std.comptime_to_runtime(c100)
-	got : std.numbers.u64 = tri_sum(r100)
-	c5050 : std.numbers.u64 = 5050
-	r5050 : std.numbers.u64 = std.comptime_to_runtime(c5050)
+	c100 : std.u64 = 100
+	r100 : std.u64 = std.comptime_to_runtime(c100)
+	got : std.u64 = tri_sum(r100)
+	c5050 : std.u64 = 5050
+	r5050 : std.u64 = std.comptime_to_runtime(c5050)
 	ok : std.u1 = std.is_equal(got, r5050)
-	m : std.c_string = "tri_sum(100) == 5050"
+	m : std.null_terminated_string = "tri_sum(100) == 5050"
 	_ : std.u1 = testing.expect(ctx, ok, m)
 	_ : _ = std.return(std.nothing)
 }}
-tg4 : std.c_string = "parallel,fast"
+tg4 : std.null_terminated_string = "parallel,fast"
 _ : _ = testing.test_fn_with(test_parallel_work, testing.stages.runtime, std.false, tg4)
 
 // 5. Comptime IR verifier unit test (`testing.expect_ir_valid` -> `compiler.builder.verify`).
 test_ir_valid_check : (ctx: testing.context_ptr) -> void = {{
 	fn_e : compiler.entity = compiler.entity_of(tri_sum)
-	m : std.c_string = "tri_sum IR must satisfy IR-Invariants"
+	m : std.null_terminated_string = "tri_sum IR must satisfy IR-Invariants"
 	_ : std.u1 = testing.expect_ir_valid(ctx, fn_e, m)
 	_ : _ = std.return(std.nothing)
 }}
-tg5 : std.c_string = "ir"
+tg5 : std.null_terminated_string = "ir"
 _ : _ = testing.test_fn_with(test_ir_valid_check, testing.stages.comptime, std.false, tg5)
 """, encoding="utf-8")
 
@@ -340,9 +340,9 @@ def check_posix_expect_trap():
 
 		# 1. Passing death tests (attribute `expect_trap = 1` + inline `testing_posix.expect_trap` + normal test after).
 		src_ok = work / "trap_ok_test.doir"
-		src_ok.write_text(f"""t_path : std.c_string = "{t_rel}"
+		src_ok.write_text(f"""t_path : std.null_terminated_string = "{t_rel}"
 _ : std.pointer_sized = std.import(t_path)
-tp_path : std.c_string = "{tp_rel}"
+tp_path : std.null_terminated_string = "{tp_rel}"
 _ : std.pointer_sized = std.import(tp_path)
 
 do_halt : () -> void = {{
@@ -352,23 +352,23 @@ do_halt : () -> void = {{
 test_attr_death : () -> void = {{
 	_ : _ = std.halt()
 }}
-tg_d : std.c_string = "death"
+tg_d : std.null_terminated_string = "death"
 _ : _ = testing.test_fn_with(test_attr_death, testing.stages.runtime, std.true, tg_d)
 
 test_inline_death : (ctx: testing.context_ptr) -> void = {{
 	h_ct : testing.void_test_ptr = std.functions.address(do_halt)
 	h_rt : testing.void_test_ptr = std.comptime_to_runtime(h_ct)
-	m : std.c_string = "do_halt must trap in child process"
+	m : std.null_terminated_string = "do_halt must trap in child process"
 	_ : std.u1 = testing_posix.expect_trap(ctx, h_rt, m)
 	_ : _ = std.return(std.nothing)
 }}
 _ : _ = testing.test_fn_with(test_inline_death, testing.stages.runtime, std.false, tg_d)
 
 test_after_death_survives : (ctx: testing.context_ptr) -> void = {{
-	c1 : std.numbers.u64 = 1
-	r1 : std.numbers.u64 = std.comptime_to_runtime(c1)
+	c1 : std.u64 = 1
+	r1 : std.u64 = std.comptime_to_runtime(c1)
 	ok : std.u1 = std.is_equal(r1, r1)
-	m : std.c_string = "parent runner survived death test"
+	m : std.null_terminated_string = "parent runner survived death test"
 	_ : std.u1 = testing.expect(ctx, ok, m)
 	_ : _ = std.return(std.nothing)
 }}
@@ -385,13 +385,13 @@ _ : _ = testing.test_fn_with(test_after_death_survives, testing.stages.runtime, 
 
 		# 2. Failing death test: marked `expect_trap = 1` but returns cleanly without trapping.
 		src_miss = work / "trap_miss_test.doir"
-		src_miss.write_text(f"""t_path : std.c_string = "{t_rel}"
+		src_miss.write_text(f"""t_path : std.null_terminated_string = "{t_rel}"
 _ : std.pointer_sized = std.import(t_path)
 
 test_missed_trap : () -> void = {{
 	_ : _ = std.return(std.nothing)
 }}
-tg_d : std.c_string = "death"
+tg_d : std.null_terminated_string = "death"
 _ : _ = testing.test_fn_with(test_missed_trap, testing.stages.runtime, std.true, tg_d)
 """, encoding="utf-8")
 		r_miss = run_cmd([str(DOIR), "test", "--target=x86_linux", "--json", str(src_miss)], work)
@@ -413,33 +413,33 @@ def check_directory_discovery_and_doirp():
 		t_rel = rel(STD_TESTING, work)
 
 		# Non-test helper file (must NOT be auto-picked by directory scan, and `doir_test` is 1 during `doir test`).
-		(work / "helper.doir").write_text("""export add_two : (x: std.numbers.u64) -> std.numbers.u64 = {
-	c2 : std.numbers.u64 = 2
-	r2 : std.numbers.u64 = std.comptime_to_runtime_if_needed(c2)
-	out : std.numbers.u64 = std.integer.add(x, r2)
+		(work / "helper.doir").write_text("""export add_two : (x: std.u64) -> std.u64 = {
+	c2 : std.u64 = 2
+	r2 : std.u64 = std.comptime_to_runtime_if_needed(c2)
+	out : std.u64 = std.integer.add(x, r2)
 	_ : _ = std.return(out)
 }
 """, encoding="utf-8")
 
-		(work / "a_core_test.doir").write_text(f"""t_path : std.c_string = "{t_rel}"
+		(work / "a_core_test.doir").write_text(f"""t_path : std.null_terminated_string = "{t_rel}"
 _ : std.pointer_sized = std.import(t_path)
-h_path : std.c_string = "helper.doir"
+h_path : std.null_terminated_string = "helper.doir"
 _ : std.pointer_sized = std.import(h_path)
 
 // Verify `doir test` injected `-D"doir_test : compiler.bit = 1"`.
 dt_one : compiler.bit = 1
 dt_ok : std.u1 = std.integer.is_equal(doir_test, dt_one)
-dt_msg : std.c_string = "doir test must define doir_test = 1"
+dt_msg : std.null_terminated_string = "doir test must define doir_test = 1"
 _ : void = std.diagnostics.assert(dt_ok, dt_msg)
 
 test_from_doir : (ctx: testing.context_ptr) -> void = {{
-	c40 : std.numbers.u64 = 40
-	r40 : std.numbers.u64 = std.comptime_to_runtime_if_needed(c40)
-	got : std.numbers.u64 = add_two(r40)
-	c42 : std.numbers.u64 = 42
-	r42 : std.numbers.u64 = std.comptime_to_runtime_if_needed(c42)
+	c40 : std.u64 = 40
+	r40 : std.u64 = std.comptime_to_runtime_if_needed(c40)
+	got : std.u64 = add_two(r40)
+	c42 : std.u64 = 42
+	r42 : std.u64 = std.comptime_to_runtime_if_needed(c42)
 	ok : std.u1 = std.is_equal(got, r42)
-	m : std.c_string = "add_two(40) == 42"
+	m : std.null_terminated_string = "add_two(40) == 42"
 	_ : std.u1 = testing.expect(ctx, ok, m)
 	_ : _ = std.return(std.nothing)
 }}
@@ -447,16 +447,16 @@ _ : _ = testing.test_fn(test_from_doir)
 """, encoding="utf-8")
 
 		# DOIR+ unit test file (`*_test.doirp`).
-		(work / "b_plus_test.doirp").write_text(f"""t_path : std.c_string = "{t_rel}"
+		(work / "b_plus_test.doirp").write_text(f"""t_path : std.null_terminated_string = "{t_rel}"
 _ : std.pointer_sized = std.import(t_path)
 
 test_from_doirp : (ctx: testing.context_ptr) -> void = {{
-	a := 19 : std.numbers.u64
-	b := 23 : std.numbers.u64
+	a := 19 : std.u64
+	b := 23 : std.u64
 	sum := std.integer.add(a, b)
-	want := 42 : std.numbers.u64
+	want := 42 : std.u64
 	ok := std.is_equal(sum, want)
-	testing.expect(ctx, ok, "DOIR+ unit test 19 + 23 == 42" : std.c_string)
+	testing.expect(ctx, ok, "DOIR+ unit test 19 + 23 == 42" : std.null_terminated_string)
 	std.return(std.nothing)
 }}
 _ : _ = testing.test_fn(test_from_doirp)
@@ -486,46 +486,46 @@ def check_bind_pass_and_build_script():
 		t_rel = rel(STD_TESTING, work)
 
 		# Test suite using `testing.run_discovered_tests()` rewritten by the `std.testing.synthesize_runner` bind_pass!
-		(work / "fs_suite.doir").write_text(f"""t_path : std.c_string = "{t_rel}"
+		(work / "fs_suite.doir").write_text(f"""t_path : std.null_terminated_string = "{t_rel}"
 _ : std.pointer_sized = std.import(t_path)
 
 test_freestanding_one : (ctx: testing.context_ptr) -> void = {{
-	c5 : std.numbers.u64 = 5
-	c7 : std.numbers.u64 = 7
-	c12 : std.numbers.u64 = 12
-	r5 : std.numbers.u64 = std.comptime_to_runtime(c5)
-	r7 : std.numbers.u64 = std.comptime_to_runtime(c7)
-	r12 : std.numbers.u64 = std.comptime_to_runtime(c12)
-	s : std.numbers.u64 = std.integer.add(r5, r7)
+	c5 : std.u64 = 5
+	c7 : std.u64 = 7
+	c12 : std.u64 = 12
+	r5 : std.u64 = std.comptime_to_runtime(c5)
+	r7 : std.u64 = std.comptime_to_runtime(c7)
+	r12 : std.u64 = std.comptime_to_runtime(c12)
+	s : std.u64 = std.integer.add(r5, r7)
 	ok : std.u1 = std.is_equal(s, r12)
-	m : std.c_string = "5 + 7 == 12"
+	m : std.null_terminated_string = "5 + 7 == 12"
 	_ : std.u1 = testing.expect(ctx, ok, m)
 	_ : _ = std.return(std.nothing)
 }}
-tg_fs : std.c_string = "fs"
+tg_fs : std.null_terminated_string = "fs"
 _ : _ = testing.test_fn_with(test_freestanding_one, testing.stages.runtime, std.false, tg_fs)
 
-run_fs_t : type = () -> std.numbers.u64
+run_fs_t : type = () -> std.u64
 _ : type = std.types.never_comptime(run_fs_t)
 run_fs : run_fs_t = {{
-	f : std.numbers.u64 = testing.run_discovered_tests()
+	f : std.u64 = testing.run_discovered_tests()
 	_ : _ = std.return(f)
 }}
 e_run : compiler.entity = compiler.entity_of(run_fs)
 bp_fs : compiler.attributes.core.block_passes = compiler.attributes.core.block_passes(testing.pass_names.synthesize_runner)
 _ : compiler.attributes.core.block_passes = compiler.attributes.set(e_run, compiler.attributes.core.id_block_passes, bp_fs)
 
-failed : std.numbers.u64 = run_fs()
-z64 : std.numbers.u64 = 0
-z64_rt : std.numbers.u64 = std.comptime_to_runtime(z64)
+failed : std.u64 = run_fs()
+z64 : std.u64 = 0
+z64_rt : std.u64 = std.comptime_to_runtime(z64)
 bad : std.u1 = std.integer.is_not_equal(failed, z64_rt)
-c0 : std.numbers.u8 = 0
-c1 : std.numbers.u8 = 1
-r0 : std.numbers.u8 = std.comptime_to_runtime(c0)
-r1 : std.numbers.u8 = std.comptime_to_runtime(c1)
+c0 : std.u8 = 0
+c1 : std.u8 = 1
+r0 : std.u8 = std.comptime_to_runtime(c0)
+r1 : std.u8 = std.comptime_to_runtime(c1)
 b1 : block = {{ _ : _ = std.block_result(r1) ; }}
 b0 : block = {{ _ : _ = std.block_result(r0) ; }}
-code : std.numbers.u8 = std.if(bad, b1, b0)
+code : std.u8 = std.if(bad, b1, b0)
 _ : void = std.os.process.exit(code)
 """, encoding="utf-8")
 

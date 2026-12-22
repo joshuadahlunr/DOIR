@@ -10,5 +10,5 @@ g : () -> std.u8 = {
 got : std.u8 = f()
 eight : std.u8 = 8
 same : std.u1 = std.is_equal(got, eight)
-message : std.c_string = "R-Order: f resolves g declared below it and returns 7, so this assertion fails"
+message : std.null_terminated_string = "R-Order: f resolves g declared below it and returns 7, so this assertion fails"
 _ : void = std.diagnostics.assert(same, message)

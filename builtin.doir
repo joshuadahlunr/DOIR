@@ -2,7 +2,7 @@
 // Register additional backends, passes, or frontends here, or in the optional user overlay (`$DOIR_BUILTIN`, `$XDG_CONFIG_HOME/doir/builtin.doir`, or `~/.config/doir/builtin.doir`).
 // Inactive targets registered here are pruned lazily before pasting and evaluation, so extra backends add no compile-time cost to builds that do not reference them.
 
-x86_linux_backend : namespace = {
+export x86_linux_backend : namespace = {
 	arch_path : compiler.byte_pointer = "architectures/architecture.x86.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
 	abi_path : compiler.byte_pointer = "abis/abi.x86_64.sysv.doir"
@@ -16,6 +16,30 @@ x86_linux_backend : namespace = {
 	elf_reloc_glob_dat : compiler.pointer_sized = 6
 	format_path : compiler.byte_pointer = "formats/format.elf.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+	export abis : namespace = {
+		preserve_xmm_path : compiler.byte_pointer = "abis/abi.x86_64.preserve_xmm.doir"
+		_ : compiler.pointer_sized = compiler.paste_file(preserve_xmm_path)
+	}
+}
+
+export x86_linux_dwarf_backend : namespace = {
+	arch_path : compiler.byte_pointer = "architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "abis/abi.x86_64.sysv.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "os/os.linux.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program"
+	elf_machine : compiler.pointer_sized = 62
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = "/lib64/ld-linux-x86-64.so.2"
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	format_path : compiler.byte_pointer = "formats/format.elf_dwarf.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+	export abis : namespace = {
+		preserve_xmm_path : compiler.byte_pointer = "abis/abi.x86_64.preserve_xmm.doir"
+		_ : compiler.pointer_sized = compiler.paste_file(preserve_xmm_path)
+	}
 }
 
 mizu_backend : namespace = {
@@ -32,7 +56,7 @@ mizu_backend : namespace = {
 	_ : compiler.pointer_sized = compiler.paste_file(format_path)
 }
 
-c11_backend : namespace = {
+export c11_backend : namespace = {
 	arch_path : compiler.byte_pointer = "architectures/architecture.c.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
 	abi_path : compiler.byte_pointer = "abis/abi.c.doir"
@@ -43,12 +67,59 @@ c11_backend : namespace = {
 	header_path : compiler.byte_pointer = ""
 	format_path : compiler.byte_pointer = "formats/format.c.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+	export abis : namespace = {
+		export sysv : namespace = {}
+	}
+}
+
+export x86_32_linux_backend : namespace = {
+	arch_path : compiler.byte_pointer = "architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "abis/abi.x86_32.sysv.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "os/os.linux.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program32"
+	elf_machine : compiler.pointer_sized = 3
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = "/lib/ld-linux.so.2"
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	format_path : compiler.byte_pointer = "formats/format.elf.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+
+export x86_freestanding_backend : namespace = {
+	arch_path : compiler.byte_pointer = "architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "abis/abi.x86_64.sysv.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program.elf"
+	elf_machine : compiler.pointer_sized = 62
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = ""
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	format_path : compiler.byte_pointer = "formats/format.elf.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
 }
 
 export targets : namespace = {
 	export x86_linux : compiler.level = compiler.levels.make(x86_linux_backend)
 	_ : compiler.level = compiler.levels.lower_to(x86_linux, compiler.levels.builtin, x86_linux_backend.machine.schedule)
 	_ : compiler.level = compiler.levels.lower_to(std.level, x86_linux, x86_linux_backend.machine.std_schedule)
+
+	export x86_linux_dwarf : compiler.level = compiler.levels.make(x86_linux_dwarf_backend)
+	_ : compiler.level = compiler.levels.lower_to(x86_linux_dwarf, compiler.levels.builtin, x86_linux_dwarf_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, x86_linux_dwarf, x86_linux_dwarf_backend.machine.std_schedule)
+
+	export x86_32_linux : compiler.level = compiler.levels.make(x86_32_linux_backend)
+	_ : compiler.level = compiler.levels.lower_to(x86_32_linux, compiler.levels.builtin, x86_32_linux_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, x86_32_linux, x86_32_linux_backend.machine.std_schedule)
+
+	export x86_freestanding : compiler.level = compiler.levels.make(x86_freestanding_backend)
+	_ : compiler.level = compiler.levels.lower_to(x86_freestanding, compiler.levels.builtin, x86_freestanding_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, x86_freestanding, x86_freestanding_backend.machine.std_schedule)
 
 	export mizu : compiler.level = compiler.levels.make(mizu_backend)
 	_ : compiler.level = compiler.levels.lower_to(mizu, compiler.levels.builtin, mizu_backend.machine.schedule)

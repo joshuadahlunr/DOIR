@@ -1,0 +1,181 @@
+// Verifies Slice 5A (`1.2` + `3.1`): stack-free `divmod_gpr`/`shift_gpr`/`rotate_gpr` via `clobber_registers`,
+// live-value preservation across clobbering ops, callee-saved `rbx` save on `cpuid`, and x86-64 SSA inline-assembly wrappers.
+
+u32_ptr : type = std.types.pointer(std.u32)
+n4 : std.pointer_sized = 4
+u32_arr4 : type = std.types.array(std.u32, n4)
+u32_arr4_ptr : type = std.types.pointer(u32_arr4)
+
+// Exported so `native_run.py` can verify `objdump -d` emits `idiv` without stack push/pop save/restore sequences.
+export div_only : (a: std.i64, b: std.i64) -> std.i64 = {
+	q : std.i64 = std.integer.divide(a, b)
+	_ : _ = std.return(q)
+}
+
+export shift_only : (a: std.u64, b: std.u64) -> std.u64 = {
+	s : std.u64 = std.shift_left(a, b)
+	_ : _ = std.return(s)
+}
+
+// Keeps 6 parameters live across divide, remainder, shifts, rotates, rdtsc, and cpuid to verify clobber eviction and callee-saved rbx preservation.
+stress_clobbers : (a: std.i64, b: std.i64, c: std.i64, d: std.i64, e: std.i64, f: std.i64) -> std.i64 = {
+	q : std.i64 = std.integer.divide(a, b)
+	r : std.i64 = std.integer.remainder(a, b)
+	au : std.u64 = std.reinterpret_bits(a)
+	cu : std.u64 = std.reinterpret_bits(c)
+	shl_v : std.u64 = std.shift_left(au, cu)
+	shr_v : std.u64 = std.shift_right(shl_v, cu)
+	rot_l : std.u64 = std.integer.rotate_left(au, cu)
+	rot_r : std.u64 = std.integer.rotate_right(rot_l, cu)
+	_ : void = x64.pause()
+	_ : void = x64.mfence()
+	_ : void = x64.lfence()
+	_ : void = x64.sfence()
+	t1 : std.u64 = x64.rdtsc()
+	_ : void = x64.pause()
+	t2 : std.u64 = x64.rdtsc()
+	// Verify rdtsc non-zero and monotonic.
+	zero_u : std.u64 = 0
+	z_rt : std.u64 = std.comptime_to_runtime(zero_u)
+	t1_ok : std.u1 = std.integer.is_greater(t1, z_rt)
+	t2_ok : std.u1 = std.integer.is_greater_equal(t2, t1)
+	tsc_ok : std.u1 = std.logical_and(t1_ok, t2_ok)
+	bad_tsc : block = {
+		err : std.i64 = -10
+		err_rt : std.i64 = std.comptime_to_runtime(err)
+		_ : _ = std.return(err_rt)
+	}
+	ok_tsc : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(tsc_ok, ok_tsc, bad_tsc)
+
+	// Run cpuid leaf 0 (clobbers rax, rbx, rcx, rdx) while a..f, q, r, shr_v, rot_r stay live.
+	regs : u32_arr4_ptr = std.stack.allocate(u32_arr4)
+	regs_bp : std.byte_pointer = std.reinterpret_bits(regs)
+	l0 : std.u32 = 0
+	l0_rt : std.u32 = std.comptime_to_runtime(l0)
+	_ : void = x64.cpuid(l0_rt, l0_rt, regs_bp)
+	regs_u32 : u32_ptr = std.reinterpret_bits(regs_bp)
+	eax_val : std.u32 = std.pointers.load(regs_u32)
+	one32 : std.u32 = 1
+	one32_rt : std.u32 = std.comptime_to_runtime(one32)
+	cpuid_ok : std.u1 = std.integer.is_greater_equal(eax_val, one32_rt)
+	bad_cpuid : block = {
+		err : std.i64 = -11
+		err_rt : std.i64 = std.comptime_to_runtime(err)
+		_ : _ = std.return(err_rt)
+	}
+	ok_cpuid : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(cpuid_ok, ok_cpuid, bad_cpuid)
+
+	// Verify shr_v == au and rot_r == au.
+	sh_ok : std.u1 = std.integer.is_equal(shr_v, au)
+	rt_ok : std.u1 = std.integer.is_equal(rot_r, au)
+	both_ok : std.u1 = std.logical_and(sh_ok, rt_ok)
+	bad_sh : block = {
+		err : std.i64 = -12
+		err_rt : std.i64 = std.comptime_to_runtime(err)
+		_ : _ = std.return(err_rt)
+	}
+	ok_sh : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(both_ok, ok_sh, bad_sh)
+
+	// Combine all 6 live parameters + q + r to verify none were clobbered.
+	s1 : std.i64 = std.integer.add(q, r)
+	s2 : std.i64 = std.integer.add(s1, a)
+	s3 : std.i64 = std.integer.add(s2, b)
+	s4 : std.i64 = std.integer.add(s3, c)
+	s5 : std.i64 = std.integer.add(s4, d)
+	s6 : std.i64 = std.integer.add(s5, e)
+	s7 : std.i64 = std.integer.add(s6, f)
+	_ : _ = std.return(s7)
+}
+
+v100 : std.i64 = 100
+v7 : std.i64 = 7
+v3 : std.i64 = 3
+v11 : std.i64 = 11
+v13 : std.i64 = 13
+v17 : std.i64 = 17
+a_rt : std.i64 = std.comptime_to_runtime(v100)
+b_rt : std.i64 = std.comptime_to_runtime(v7)
+c_rt : std.i64 = std.comptime_to_runtime(v3)
+d_rt : std.i64 = std.comptime_to_runtime(v11)
+e_rt : std.i64 = std.comptime_to_runtime(v13)
+f_rt : std.i64 = std.comptime_to_runtime(v17)
+
+d_res : std.i64 = div_only(a_rt, b_rt)
+s_au : std.u64 = 5
+s_bu : std.u64 = 4
+s_au_rt : std.u64 = std.comptime_to_runtime(s_au)
+s_bu_rt : std.u64 = std.comptime_to_runtime(s_bu)
+s_res : std.u64 = shift_only(s_au_rt, s_bu_rt)
+
+// Expected: div_only(100, 7) = 14, shift_only(5, 4) = 80
+// stress_clobbers(100, 7, 3, 11, 13, 17): q=14, r=2 -> 14+2+100+7+3+11+13+17 = 167
+got : std.i64 = stress_clobbers(a_rt, b_rt, c_rt, d_rt, e_rt, f_rt)
+
+// Test Linux x86-64 direct syscall0(SYS_getpid = 39) -> pid > 0.
+sys_getpid : std.u64 = 39
+sys_getpid_rt : std.u64 = std.comptime_to_runtime(sys_getpid)
+pid : std.i64 = x64.syscall0(sys_getpid_rt)
+
+exp_d : std.i64 = 14
+exp_d_rt : std.i64 = std.comptime_to_runtime(exp_d)
+exp_s : std.u64 = 80
+exp_s_rt : std.u64 = std.comptime_to_runtime(exp_s)
+exp_g : std.i64 = 167
+exp_g_rt : std.i64 = std.comptime_to_runtime(exp_g)
+z64 : std.i64 = 0
+z64_rt : std.i64 = std.comptime_to_runtime(z64)
+
+ok1 : std.u1 = std.integer.is_equal(d_res, exp_d_rt)
+ok2 : std.u1 = std.integer.is_equal(s_res, exp_s_rt)
+ok3 : std.u1 = std.integer.is_equal(got, exp_g_rt)
+ok4 : std.u1 = std.integer.is_greater(pid, z64_rt)
+ok12 : std.u1 = std.logical_and(ok1, ok2)
+ok34 : std.u1 = std.logical_and(ok3, ok4)
+all_ok : std.u1 = std.logical_and(ok12, ok34)
+
+pass_blk : block = {
+	// Write "inline_asm ok\n" directly via x64.syscall3(SYS_write = 1, fd = 1, buf, len = 14).
+	sys_write : std.u64 = 1
+	fd_out : std.u64 = 1
+	msg : std.byte_pointer = "inline_asm ok\n"
+	msg_ro : std.byte_pointer = std.static.allocate_read_only(msg)
+	msg_rt : std.byte_pointer = std.comptime_to_runtime(msg_ro)
+	msg_addr : std.u64 = std.reinterpret_bits(msg_rt)
+	msg_len : std.u64 = 14
+	sys_write_rt : std.u64 = std.comptime_to_runtime(sys_write)
+	fd_out_rt : std.u64 = std.comptime_to_runtime(fd_out)
+	msg_len_rt : std.u64 = std.comptime_to_runtime(msg_len)
+	written : std.i64 = x64.syscall3(sys_write_rt, fd_out_rt, msg_addr, msg_len_rt)
+	exp_w : std.i64 = 14
+	exp_w_rt : std.i64 = std.comptime_to_runtime(exp_w)
+	w_ok : std.u1 = std.integer.is_equal(written, exp_w_rt)
+	good_exit : block = {
+		code0 : std.u8 = 0
+		code0_rt : std.u8 = std.comptime_to_runtime(code0)
+		_ : void = std.os.process.exit(code0_rt)
+	}
+	bad_exit : block = {
+		code2 : std.u8 = 2
+		code2_rt : std.u8 = std.comptime_to_runtime(code2)
+		_ : void = std.os.process.exit(code2_rt)
+	}
+	_ : void = std.if(w_ok, good_exit, bad_exit)
+	_ : _ = std.block_result(std.nothing)
+}
+
+fail_blk : block = {
+	code1 : std.u8 = 1
+	code1_rt : std.u8 = std.comptime_to_runtime(code1)
+	_ : void = std.os.process.exit(code1_rt)
+}
+
+_ : void = std.if(all_ok, pass_blk, fail_blk)

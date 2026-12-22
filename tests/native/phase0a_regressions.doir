@@ -1,0 +1,347 @@
+// backends: backends.linux_elf.doir
+// End-to-end regression suite for Phase 0A x86-64 codegen, SysV ABI lowering, incoming parameter normalization, and `.fini_array` execution.
+
+helper_name : std.null_terminated_string = "libphase0a_test.so"
+helper_lib : std.library = std.load_library(helper_name)
+
+Pad16 : type = {
+	a : std.i32
+}
+c128_bits : std.pointer_sized = 128
+_ : type = std.types.set_alignment_bits(Pad16, c128_bits)
+Pad16_ptr : type = std.types.pointer(Pad16)
+
+c80 : std.pointer_sized = 80
+Words80 : type = std.types.array(std.u64, c80)
+Big640 : type = {
+	words : Words80
+}
+Big640_ptr : type = std.types.pointer(Big640)
+
+c4 : std.pointer_sized = 4
+I64x4 : type = std.types.array(std.i64, c4)
+Aligned32 : type = {
+	a : I64x4
+}
+c256_bits : std.pointer_sized = 256
+_ : type = std.types.set_alignment_bits(Aligned32, c256_bits)
+Aligned32_ptr : type = std.types.pointer(Aligned32)
+
+c_bump_pad16_t : type = (x: Pad16) -> Pad16
+c_bump_pad16 : c_bump_pad16_t
+_ : c_bump_pad16_t = std.functions.load_from_library(helper_lib, c_bump_pad16)
+
+c_sum_big640_t : type = (b: Big640) -> std.u64
+c_sum_big640 : c_sum_big640_t
+_ : c_sum_big640_t = std.functions.load_from_library(helper_lib, c_sum_big640)
+
+c_check_aligned32_t : type = (a0: std.i64, a1: std.i64, a2: std.i64, a3: std.i64, a4: std.i64, a5: std.i64, s1: std.i64, b: Aligned32) -> std.i64
+c_check_aligned32 : c_check_aligned32_t
+_ : c_check_aligned32_t = std.functions.load_from_library(helper_lib, c_check_aligned32)
+
+c_call_dirty_narrow_t : type = (fn_ptr: std.byte_pointer) -> std.i64
+c_call_dirty_narrow : c_call_dirty_narrow_t
+_ : c_call_dirty_narrow_t = std.functions.load_from_library(helper_lib, c_call_dirty_narrow)
+
+// 1. Signed-to-narrow-unsigned widening (`i8->u16`, `i8->u32`, `i16->u32`).
+check_widen_t : type = () -> std.u1
+_ : type = std.types.never_comptime(check_widen_t)
+check_widen : check_widen_t = {
+	cm1_8 : std.i8 = -1
+	cm1_16 : std.i16 = -1
+	v8 : std.i8 = std.comptime_to_runtime(cm1_8)
+	v16 : std.i16 = std.comptime_to_runtime(cm1_16)
+	w16 : std.u16 = std.numbers.widen(v8)
+	w32a : std.u32 = std.numbers.widen(v8)
+	w32b : std.u32 = std.numbers.widen(v16)
+	u64_a : std.u64 = std.numbers.widen(w16)
+	u64_b : std.u64 = std.numbers.widen(w32a)
+	u64_c : std.u64 = std.numbers.widen(w32b)
+	c65535 : std.u64 = 65535
+	c4294967295 : std.u64 = 4294967295
+	e16 : std.u64 = std.comptime_to_runtime(c65535)
+	e32 : std.u64 = std.comptime_to_runtime(c4294967295)
+	ok1 : std.u1 = std.integer.is_equal(u64_a, e16)
+	ok2 : std.u1 = std.integer.is_equal(u64_b, e32)
+	ok3 : std.u1 = std.integer.is_equal(u64_c, e32)
+	ok12 : std.u1 = std.logical_and(ok1, ok2)
+	out : std.u1 = std.logical_and(ok12, ok3)
+	_ : _ = std.return(out)
+}
+
+// 2. Unsigned 64-bit `float_convert` (`f32`/`f64` -> `u64` in `[2^63, 2^64)` and `< 2^63`).
+check_flt_to_u64_t : type = () -> std.u1
+_ : type = std.types.never_comptime(check_flt_to_u64_t)
+check_flt_to_u64 : check_flt_to_u64_t = {
+	b_d_lo : std.u64 = 0x43E0000000000000
+	b_d_hi : std.u64 = 0x43EFFFFFFFFFFFFF
+	b_f_lo : std.u32 = 0x5F000000
+	b_f_hi : std.u32 = 0x5F7FFFFF
+	c_small : std.f64 = 42.9
+	rd_lo_u : std.u64 = std.comptime_to_runtime(b_d_lo)
+	rd_hi_u : std.u64 = std.comptime_to_runtime(b_d_hi)
+	rf_lo_u : std.u32 = std.comptime_to_runtime(b_f_lo)
+	rf_hi_u : std.u32 = std.comptime_to_runtime(b_f_hi)
+	d_lo : std.f64 = std.reinterpret_bits(rd_lo_u)
+	d_hi : std.f64 = std.reinterpret_bits(rd_hi_u)
+	f_lo : std.f32 = std.reinterpret_bits(rf_lo_u)
+	f_hi : std.f32 = std.reinterpret_bits(rf_hi_u)
+	d_sm : std.f64 = std.comptime_to_runtime(c_small)
+
+	u_d_lo : std.u64 = std.numbers.float_convert(d_lo)
+	u_d_hi : std.u64 = std.numbers.float_convert(d_hi)
+	u_f_lo : std.u64 = std.numbers.float_convert(f_lo)
+	u_f_hi : std.u64 = std.numbers.float_convert(f_hi)
+	u_sm : std.u64 = std.numbers.float_convert(d_sm)
+
+	c_2p63 : std.u64 = 0x8000000000000000
+	c_d_hi : std.u64 = 0xFFFFFFFFFFFFF800
+	c_f_hi : std.u64 = 0xFFFFFF0000000000
+	c_42 : std.u64 = 42
+	e_2p63 : std.u64 = std.comptime_to_runtime(c_2p63)
+	e_d_hi : std.u64 = std.comptime_to_runtime(c_d_hi)
+	e_f_hi : std.u64 = std.comptime_to_runtime(c_f_hi)
+	e_42 : std.u64 = std.comptime_to_runtime(c_42)
+
+	ok1 : std.u1 = std.integer.is_equal(u_d_lo, e_2p63)
+	ok2 : std.u1 = std.integer.is_equal(u_d_hi, e_d_hi)
+	ok3 : std.u1 = std.integer.is_equal(u_f_lo, e_2p63)
+	ok4 : std.u1 = std.integer.is_equal(u_f_hi, e_f_hi)
+	ok5 : std.u1 = std.integer.is_equal(u_sm, e_42)
+	ok12 : std.u1 = std.logical_and(ok1, ok2)
+	ok34 : std.u1 = std.logical_and(ok3, ok4)
+	ok1234 : std.u1 = std.logical_and(ok12, ok34)
+	out : std.u1 = std.logical_and(ok1234, ok5)
+	_ : _ = std.return(out)
+}
+
+// 3. Float atomics (`load`, `store`, `exchange`, `compare_exchange_strong`) on `f32` and `f64`.
+f32_ptr : type = std.types.pointer(std.f32)
+f64_ptr : type = std.types.pointer(std.f64)
+check_float_atomics_t : type = () -> std.u1
+_ : type = std.types.never_comptime(check_float_atomics_t)
+check_float_atomics : check_float_atomics_t = {
+	sf : f32_ptr = std.stack.allocate(std.f32)
+	ef : f32_ptr = std.stack.allocate(std.f32)
+	sd : f64_ptr = std.stack.allocate(std.f64)
+	ed : f64_ptr = std.stack.allocate(std.f64)
+
+	cf1 : std.f32 = 1.5
+	cf2 : std.f32 = 2.75
+	cf3 : std.f32 = 9.25
+	cf_bad : std.f32 = 0.5
+	f1 : std.f32 = std.comptime_to_runtime(cf1)
+	f2 : std.f32 = std.comptime_to_runtime(cf2)
+	f3 : std.f32 = std.comptime_to_runtime(cf3)
+	fbad : std.f32 = std.comptime_to_runtime(cf_bad)
+
+	st_f : std.f32 = std.atomics.store(sf, f1, std.atomics.sequentially_consistent)
+	ld_f : std.f32 = std.atomics.load(sf, std.atomics.acquire)
+	ex_f : std.f32 = std.atomics.exchange(sf, f2, std.atomics.sequentially_consistent)
+	_ : std.f32 = std.pointers.store(ef, fbad)
+	cas_f_miss : std.u1 = std.atomics.compare_exchange_strong(sf, ef, f3, std.atomics.sequentially_consistent, std.atomics.acquire)
+	ef_updated : std.f32 = std.pointers.load(ef)
+	cas_f_hit : std.u1 = std.atomics.compare_exchange_strong(sf, ef, f3, std.atomics.sequentially_consistent, std.atomics.acquire)
+	fin_f : std.f32 = std.atomics.load(sf, std.atomics.acquire)
+
+	cd1 : std.f64 = 12.125
+	cd2 : std.f64 = -45.5
+	cd3 : std.f64 = 99.75
+	d1 : std.f64 = std.comptime_to_runtime(cd1)
+	d2 : std.f64 = std.comptime_to_runtime(cd2)
+	d3 : std.f64 = std.comptime_to_runtime(cd3)
+	st_d : std.f64 = std.atomics.store(sd, d1, std.atomics.sequentially_consistent)
+	ex_d : std.f64 = std.atomics.exchange(sd, d2, std.atomics.sequentially_consistent)
+	_ : std.f64 = std.pointers.store(ed, d2)
+	cas_d_hit : std.u1 = std.atomics.compare_exchange_strong(sd, ed, d3, std.atomics.sequentially_consistent, std.atomics.acquire)
+	fin_d : std.f64 = std.atomics.load(sd, std.atomics.acquire)
+
+	ok_f1 : std.u1 = std.float.is_equal(st_f, f1)
+	ok_f2 : std.u1 = std.float.is_equal(ld_f, f1)
+	ok_f3 : std.u1 = std.float.is_equal(ex_f, f1)
+	ok_f4 : std.u1 = std.logical_not(cas_f_miss)
+	ok_f5 : std.u1 = std.float.is_equal(ef_updated, f2)
+	eq_fin_f : std.u1 = std.float.is_equal(fin_f, f3)
+	ok_f6 : std.u1 = std.logical_and(cas_f_hit, eq_fin_f)
+	eq_st_d : std.u1 = std.float.is_equal(st_d, d1)
+	eq_ex_d : std.u1 = std.float.is_equal(ex_d, d1)
+	ok_d1 : std.u1 = std.logical_and(eq_st_d, eq_ex_d)
+	eq_fin_d : std.u1 = std.float.is_equal(fin_d, d3)
+	ok_d2 : std.u1 = std.logical_and(cas_d_hit, eq_fin_d)
+
+	ok_f12 : std.u1 = std.logical_and(ok_f1, ok_f2)
+	ok_f34 : std.u1 = std.logical_and(ok_f3, ok_f4)
+	ok_f56 : std.u1 = std.logical_and(ok_f5, ok_f6)
+	ok_d12 : std.u1 = std.logical_and(ok_d1, ok_d2)
+	ofa : std.u1 = std.logical_and(ok_f12, ok_f34)
+	ofb : std.u1 = std.logical_and(ok_f56, ok_d12)
+	out : std.u1 = std.logical_and(ofa, ofb)
+	_ : _ = std.return(out)
+}
+
+// 4. SysV ABI: 9..16B `eb1 == cls_none`, >512B struct (`Big640`), `_Alignas(32)` stack arg, and dirty narrow incoming params.
+doir_narrow_cb_t : type = (a: std.i32, b: std.i8, c: std.i64, d: std.i64, e: std.i64, f: std.i64, s0: std.i32, s1: std.u8) -> std.i64
+_ : type = std.types.never_comptime(doir_narrow_cb_t)
+doir_narrow_cb : doir_narrow_cb_t = {
+	a64 : std.i64 = std.numbers.widen(a)
+	b64 : std.i64 = std.numbers.widen(b)
+	s0_64 : std.i64 = std.numbers.widen(s0)
+	s1_64 : std.i64 = std.numbers.widen(s1)
+	sum1 : std.i64 = std.integer.add(a64, b64)
+	sum2 : std.i64 = std.integer.add(s0_64, s1_64)
+	total : std.i64 = std.integer.add(sum1, sum2)
+	_ : _ = std.return(total)
+}
+doir_narrow_cb_ptr : type = std.types.function_pointer(doir_narrow_cb_t)
+
+u64_ptr : type = std.types.pointer(std.u64)
+i64_ptr : type = std.types.pointer(std.i64)
+
+check_abi_t : type = () -> std.u1
+_ : type = std.types.never_comptime(check_abi_t)
+check_abi : check_abi_t = {
+	// 4a. 16B struct with `eb1 == cls_none`.
+	p16 : Pad16_ptr = std.stack.allocate(Pad16)
+	f_pa : compiler.entity = std.meta.entity_of(Pad16.a)
+	c23 : std.i32 = 23
+	r23 : std.i32 = std.comptime_to_runtime(c23)
+	_ : std.i32 = std.pointers.store_field(p16, f_pa, r23)
+	p16_v : Pad16 = std.pointers.load(p16)
+	p16_out : Pad16 = c_bump_pad16(p16_v)
+	p16_r : Pad16_ptr = std.stack.allocate(Pad16)
+	_ : Pad16 = std.pointers.store(p16_r, p16_out)
+	got_p16 : std.i32 = std.pointers.load_field(p16_r, f_pa)
+	c123 : std.i32 = 123
+	e123 : std.i32 = std.comptime_to_runtime(c123)
+	ok_p16 : std.u1 = std.integer.is_equal(got_p16, e123)
+
+	// 4b. 640-byte struct (>64 words) passed by value to C.
+	b640 : Big640_ptr = std.stack.allocate(Big640)
+	b640_u : u64_ptr = std.reinterpret_bits(b640)
+	c0 : std.pointer_sized = 0
+	c63 : std.pointer_sized = 63
+	c64 : std.pointer_sized = 64
+	c79 : std.pointer_sized = 79
+	r0 : std.pointer_sized = std.comptime_to_runtime(c0)
+	r63 : std.pointer_sized = std.comptime_to_runtime(c63)
+	r64 : std.pointer_sized = std.comptime_to_runtime(c64)
+	r79 : std.pointer_sized = std.comptime_to_runtime(c79)
+	w0_c : std.u64 = 11
+	w63_c : std.u64 = 22
+	w64_c : std.u64 = 330
+	w79_c : std.u64 = 4400
+	w0_r : std.u64 = std.comptime_to_runtime(w0_c)
+	w63_r : std.u64 = std.comptime_to_runtime(w63_c)
+	w64_r : std.u64 = std.comptime_to_runtime(w64_c)
+	w79_r : std.u64 = std.comptime_to_runtime(w79_c)
+	ep0 : u64_ptr = std.pointers.element_pointer(b640_u, r0)
+	ep63 : u64_ptr = std.pointers.element_pointer(b640_u, r63)
+	ep64 : u64_ptr = std.pointers.element_pointer(b640_u, r64)
+	ep79 : u64_ptr = std.pointers.element_pointer(b640_u, r79)
+	_ : std.u64 = std.pointers.store(ep0, w0_r)
+	_ : std.u64 = std.pointers.store(ep63, w63_r)
+	_ : std.u64 = std.pointers.store(ep64, w64_r)
+	_ : std.u64 = std.pointers.store(ep79, w79_r)
+	b640_v : Big640 = std.pointers.load(b640)
+	got_640 : std.u64 = c_sum_big640(b640_v)
+	c4763 : std.u64 = 4763
+	e4763 : std.u64 = std.comptime_to_runtime(c4763)
+	ok_640 : std.u1 = std.integer.is_equal(got_640, e4763)
+
+	// 4c. `_Alignas(32)` struct passed on stack after 1 scalar stack arg (`s1`).
+	a32 : Aligned32_ptr = std.stack.allocate(Aligned32)
+	a32_i : i64_ptr = std.reinterpret_bits(a32)
+	c3_idx : std.pointer_sized = 3
+	r3_idx : std.pointer_sized = std.comptime_to_runtime(c3_idx)
+	i1 : std.i64 = 1
+	i2 : std.i64 = 2
+	i3 : std.i64 = 3
+	i4 : std.i64 = 4
+	i5 : std.i64 = 5
+	i6 : std.i64 = 6
+	i7 : std.i64 = 7
+	i9 : std.i64 = 9
+	ri1 : std.i64 = std.comptime_to_runtime(i1)
+	ri2 : std.i64 = std.comptime_to_runtime(i2)
+	ri3 : std.i64 = std.comptime_to_runtime(i3)
+	ri4 : std.i64 = std.comptime_to_runtime(i4)
+	ri5 : std.i64 = std.comptime_to_runtime(i5)
+	ri6 : std.i64 = std.comptime_to_runtime(i6)
+	ri7 : std.i64 = std.comptime_to_runtime(i7)
+	ri9 : std.i64 = std.comptime_to_runtime(i9)
+	ap0 : i64_ptr = std.pointers.element_pointer(a32_i, r0)
+	ap3 : i64_ptr = std.pointers.element_pointer(a32_i, r3_idx)
+	_ : std.i64 = std.pointers.store(ap0, ri5)
+	_ : std.i64 = std.pointers.store(ap3, ri9)
+	a32_v : Aligned32 = std.pointers.load(a32)
+	got_a32 : std.i64 = c_check_aligned32(ri1, ri2, ri3, ri4, ri5, ri6, ri7, a32_v)
+	// 1+2+3+4+5+6 + 7*10 + 5*100 + 9*1000 = 21 + 70 + 500 + 9000 = 9591
+	c9591 : std.i64 = 9591
+	e9591 : std.i64 = std.comptime_to_runtime(c9591)
+	ok_a32 : std.u1 = std.integer.is_equal(got_a32, e9591)
+
+	// 4d. External C caller passing dirty upper bits in narrow integer register and stack args.
+	cb_c : doir_narrow_cb_ptr = std.functions.address(doir_narrow_cb)
+	cb_rt : doir_narrow_cb_ptr = std.comptime_to_runtime(cb_c)
+	cb_raw : std.byte_pointer = std.reinterpret_bits(cb_rt)
+	got_narrow : std.i64 = c_call_dirty_narrow(cb_raw)
+	// -1 + -5 + -7 + 3 = -10
+	cm10 : std.i64 = -10
+	em10 : std.i64 = std.comptime_to_runtime(cm10)
+	ok_narrow : std.u1 = std.integer.is_equal(got_narrow, em10)
+
+	ok_a : std.u1 = std.logical_and(ok_p16, ok_640)
+	ok_b : std.u1 = std.logical_and(ok_a32, ok_narrow)
+	out : std.u1 = std.logical_and(ok_a, ok_b)
+	_ : _ = std.return(out)
+}
+
+// 5. `.fini_array` destructor running on `exit()` in a standalone dynamically-linked executable.
+fini_fn_t : type = () -> void
+_ : type = std.types.never_comptime(fini_fn_t)
+fini_dtor : fini_fn_t = {
+	fmsg_lit : std.byte_pointer = "fini_ran\n"
+	fmsg_ro : std.byte_pointer = std.static.allocate_read_only(fmsg_lit)
+	fmsg : std.byte_pointer = std.comptime_to_runtime(fmsg_ro)
+	flen_c : std.pointer_sized = 9
+	flen : std.pointer_sized = std.comptime_to_runtime(flen_c)
+	out_fd : std.pointer_difference = std.os.files.standard_output()
+	_ : std.pointer_difference = std.os.files.write(out_fd, fmsg, flen)
+	_ : _ = std.return(std.nothing)
+}
+p_fini : compiler.i32 = -101
+_ : fini_fn_t = std.symbols.set_initialization_priority(fini_dtor, p_fini)
+
+r1 : std.u1 = check_widen()
+r2 : std.u1 = check_flt_to_u64()
+r3 : std.u1 = check_float_atomics()
+r4 : std.u1 = check_abi()
+r12 : std.u1 = std.logical_and(r1, r2)
+r34 : std.u1 = std.logical_and(r3, r4)
+ok_all : std.u1 = std.logical_and(r12, r34)
+
+msg_ok_lit : std.byte_pointer = "phase0a ok\n"
+msg_ok : std.byte_pointer = std.static.allocate_read_only(msg_ok_lit)
+msg_bad_lit : std.byte_pointer = "phase0a FAIL\n"
+msg_bad : std.byte_pointer = std.static.allocate_read_only(msg_bad_lit)
+stdout : std.pointer_difference = std.os.files.standard_output()
+pass_blk : block = {
+	s : std.byte_pointer = std.comptime_to_runtime(msg_ok)
+	n : std.pointer_sized = 11
+	n_rt : std.pointer_sized = std.comptime_to_runtime(n)
+	_ : std.pointer_difference = std.os.files.write(stdout, s, n_rt)
+	c0 : std.u8 = 0
+	z : std.u8 = std.comptime_to_runtime(c0)
+	_ : _ = std.block_result(z)
+}
+fail_blk : block = {
+	s : std.byte_pointer = std.comptime_to_runtime(msg_bad)
+	n : std.pointer_sized = 13
+	n_rt : std.pointer_sized = std.comptime_to_runtime(n)
+	_ : std.pointer_difference = std.os.files.write(stdout, s, n_rt)
+	c1 : std.u8 = 1
+	e : std.u8 = std.comptime_to_runtime(c1)
+	_ : _ = std.block_result(e)
+}
+exit_code : std.u8 = std.if(ok_all, pass_blk, fail_blk)
+_ : void = std.os.process.exit(exit_code)

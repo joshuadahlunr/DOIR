@@ -1,0 +1,167 @@
+// Opt-in thin OS and file I/O convenience wrappers (`fp.os_io`) built over `std.os` and `std.fat_pointers`.
+// Duplicates zero platform bindings: every call delegates directly to `std.os.files`.
+
+export fp : namespace = {
+	export os_io : namespace = {
+		// Reads an entire file at `path` into a NUL-terminated fat `byte_pointer` (release with `std.fat_pointers.free`), or returns null on error.
+		export read_file : (path: std.null_terminated_string) -> std.byte_pointer = {
+			z_c : std.pointer_sized = 0
+			z_pd_c : std.pointer_difference = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			z_pd : std.pointer_difference = std.comptime_to_runtime_if_needed(z_pd_c)
+			fl : std.pointer_sized = std.comptime_to_runtime_if_needed(std.os.files.flags.read)
+			nil_c : std.byte_pointer = std.pointers.null()
+			nil : std.byte_pointer = std.comptime_to_runtime_if_needed(nil_c)
+
+			fd : std.os.handle = std.os.files.open(path, fl, zero)
+			bad_fd : std.u1 = std.integer.is_less(fd, z_pd)
+			ret_nil : block = { _ : _ = std.block_result(nil) }
+			read_b : block = {
+				close_d : block = {
+					_ : std.os.result = std.os.files.close(fd)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.defer(close_d)
+				sz_pd : std.os.result = std.os.files.size(fd)
+				bad_sz : std.u1 = std.integer.is_less(sz_pd, z_pd)
+				ok_sz : block = {
+					sz : std.pointer_sized = std.reinterpret_bits(sz_pd)
+					is_empty : std.u1 = std.integer.is_equal(sz, zero)
+					empty_b : block = {
+						one_c : std.pointer_sized = 1
+						one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+						buf : std.byte_pointer = std.fat_pointers.allocate(one)
+						_ : void = std.fat_pointers.set_count(buf, zero)
+						_ : _ = std.block_result(buf)
+					}
+					non_empty : block = {
+						buf : std.byte_pointer = std.fat_pointers.allocate(sz)
+						no_mem : std.u1 = std.pointers.is_null(buf)
+						load_b : block = {
+							got : std.os.result = std.os.files.read_all(fd, buf, sz)
+							ok_r : std.u1 = std.integer.is_equal(got, sz_pd)
+							done_b : block = { _ : _ = std.block_result(buf) }
+							drop_b : block = {
+								_ : void = std.fat_pointers.free(buf)
+								_ : _ = std.block_result(nil)
+							}
+							r : std.byte_pointer = std.if(ok_r, done_b, drop_b)
+							_ : _ = std.block_result(r)
+						}
+						r : std.byte_pointer = std.if(no_mem, ret_nil, load_b)
+						_ : _ = std.block_result(r)
+					}
+					r : std.byte_pointer = std.if(is_empty, empty_b, non_empty)
+					_ : _ = std.block_result(r)
+				}
+				r : std.byte_pointer = std.if(bad_sz, ret_nil, ok_sz)
+				_ : _ = std.block_result(r)
+			}
+			out : std.byte_pointer = std.if(bad_fd, ret_nil, read_b)
+			_ : _ = std.return(out)
+		}
+
+		// Writes `length` bytes from `data` to `path` (creating or truncating it); returns `1` on success.
+		export write_file : (path: std.null_terminated_string, data: std.byte_pointer, length: std.pointer_sized) -> std.u1 = {
+			fl_wc : std.pointer_sized = std.bitwise_or(std.os.files.flags.write, std.os.files.flags.create)
+			fl_all : std.pointer_sized = std.bitwise_or(fl_wc, std.os.files.flags.truncate)
+			fl : std.pointer_sized = std.comptime_to_runtime_if_needed(fl_all)
+			mode_c : std.pointer_sized = 0o644
+			mode : std.pointer_sized = std.comptime_to_runtime_if_needed(mode_c)
+			z_pd_c : std.pointer_difference = 0
+			z_pd : std.pointer_difference = std.comptime_to_runtime_if_needed(z_pd_c)
+			f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+
+			fd : std.os.handle = std.os.files.open(path, fl, mode)
+			bad_fd : std.u1 = std.integer.is_less(fd, z_pd)
+			fail_b : block = { _ : _ = std.block_result(f_rt) }
+			write_b : block = {
+				close_d : block = {
+					_ : std.os.result = std.os.files.close(fd)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.defer(close_d)
+				written : std.os.result = std.os.files.write_all(fd, data, length)
+				want : std.pointer_difference = std.reinterpret_bits(length)
+				ok : std.u1 = std.integer.is_equal(written, want)
+				_ : _ = std.block_result(ok)
+			}
+			out : std.u1 = std.if(bad_fd, fail_b, write_b)
+			_ : _ = std.return(out)
+		}
+
+		// Appends `length` bytes from `data` to `path` (creating if absent); returns `1` on success.
+		export append_file : (path: std.null_terminated_string, data: std.byte_pointer, length: std.pointer_sized) -> std.u1 = {
+			fl_wc : std.pointer_sized = std.bitwise_or(std.os.files.flags.write, std.os.files.flags.create)
+			fl_all : std.pointer_sized = std.bitwise_or(fl_wc, std.os.files.flags.append)
+			fl : std.pointer_sized = std.comptime_to_runtime_if_needed(fl_all)
+			mode_c : std.pointer_sized = 0o644
+			mode : std.pointer_sized = std.comptime_to_runtime_if_needed(mode_c)
+			z_pd_c : std.pointer_difference = 0
+			z_pd : std.pointer_difference = std.comptime_to_runtime_if_needed(z_pd_c)
+			f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+
+			fd : std.os.handle = std.os.files.open(path, fl, mode)
+			bad_fd : std.u1 = std.integer.is_less(fd, z_pd)
+			fail_b : block = { _ : _ = std.block_result(f_rt) }
+			write_b : block = {
+				close_d : block = {
+					_ : std.os.result = std.os.files.close(fd)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.defer(close_d)
+				written : std.os.result = std.os.files.write_all(fd, data, length)
+				want : std.pointer_difference = std.reinterpret_bits(length)
+				ok : std.u1 = std.integer.is_equal(written, want)
+				_ : _ = std.block_result(ok)
+			}
+			out : std.u1 = std.if(bad_fd, fail_b, write_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` when `path` can be opened for reading.
+		export file_exists : (path: std.null_terminated_string) -> std.u1 = {
+			z_c : std.pointer_sized = 0
+			z_pd_c : std.pointer_difference = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			z_pd : std.pointer_difference = std.comptime_to_runtime_if_needed(z_pd_c)
+			fl : std.pointer_sized = std.comptime_to_runtime_if_needed(std.os.files.flags.read)
+			t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+			f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+
+			fd : std.os.handle = std.os.files.open(path, fl, zero)
+			ok : std.u1 = std.integer.is_greater_equal(fd, z_pd)
+			yes_b : block = {
+				_ : std.os.result = std.os.files.close(fd)
+				_ : _ = std.block_result(t_rt)
+			}
+			no_b : block = { _ : _ = std.block_result(f_rt) }
+			out : std.u1 = std.if(ok, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Removes the file at `path`; returns `1` on success.
+		export remove_file : (path: std.null_terminated_string) -> std.u1 = {
+			z_pd_c : std.pointer_difference = 0
+			z_pd : std.pointer_difference = std.comptime_to_runtime_if_needed(z_pd_c)
+			rc : std.os.result = std.os.files.remove(path)
+			out : std.u1 = std.integer.is_equal(rc, z_pd)
+			_ : _ = std.return(out)
+		}
+
+		// Writes `text` followed by `'\n'` to standard output; returns `1` on success.
+		export print_line : (text: std.null_terminated_string) -> std.u1 = {
+			z_pd_c : std.pointer_difference = 0
+			z_pd : std.pointer_difference = std.comptime_to_runtime_if_needed(z_pd_c)
+			r1 : std.os.result = std.os.files.print(text)
+			nl_c : std.null_terminated_string = "\n"
+			nl_s : std.null_terminated_string = std.static.allocate_read_only(nl_c)
+			nl : std.null_terminated_string = std.comptime_to_runtime_if_needed(nl_s)
+			r2 : std.os.result = std.os.files.print(nl)
+			ok1 : std.u1 = std.integer.is_greater_equal(r1, z_pd)
+			ok2 : std.u1 = std.integer.is_greater_equal(r2, z_pd)
+			out : std.u1 = std.logical_and(ok1, ok2)
+			_ : _ = std.return(out)
+		}
+	}
+}

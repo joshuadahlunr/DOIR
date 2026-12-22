@@ -1,23 +1,23 @@
 // backends: backends.linux_elf_custom_reloc.doir
 // End-to-end Linux x86-64 test for Phase 15.6 Wave B target-defined relocation kinds (`>= 64`) patched via pure-DOIR `compiler_impl.apply_relocation` (`O-Fixup`).
 
-compute_answer : (x: std.numbers.u64) -> std.numbers.u64 = {
-	c2 : std.numbers.u64 = 2
-	c5 : std.numbers.u64 = 5
-	r2 : std.numbers.u64 = std.comptime_to_runtime(c2)
-	r5 : std.numbers.u64 = std.comptime_to_runtime(c5)
-	doubled : std.numbers.u64 = std.integer.multiply(x, r2)
-	out : std.numbers.u64 = std.integer.add(doubled, r5)
+compute_answer : (x: std.u64) -> std.u64 = {
+	c2 : std.u64 = 2
+	c5 : std.u64 = 5
+	r2 : std.u64 = std.comptime_to_runtime(c2)
+	r5 : std.u64 = std.comptime_to_runtime(c5)
+	doubled : std.u64 = std.integer.multiply(x, r2)
+	out : std.u64 = std.integer.add(doubled, r5)
 	_ : _ = std.return(out)
 }
 
 fn_ent : compiler.entity = std.meta.entity_of(compute_answer)
-c21 : std.numbers.u64 = 21
-r21 : std.numbers.u64 = std.comptime_to_runtime(c21)
-normal_val : std.numbers.u64 = compute_answer(r21)
-custom_val : std.numbers.u64 = custom_reloc.call_u64(fn_ent, r21)
+c21 : std.u64 = 21
+r21 : std.u64 = std.comptime_to_runtime(c21)
+normal_val : std.u64 = compute_answer(r21)
+custom_val : std.u64 = custom_reloc.call_u64(fn_ent, r21)
 
-match_ok : std.numbers.u1 = std.integer.is_equal(normal_val, custom_val)
+match_ok : std.u1 = std.integer.is_equal(normal_val, custom_val)
 ok_blk : block = {
 	msg_lit : std.byte_pointer = "custom reloc ok\n"
 	msg_static : std.byte_pointer = std.static.allocate_read_only(msg_lit)
@@ -29,10 +29,10 @@ ok_blk : block = {
 	_ : _ = std.block_result(std.nothing)
 }
 fail_blk : block = {
-	bad : std.numbers.u8 = 1
-	bad_rt : std.numbers.u8 = std.comptime_to_runtime(bad)
+	bad : std.u8 = 1
+	bad_rt : std.u8 = std.comptime_to_runtime(bad)
 	_ : void = std.os.process.exit(bad_rt)
 }
 _ : void = std.if(match_ok, ok_blk, fail_blk)
-code : std.numbers.u8 = std.numbers.truncate(custom_val)
+code : std.u8 = std.numbers.truncate(custom_val)
 _ : void = std.os.process.exit(code)

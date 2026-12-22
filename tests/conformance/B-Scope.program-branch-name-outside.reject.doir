@@ -1,11 +1,11 @@
 // B-Scope: `inner` belongs to the block, not to the function around it.
 f : (v: std.u8) -> std.u8 = {
 	work : block = {
-		inner : std.u8 = std.copy(std.u8, v)
+		inner : std.u8 = std.copy(v)
 		_ : _ = std.block_result(std.nothing)
 	}
 	_ : void = std.run_block(work)
-	out : std.u8 = std.copy(std.u8, inner)
+	out : std.u8 = std.copy(inner)
 	_ : _ = std.return(out)
 }
 seed : std.u8 = 7

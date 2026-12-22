@@ -15,5 +15,5 @@ yes : std.u1 = 1
 got : std.u8 = pick(yes)
 two : std.u8 = 2
 same : std.u1 = std.is_equal(got, two)
-message : std.c_string = "B-Return: the branch returned 1 from pick, so this assertion fails"
+message : std.null_terminated_string = "B-Return: the branch returned 1 from pick, so this assertion fails"
 _ : void = std.diagnostics.assert(same, message)

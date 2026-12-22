@@ -3,18 +3,18 @@
 
 _ : compiler.level = compiler.levels.set_host(targets.mizu)
 
-u1 : alias = std.numbers.u1
-u8 : alias = std.numbers.u8
-i8 : alias = std.numbers.i8
-u64 : alias = std.numbers.u64
-i64 : alias = std.numbers.i64
-f32 : alias = std.numbers.f32
-f64 : alias = std.numbers.f64
+u1 : alias = std.u1
+u8 : alias = std.u8
+i8 : alias = std.i8
+u64 : alias = std.u64
+i64 : alias = std.i64
+f32 : alias = std.f32
+f64 : alias = std.f64
 u64_ptr : type = std.types.pointer(u64)
 va_ptr : type = std.types.pointer(std.variadic.list)
 
 avail : u1 = std.variadic.available()
-avail_msg : std.c_string = "Mizu must provide std.variadic"
+avail_msg : std.null_terminated_string = "Mizu must provide std.variadic"
 _ : void = std.diagnostics.assert(avail, avail_msg)
 
 sum_t : type = (count: u64, rest: pack) -> u64
@@ -40,8 +40,8 @@ sum_var : sum_t = {
 		_ : _ = std.block_result(go)
 	}
 	body : block = {
-		v1 : u64 = std.variadic.arg(ap, u64)
-		v2 : u64 = std.variadic.arg(ap2, u64)
+		v1 : u64 = std.variadic.arg(ap)
+		v2 : u64 = std.variadic.arg(ap2)
 		acc : u64 = std.pointers.load(acc_c)
 		a1 : u64 = std.integer.add(acc, v1)
 		a2 : u64 = std.integer.add(a1, v2)
@@ -64,15 +64,15 @@ _ : type = std.functions.runtime_variadic(mix_t)
 mix_var : mix_t = {
 	ap : va_ptr = std.stack.allocate(std.variadic.list)
 	_ : void = std.variadic.start(ap)
-	u8_v : u8 = std.variadic.arg(ap, u8)
+	u8_v : u8 = std.variadic.arg(ap)
 	u8_w : u64 = std.numbers.widen(u8_v)
-	i8_v : i8 = std.variadic.arg(ap, i8)
+	i8_v : i8 = std.variadic.arg(ap)
 	i8_64 : i64 = std.numbers.widen(i8_v)
 	i8_u : u64 = std.reinterpret_bits(i8_64)
-	f32_v : f32 = std.variadic.arg(ap, f32)
+	f32_v : f32 = std.variadic.arg(ap)
 	f32_64 : f64 = std.numbers.float_convert(f32_v)
 	f32_u : u64 = std.numbers.float_convert(f32_64)
-	f64_v : f64 = std.variadic.arg(ap, f64)
+	f64_v : f64 = std.variadic.arg(ap)
 	f64_u : u64 = std.numbers.float_convert(f64_v)
 	_ : void = std.variadic.end(ap)
 	s0 : u64 = std.integer.add(tag, u8_w)

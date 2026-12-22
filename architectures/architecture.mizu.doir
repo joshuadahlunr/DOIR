@@ -49,6 +49,7 @@ export machine : namespace = {
 	a0 : compiler.assembler.register = 22
 	a7 : compiler.assembler.register = 29
 	a8 : compiler.assembler.register = 30
+	a232 : compiler.assembler.register = 254
 	a233 : compiler.assembler.register = 255
 
 	// Mizu 128-bit SIMD vector registers (`mizu.opcode.Registers.v(0..31)` at ids `256..287`).
@@ -68,7 +69,7 @@ export machine : namespace = {
 
 	// The passes of the edges onto and out of Mizu (`L-Lower`, `B-Defer`): `std_schedule` lowers standard DOIR onto Mizu and `schedule` emits, places, and writes the target image.
 	std_schedule : compiler.byte_pointer = "sequential(lower_defers, inline_functions)"
-	schedule : compiler.byte_pointer = "sequential(assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections, write_object)"
+	schedule : compiler.byte_pointer = "sequential(lower_abi, assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections, write_object)"
 }
 
 // Mizu's encoders and the extensions a program may call beyond `std` (`T-Device`); lowering runs the bodies, and the encoders write into `object.code`.
@@ -573,7 +574,7 @@ export std : namespace = {
 				out : compiler.pointer_sized = compiler.field_of(info, fld)
 				_ : _ = std.return(out)
 			}
-			pointed_to_type : (e: compiler.entity) -> compiler.entity = {
+			element_type : (e: compiler.entity) -> compiler.entity = {
 				info : compiler.attributes.core.pointer_information = compiler.attributes.get(e, compiler.attributes.core.id_pointer_information)
 				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.pointee)
 				out : compiler.entity = compiler.field_of(info, fld)
@@ -601,7 +602,7 @@ export std : namespace = {
 				out : machine.u1 = std.if(has_ptr, yes_blk, no_blk)
 				_ : _ = std.return(out)
 			}
-			vector_lane_count : (e: compiler.entity) -> compiler.pointer_sized = {
+			element_count : (e: compiler.entity) -> compiler.pointer_sized = {
 				info : compiler.attributes.core.pointer_information = compiler.attributes.get(e, compiler.attributes.core.id_pointer_information)
 				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.element_count)
 				out : compiler.pointer_sized = compiler.field_of(info, fld)
@@ -615,7 +616,7 @@ export std : namespace = {
 					info : compiler.attributes.core.flags = compiler.attributes.get(e, compiler.attributes.core.id_flags)
 					fld : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
 					bits : compiler.u64 = compiler.field_of(info, fld)
-					masked : compiler.u64 = std.bitwise_and(bits, mask)
+					masked : compiler.u64 = std.integer.bitwise_and(bits, mask)
 					zero : compiler.u64 = 0
 					nz : machine.u1 = std.integer.is_not_equal(masked, zero)
 					_ : _ = std.block_result(nz)
@@ -644,11 +645,15 @@ export std : namespace = {
 
 	// Width changes (N-Convert).
 	numbers : namespace = {
-		// Registers hold narrow values normalized (zero-extended unsigned, sign-extended signed), so widening is a move.
+		// Re-normalize to `Tout`'s width and signedness so signed-to-narrow-unsigned widening (`i8->u16`, `i8->u32`, `i16->u32`) clears sign-extended upper bits.
 		widen : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout = {
 			out : compiler.assembler.register = compiler.assembler.return_register(Tout)
 			from : compiler.assembler.register = compiler.assembler.register_for(Tin, v)
+			kind : compiler.entity = std.meta.entity_of(Tout)
+			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			signed : machine.u1 = std.meta.numbers.is_signed(kind)
 			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, from, machine.x0)
+			_ : compiler.pointer_sized = mizu.normalize(bits, signed, out)
 		}
 		truncate : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout = {
 			out : compiler.assembler.register = compiler.assembler.return_register(Tout)
@@ -702,7 +707,7 @@ export std : namespace = {
 		_ : void = std.if(in_vec, from_vec, from_gpr)
 	}
 	// A move across either scalar or vector register banks.
-	copy : (T: type, v: T) -> T = {
+	copy : (T: deduced type, v: T) -> T = {
 		out : compiler.assembler.register = compiler.assembler.return_register(T)
 		from : compiler.assembler.register = compiler.assembler.register_for(T, v)
 		vec : machine.u1 = mizu.is_vreg(out)
@@ -747,25 +752,22 @@ export std : namespace = {
 	halt : halt_t = {
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.halt, machine.x0, machine.x0, machine.x0)
 	}
-	jump_relative : (instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
-	// The destination's address lands in the jump's own register, which is the value it hands back.
-	jump_to_t : type = (destination: compiler.entity) -> compiler.byte_pointer
+	jump_relative : (instructions_to_jump: machine.pointer_sized) -> void
+	jump_to_t : type = (destination: compiler.entity) -> void
 	_ : type = compiler.never_comptime(jump_to_t)
 	jump_to : jump_to_t = {
 		number : compiler.pointer_sized = compiler.assembler.label_number(destination)
-		found : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, found, number)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, found, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, machine.t16, number)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, machine.t16, machine.x0)
 	}
-	jump_relative_if : (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
-	jump_to_if_t : type = (condition: machine.u1, destination: compiler.entity) -> compiler.byte_pointer
+	jump_relative_if : (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> void
+	jump_to_if_t : type = (condition: machine.u1, destination: compiler.entity) -> void
 	_ : type = compiler.never_comptime(jump_to_if_t)
 	jump_to_if : jump_to_if_t = {
 		number : compiler.pointer_sized = compiler.assembler.label_number(destination)
 		tested : compiler.assembler.register = compiler.assembler.register_for(machine.u1, condition)
-		found : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, found, number)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.branch_to, machine.x0, tested, found)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, machine.t16, number)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.branch_to, machine.x0, tested, machine.t16)
 	}
 	// Emits Mizu jump-table trampoline entries `[lo .. hi)` via O(log N) recursion (depth <= 8, pure-foldable without stack allocation).
 	emit_jt_range_t : type = (call_site: compiler.entity, lo: compiler.pointer_sized, hi: compiler.pointer_sized) -> compiler.pointer_sized
@@ -836,7 +838,7 @@ export std : namespace = {
 
 	// Memory through Mizu's pointer instructions, each moving 8, 16, 32 or 64 bits as the value's width says (MEM-Load).
 	pointers : namespace = {
-		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue = {
+		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, alignment: machine.pointer_sized = 0) -> Tvalue = {
 			out : compiler.assembler.register = compiler.assembler.return_register(Tvalue)
 			address : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
 			kind : compiler.entity = std.meta.entity_of(Tvalue)
@@ -857,7 +859,7 @@ export std : namespace = {
 			_ : void = std.if(is_vec, vec_blk, gpr_blk)
 		}
 		// Hands back the value stored, copied into the store's own register.
-		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue = {
+		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, alignment: machine.pointer_sized = 0) -> Tvalue = {
 			out : compiler.assembler.register = compiler.assembler.return_register(Tvalue)
 			address : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
 			stored : compiler.assembler.register = compiler.assembler.register_for(Tvalue, value)
@@ -877,7 +879,7 @@ export std : namespace = {
 			}
 			_ : void = std.if(is_vec, vec_blk, gpr_blk)
 		}
-		load_volatile : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue = {
+		load_volatile : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, alignment: machine.pointer_sized = 0) -> Tvalue = {
 			out : compiler.assembler.register = compiler.assembler.return_register(Tvalue)
 			address : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
 			kind : compiler.entity = std.meta.entity_of(Tvalue)
@@ -897,7 +899,7 @@ export std : namespace = {
 			}
 			_ : void = std.if(is_vec, vec_blk, gpr_blk)
 		}
-		store_volatile : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue = {
+		store_volatile : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, alignment: machine.pointer_sized = 0) -> Tvalue = {
 			out : compiler.assembler.register = compiler.assembler.return_register(Tvalue)
 			address : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
 			stored : compiler.assembler.register = compiler.assembler.register_for(Tvalue, value)
@@ -928,7 +930,7 @@ export std : namespace = {
 			out : compiler.assembler.register = compiler.assembler.return_register(Tvalue)
 			address : compiler.assembler.register = compiler.assembler.register_for(Tptr, object)
 			pointer_kind : compiler.entity = std.meta.entity_of(Tptr)
-			object_kind : compiler.entity = std.meta.types.pointed_to_type(pointer_kind)
+			object_kind : compiler.entity = std.meta.types.element_type(pointer_kind)
 			offset_bits : compiler.pointer_sized = std.meta.types.field_offset_bits(object_kind, field)
 			offset : compiler.pointer_sized = mizu.bytes(offset_bits)
 			kind : compiler.entity = std.meta.entity_of(Tvalue)
@@ -954,7 +956,7 @@ export std : namespace = {
 			address : compiler.assembler.register = compiler.assembler.register_for(Tptr, object)
 			stored : compiler.assembler.register = compiler.assembler.register_for(Tvalue, value)
 			pointer_kind : compiler.entity = std.meta.entity_of(Tptr)
-			object_kind : compiler.entity = std.meta.types.pointed_to_type(pointer_kind)
+			object_kind : compiler.entity = std.meta.types.element_type(pointer_kind)
 			offset_bits : compiler.pointer_sized = std.meta.types.field_offset_bits(object_kind, field)
 			offset : compiler.pointer_sized = mizu.bytes(offset_bits)
 			kind : compiler.entity = std.meta.entity_of(Tvalue)
@@ -1025,19 +1027,44 @@ export std : namespace = {
 			_ : void = std.if(is_vec, vec_blk, gpr_blk)
 		}
 		push : (amount: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer = {
+			one : compiler.pointer_sized = 1
+			two : compiler.pointer_sized = 2
+			eight : compiler.pointer_sized = 8
 			out : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
 			size : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, amount)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_push, machine.x0, size, machine.x0)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, out, machine.x0, machine.x0)
+			align_r : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, alignment)
+			// Compute `eff_align = max(alignment, 8)` in `t16`, then `mask = eff_align - 1`.
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, eight)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.set_if_less, machine.t15, align_r, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.branch_relative_immediate, machine.x0, machine.t15, two)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t16, align_r, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t15, one)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.subtract, machine.t16, machine.t16, machine.t15)
+			// Compute `pad = (orig_sp - size) & mask` and `total_push = size + pad + 8`, saving `orig_sp` at `[out - 8]`.
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, machine.t15, machine.x0, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.subtract, machine.t15, machine.t15, size)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_and, machine.t16, machine.t15, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t16, machine.t16, size)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t15, eight)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t16, machine.t16, machine.t15)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, machine.t15, machine.x0, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_push, machine.x0, machine.t16, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.t15, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, eight)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, out, machine.t16, machine.x0)
 		}
-		pop : (amount: machine.pointer_sized) -> compiler.byte_pointer = {
-			out : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
-			size : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, amount)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_pop, machine.x0, size, machine.x0)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, out, machine.x0, machine.x0)
+		restore : (pointer: compiler.byte_pointer) -> void = {
+			eight : compiler.pointer_sized = 8
+			ptr : compiler.assembler.register = compiler.assembler.register_for(compiler.byte_pointer, pointer)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, eight)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.subtract, machine.t15, ptr, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u64, machine.t15, machine.t15, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, machine.t16, machine.x0, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.subtract, machine.t15, machine.t15, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_pop, machine.x0, machine.t15, machine.x0)
 		}
-		// Room for one `T` at its fixed frame slot (`MEM-Stack`), or pushed on the stack in legacy comptime mode.
-		allocate : (T: type) -> _ = {
+		// Room for one `T` at its fixed `a233`-anchored frame slot (`MEM-Stack`), or pushed on the stack in legacy comptime mode.
+		allocate : (T: type, alignment_bytes: machine.pointer_sized = 0) -> _ = {
 			out : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
 			offset : compiler.pointer_sized = compiler.assembler.stack_offset()
 			legacy_sentinel : compiler.pointer_sized = 0xFFFFFFFF
@@ -1051,7 +1078,7 @@ export std : namespace = {
 			}
 			modern : block = {
 				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
-				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, out, machine.t16, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, machine.a233, machine.t16)
 			}
 			_ : void = std.if(is_legacy, legacy, modern)
 		}
@@ -1083,25 +1110,25 @@ export std : namespace = {
 			id : compiler.pointer_sized = mizu.by_sign(signed, instructions.core.set_if_less, instructions.core.set_if_less_signed)
 			_ : compiler.pointer_sized = mizu.emit_opcode(id, out, left, right)
 		}
-	}
-	bitwise_and : (T: deduced type, a: T, b: T) -> T = {
-		out : compiler.assembler.register = compiler.assembler.return_register(T)
-		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
-		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_and, out, left, right)
-	}
-	// Mizu has no complement, so it is an exclusive or with all ones, loaded into the result first.
-	bitwise_not : (T: deduced type, v: T) -> T = {
-		out : compiler.assembler.register = compiler.assembler.return_register(T)
-		operand : compiler.assembler.register = compiler.assembler.register_for(T, v)
-		ones : compiler.pointer_sized = 0xFFFFFFFF
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, out, ones)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_upper_immediate, out, ones)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_xor, out, out, operand)
-		kind : compiler.entity = std.meta.entity_of(T)
-		bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
-		signed : machine.u1 = std.meta.numbers.is_signed(kind)
-		_ : compiler.pointer_sized = mizu.normalize(bits, signed, out)
+		bitwise_and : (T: deduced type, a: T, b: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_and, out, left, right)
+		}
+		// Mizu has no complement, so it is an exclusive or with all ones, loaded into the result first.
+		bitwise_not : (T: deduced type, v: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			operand : compiler.assembler.register = compiler.assembler.register_for(T, v)
+			ones : compiler.pointer_sized = 0xFFFFFFFF
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, out, ones)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_upper_immediate, out, ones)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_xor, out, out, operand)
+			kind : compiler.entity = std.meta.entity_of(T)
+			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			signed : machine.u1 = std.meta.numbers.is_signed(kind)
+			_ : compiler.pointer_sized = mizu.normalize(bits, signed, out)
+		}
 	}
 }
 
@@ -1126,9 +1153,9 @@ export std : namespace = {
 	// Control flow over labels and jumps (B-If, B-Loop), and the heap loop result's header (B-Loop).
 	// Selection and iteration over labels and jumps (B-If, B-Loop, B-Label), for blocks that hand back nothing; a block handing back a value through `if` is not joined yet.
 	if : (condition: machine.u1, then: block, else: block) -> _ = {
-		_ : compiler.byte_pointer = std.jump_to_if(condition, take_then)
+		_ : void = std.jump_to_if(condition, take_then)
 		_ : void = std.run_block(else)
-		_ : compiler.byte_pointer = std.jump_to(done)
+		_ : void = std.jump_to(done)
 		take_then : compiler.entity = std.place_label()
 		_ : void = std.run_block(then)
 		done : compiler.entity = std.place_label()
@@ -1137,9 +1164,9 @@ export std : namespace = {
 		again : compiler.entity = std.place_label()
 		going : machine.u1 = std.run_block(condition)
 		stopping : machine.u1 = std.logical_not(going)
-		_ : compiler.byte_pointer = std.jump_to_if(stopping, done)
+		_ : void = std.jump_to_if(stopping, done)
 		_ : void = std.run_block(body)
-		_ : compiler.byte_pointer = std.jump_to(again)
+		_ : void = std.jump_to(again)
 		done : compiler.entity = std.place_label()
 	}
 	for : (init: block, condition: block, step: block, body: block) -> _ = {
@@ -1147,14 +1174,12 @@ export std : namespace = {
 		again : compiler.entity = std.place_label()
 		going : machine.u1 = std.run_block(condition)
 		stopping : machine.u1 = std.logical_not(going)
-		_ : compiler.byte_pointer = std.jump_to_if(stopping, done)
+		_ : void = std.jump_to_if(stopping, done)
 		_ : void = std.run_block(body)
 		_ : void = std.run_block(step)
-		_ : compiler.byte_pointer = std.jump_to(again)
+		_ : void = std.jump_to(again)
 		done : compiler.entity = std.place_label()
 	}
-	loop_length : (Tptr: deduced type, result: Tptr) -> machine.pointer_sized
-	free_loop_result : (Tptr: deduced type, result: Tptr) -> void
 
 	pointers : namespace = {
 		// The stride is a constant, loaded into the result's register and scaled there.
@@ -1163,12 +1188,12 @@ export std : namespace = {
 			address : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
 			position : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, index)
 			pointer_kind : compiler.entity = std.meta.entity_of(Tptr)
-			element_kind : compiler.entity = std.meta.types.pointed_to_type(pointer_kind)
+			element_kind : compiler.entity = std.meta.types.element_type(pointer_kind)
 			stride_bits : compiler.pointer_sized = std.meta.types.stride_bits(element_kind)
 			stride : compiler.pointer_sized = mizu.bytes(stride_bits)
-			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, out, stride)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.multiply, out, out, position)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, out, address)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t15, stride)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.multiply, machine.t15, machine.t15, position)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, machine.t15, address)
 		}
 		difference : (Tptr: deduced type, a: Tptr, b: Tptr) -> machine.pointer_difference = {
 			out : compiler.assembler.register = compiler.assembler.return_register(machine.pointer_difference)
@@ -1276,8 +1301,8 @@ export std : namespace = {
 			signed : machine.u1 = std.meta.numbers.is_signed(kind)
 			_ : compiler.pointer_sized = mizu.normalize(bits, signed, out)
 		}
-		max : (T: deduced type, a: T, b: T) -> T
-		min : (T: deduced type, a: T, b: T) -> T
+		maximum : (T: deduced type, a: T, b: T) -> T
+		minimum : (T: deduced type, a: T, b: T) -> T
 		// Below zero only if signed; above zero, signed or not.
 		is_negative : (T: deduced type, v: T) -> machine.u1 = {
 			out : compiler.assembler.register = compiler.assembler.return_register(machine.u1)
@@ -1294,6 +1319,37 @@ export std : namespace = {
 			signed : machine.u1 = std.meta.numbers.is_signed(kind)
 			id : compiler.pointer_sized = mizu.by_sign(signed, instructions.core.set_if_less, instructions.core.set_if_less_signed)
 			_ : compiler.pointer_sized = mizu.emit_opcode(id, out, machine.x0, operand)
+		}
+		shift_left : (T: deduced type, a: T, b: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			kind : compiler.entity = std.meta.entity_of(T)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.shift_left, out, left, right)
+			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			signed : machine.u1 = std.meta.numbers.is_signed(kind)
+			_ : compiler.pointer_sized = mizu.normalize(bits, signed, out)
+		}
+		shift_right : (T: deduced type, a: T, b: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			kind : compiler.entity = std.meta.entity_of(T)
+			signed : machine.u1 = std.meta.numbers.is_signed(kind)
+			id : compiler.pointer_sized = mizu.by_sign(signed, instructions.core.shift_right_logical, instructions.core.shift_right_arithmetic)
+			_ : compiler.pointer_sized = mizu.emit_opcode(id, out, left, right)
+		}
+		bitwise_xor : (T: deduced type, a: T, b: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_xor, out, left, right)
+		}
+		bitwise_or : (T: deduced type, a: T, b: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_or, out, left, right)
 		}
 	}
 
@@ -1402,14 +1458,14 @@ export std : namespace = {
 			}
 			_ : void = std.if(is16, neg16, neg32_64)
 		}
-		max : (T: deduced type, a: T, b: T) -> T = {
+		maximum : (T: deduced type, a: T, b: T) -> T = {
 			out : compiler.assembler.register = compiler.assembler.return_register(T)
 			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
 			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
 			kind : compiler.entity = std.meta.entity_of(T)
 			_ : compiler.pointer_sized = mizu.emit_float_binop(kind, out, left, right, instructions.f32.max_f32, instructions.f64.max_f64)
 		}
-		min : (T: deduced type, a: T, b: T) -> T = {
+		minimum : (T: deduced type, a: T, b: T) -> T = {
 			out : compiler.assembler.register = compiler.assembler.return_register(T)
 			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
 			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
@@ -1564,37 +1620,6 @@ export std : namespace = {
 		_ : void = std.if(is16, do16, do32_64)
 	}
 
-	shift_left : (T: deduced type, a: T, b: T) -> T = {
-		out : compiler.assembler.register = compiler.assembler.return_register(T)
-		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
-		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
-		kind : compiler.entity = std.meta.entity_of(T)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.shift_left, out, left, right)
-		bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
-		signed : machine.u1 = std.meta.numbers.is_signed(kind)
-		_ : compiler.pointer_sized = mizu.normalize(bits, signed, out)
-	}
-	shift_right : (T: deduced type, a: T, b: T) -> T = {
-		out : compiler.assembler.register = compiler.assembler.return_register(T)
-		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
-		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
-		kind : compiler.entity = std.meta.entity_of(T)
-		signed : machine.u1 = std.meta.numbers.is_signed(kind)
-		id : compiler.pointer_sized = mizu.by_sign(signed, instructions.core.shift_right_logical, instructions.core.shift_right_arithmetic)
-		_ : compiler.pointer_sized = mizu.emit_opcode(id, out, left, right)
-	}
-	bitwise_xor : (T: deduced type, a: T, b: T) -> T = {
-		out : compiler.assembler.register = compiler.assembler.return_register(T)
-		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
-		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_xor, out, left, right)
-	}
-	bitwise_or : (T: deduced type, a: T, b: T) -> T = {
-		out : compiler.assembler.register = compiler.assembler.return_register(T)
-		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
-		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_or, out, left, right)
-	}
 	// One minus the value, which is 0 or 1.
 	logical_not : (v: machine.u1) -> machine.u1 = {
 		out : compiler.assembler.register = compiler.assembler.return_register(machine.u1)

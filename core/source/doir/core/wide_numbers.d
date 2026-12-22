@@ -646,7 +646,7 @@ U128 widenScalarTo128(ulong bits, ulong fromWidth, Signedness fromSigned) {
 	return U128(extLow, ulong.max);
 }
 
-/// Parses an integer literal up to 128 bits (`0x`, `0b`, `0`, or decimal), allowing optional leading `-`.
+/// Parses an integer literal up to 128 bits (`0x`, `0b`, `0o`, or decimal, ignoring `_` digit separators), allowing optional leading `-`.
 ///
 /// Params:
 ///   text = Integer literal spelling.
@@ -669,11 +669,12 @@ void parseInteger128(const(char)[] text, ref U128 outValue, ref bool negative, r
 	uint base = 10;
 	if (text.length - index > 2 && text[index] == '0' && text[index + 1] == 'x') { base = 16; index += 2; }
 	else if (text.length - index > 2 && text[index] == '0' && text[index + 1] == 'b') { base = 2; index += 2; }
-	else if (text.length - index > 1 && text[index] == '0') { base = 8; index += 1; }
+	else if (text.length - index > 2 && text[index] == '0' && text[index + 1] == 'o') { base = 8; index += 2; }
 	U128 acc = U128(0, 0);
 	overflow = false;
 	immutable U128 base128 = U128(base, 0);
 	for (; index < text.length; ++index) {
+		if (text[index] == '_') continue;
 		immutable uint digit = fp.string.numbers.hexDigitValue(text[index]);
 		U128 lowOut, highOut;
 		mulU128Full(acc, base128, lowOut, highOut);
@@ -1882,6 +1883,739 @@ private F80 scaleDecimalNegExp(ref BigUint numerator, int negExp10, bool sign, b
 
 
 // --- tests -------------------------------------------------------------------
+
+// --- arbitrary-width integers (_BitInt, up to 4096 bits) ---------------------
+
+/// Maximum bit width supported by `BigInt` (`_BitInt(N)`).
+enum ulong maxBigIntBits = 4096;
+
+/// Number of 64-bit limbs in `BigInt`.
+enum size_t maxBigIntLimbs = cast(size_t) (maxBigIntBits / 64);
+
+/// Maximum encoded byte length of a `BigInt` payload.
+enum size_t maxBigIntBytes = cast(size_t) (maxBigIntBits / 8);
+
+/// Fixed-capacity arbitrary-width integer (`1..4096` bits) stored in little-endian 64-bit limbs (`N-Wrap`, `H-Det`).
+struct BigInt {
+	ulong[maxBigIntLimbs] limbs = 0; /// Little-endian 64-bit limbs (`limbs[0]` holds bits `0..63`).
+	ulong bitWidth = 128; /// Active bit width (`1..maxBigIntBits`).
+}
+
+/// Answer returned by an arbitrary-width `BigInt` evaluation or conversion.
+struct BigIntAnswer {
+	BigInt value; /// Resulting arbitrary-width value when returning a wide integer.
+	ulong scalar = 0; /// Resulting scalar (`u1` predicate/overflow or `<= 64`-bit narrowed value).
+	doir.core.primitives.Status status = doir.core.primitives.Status.defined; /// Outcome status.
+}
+
+/// Returns the number of 64-bit limbs required to hold `bitWidth` bits.
+///
+/// Params:
+///   bitWidth = Active bit width (`1..maxBigIntBits`).
+///
+/// Returns: Limb count in `1..maxBigIntLimbs`.
+///
+/// Examples:
+/// ---
+/// assert(bigIntLimbCount(65) == 2);
+/// assert(bigIntLimbCount(256) == 4);
+/// ---
+size_t bigIntLimbCount(ulong bitWidth) {
+	if (bitWidth == 0) return 0;
+	immutable clamped = bitWidth > maxBigIntBits ? maxBigIntBits : bitWidth;
+	return cast(size_t) ((clamped + 63) / 64);
+}
+
+/// Returns the little-endian byte length of a `bitWidth`-bit integer payload.
+///
+/// Params:
+///   bitWidth = Active bit width (`1..maxBigIntBits`).
+///
+/// Returns: Byte count (`(bitWidth + 7) / 8`).
+///
+/// Examples:
+/// ---
+/// assert(bigIntByteCount(72) == 9);
+/// assert(bigIntByteCount(256) == 32);
+/// ---
+size_t bigIntByteCount(ulong bitWidth) {
+	if (bitWidth == 0) return 0;
+	immutable clamped = bitWidth > maxBigIntBits ? maxBigIntBits : bitWidth;
+	return cast(size_t) ((clamped + 7) / 8);
+}
+
+/// Masks `value` in place to its declared `bitWidth`, zeroing all upper bits and unused limbs.
+///
+/// Params:
+///   value = Arbitrary-width integer to normalize.
+///
+/// Returns: Normalized `BigInt`.
+///
+/// Examples:
+/// ---
+/// auto masked = bigIntFromU64(0x1FF, 8);
+/// assert(masked.limbs[0] == 0xFF);
+/// ---
+BigInt maskBigInt(BigInt value) {
+	if (value.bitWidth == 0 || value.bitWidth > maxBigIntBits) return BigInt.init;
+	immutable used = bigIntLimbCount(value.bitWidth);
+	immutable rem = value.bitWidth & 63;
+	if (rem != 0) value.limbs[used - 1] &= (1UL << rem) - 1UL;
+	foreach (i; used .. maxBigIntLimbs) value.limbs[i] = 0;
+	return value;
+}
+
+/// Constructs a `bitWidth`-bit `BigInt` from an unsigned 64-bit value.
+///
+/// Params:
+///   low = Unsigned 64-bit value.
+///   bitWidth = Active bit width (`1..maxBigIntBits`).
+///
+/// Returns: Zero-extended and masked `BigInt`.
+///
+/// Examples:
+/// ---
+/// immutable value = bigIntFromU64(42, 256);
+/// assert(value.limbs[0] == 42);
+/// assert(value.limbs[1] == 0);
+/// ---
+BigInt bigIntFromU64(ulong low, ulong bitWidth) {
+	BigInt result;
+	result.bitWidth = bitWidth;
+	result.limbs[0] = low;
+	return maskBigInt(result);
+}
+
+/// Constructs a `bitWidth`-bit `BigInt` by sign-extending a 64-bit two's-complement value.
+///
+/// Params:
+///   low = Raw 64-bit two's-complement bit pattern.
+///   bitWidth = Active bit width (`1..maxBigIntBits`).
+///
+/// Returns: Sign-extended and masked `BigInt`.
+///
+/// Examples:
+/// ---
+/// immutable negOne = bigIntFromSignedI64(ulong.max, 256);
+/// assert(negOne.limbs[3] == ulong.max);
+/// ---
+BigInt bigIntFromSignedI64(ulong low, ulong bitWidth) {
+	BigInt result;
+	result.bitWidth = bitWidth;
+	result.limbs[0] = low;
+	if ((low >> 63) != 0) {
+		immutable used = bigIntLimbCount(bitWidth);
+		foreach (i; 1 .. used) result.limbs[i] = ulong.max;
+	}
+	return maskBigInt(result);
+}
+
+/// Reads a little-endian arbitrary-width integer from interned `strings` at `stringIdBits`.
+///
+/// Params:
+///   strings = Interned string table.
+///   stringIdBits = Encoded `StringId.value` stored in `Comptime.bits`.
+///   bitWidth = Expected bit width (`1..maxBigIntBits`).
+///   outValue = Receives the decoded and masked `BigInt`.
+///
+/// Returns: True when `stringIdBits` names a valid payload for `bitWidth`.
+///
+/// Examples:
+/// ---
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// ulong idBits;
+/// idBits = 0;
+/// immutable input = bigIntFromU64(0x1234, 192);
+/// assert(internBigIntBytes(strings, input, idBits));
+/// BigInt decoded;
+/// assert(readBigIntBytes(strings, idBits, 192, decoded));
+/// assert(decoded.limbs[0] == 0x1234);
+/// ---
+bool readBigIntBytes(ref const doir.core.strings.Strings strings, ulong stringIdBits, ulong bitWidth, ref BigInt outValue) {
+	if (bitWidth == 0 || bitWidth > maxBigIntBits) return false;
+	const raw = cast(const(ubyte)[]) doir.core.strings.text(strings, doir.core.strings.StringId(cast(uint) stringIdBits));
+	immutable expected = bigIntByteCount(bitWidth);
+	if (raw.length < expected || raw.length > maxBigIntBytes) return false;
+	BigInt decoded;
+	decoded.bitWidth = bitWidth;
+	foreach (i; 0 .. expected)
+		decoded.limbs[i >> 3] |= cast(ulong) raw[i] << ((i & 7) * 8);
+	outValue = maskBigInt(decoded);
+	return true;
+}
+
+/// Interns `value` as a little-endian byte buffer into `strings`, returning its `StringId.value` in `outStringIdBits`.
+///
+/// Params:
+///   strings = Interned string table.
+///   value = Arbitrary-width integer to encode.
+///   outStringIdBits = Receives the interned `StringId.value`.
+///
+/// Returns: True on success, or false on invalid width or allocation refusal.
+///
+/// Examples:
+/// ---
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// ulong idBits;
+/// idBits = 0;
+/// immutable value = bigIntFromU64(9, 256);
+/// assert(internBigIntBytes(strings, value, idBits));
+/// ---
+bool internBigIntBytes(ref doir.core.strings.Strings strings, const ref BigInt value, ref ulong outStringIdBits) {
+	if (value.bitWidth == 0 || value.bitWidth > maxBigIntBits) return false;
+	immutable byteLen = bigIntByteCount(value.bitWidth);
+	ubyte[maxBigIntBytes] buffer = 0;
+	immutable norm = maskBigInt(value);
+	foreach (i; 0 .. byteLen)
+		buffer[i] = cast(ubyte) ((norm.limbs[i >> 3] >> ((i & 7) * 8)) & 0xFF);
+	immutable id = doir.core.strings.intern(strings, cast(const(char)[]) buffer[0 .. byteLen]);
+	if (id == doir.core.strings.refused) return false;
+	outStringIdBits = id.value;
+	return true;
+}
+
+/// Reports whether `value` equals zero.
+///
+/// Params:
+///   value = Arbitrary-width integer.
+///
+/// Returns: True when every active limb is zero.
+///
+/// Examples:
+/// ---
+/// immutable zero = bigIntFromU64(0, 256);
+/// immutable one = bigIntFromU64(1, 256);
+/// assert(bigIntIsZero(zero));
+/// assert(!bigIntIsZero(one));
+/// ---
+bool bigIntIsZero(const ref BigInt value) {
+	immutable used = bigIntLimbCount(value.bitWidth);
+	foreach (i; 0 .. used)
+		if (value.limbs[i] != 0) return false;
+	return true;
+}
+
+/// Reports whether the sign bit (bit `bitWidth - 1`) of `value` is set.
+///
+/// Params:
+///   value = Arbitrary-width integer.
+///
+/// Returns: True when negative in two's complement.
+///
+/// Examples:
+/// ---
+/// immutable neg = bigIntFromSignedI64(ulong.max, 256);
+/// immutable pos = bigIntFromU64(1, 256);
+/// assert(bigIntIsNegative(neg));
+/// assert(!bigIntIsNegative(pos));
+/// ---
+bool bigIntIsNegative(const ref BigInt value) {
+	if (value.bitWidth == 0 || value.bitWidth > maxBigIntBits) return false;
+	immutable topBit = value.bitWidth - 1;
+	return ((value.limbs[cast(size_t) (topBit >> 6)] >> (topBit & 63)) & 1UL) != 0;
+}
+
+private bool bigIntGetBit(const ref BigInt value, ulong bitIndex) {
+	if (bitIndex >= value.bitWidth) return false;
+	return ((value.limbs[cast(size_t) (bitIndex >> 6)] >> (bitIndex & 63)) & 1UL) != 0;
+}
+
+private void bigIntSetBit(ref BigInt value, ulong bitIndex) {
+	if (bitIndex < value.bitWidth)
+		value.limbs[cast(size_t) (bitIndex >> 6)] |= 1UL << (bitIndex & 63);
+}
+
+/// Compares two same-width unsigned `BigInt` values (`-1`, `0`, `+1`).
+///
+/// Params:
+///   left = Left unsigned operand.
+///   right = Right unsigned operand.
+///
+/// Returns: `-1` if `left < right`, `0` if equal, `+1` if `left > right`.
+///
+/// Examples:
+/// ---
+/// immutable left = bigIntFromU64(3, 256);
+/// immutable right = bigIntFromU64(5, 256);
+/// assert(cmpUnsignedBigInt(left, right) < 0);
+/// ---
+int cmpUnsignedBigInt(const ref BigInt left, const ref BigInt right) {
+	immutable used = bigIntLimbCount(left.bitWidth);
+	foreach_reverse (i; 0 .. used) {
+		if (left.limbs[i] != right.limbs[i])
+			return left.limbs[i] < right.limbs[i] ? -1 : 1;
+	}
+	return 0;
+}
+
+/// Compares two same-width `BigInt` values under `signedness` (`-1`, `0`, `+1`).
+///
+/// Params:
+///   signedness = Signed or unsigned interpretation.
+///   left = Left operand.
+///   right = Right operand.
+///
+/// Returns: `-1`, `0`, or `+1`.
+///
+/// Examples:
+/// ---
+/// immutable neg = bigIntFromSignedI64(ulong.max, 256);
+/// immutable pos = bigIntFromU64(1, 256);
+/// assert(cmpBigInt(Signedness.signed, neg, pos) < 0);
+/// ---
+int cmpBigInt(Signedness signedness, const ref BigInt left, const ref BigInt right) {
+	if (signedness == Signedness.signed) {
+		immutable leftNegative = bigIntIsNegative(left);
+		immutable rightNegative = bigIntIsNegative(right);
+		if (leftNegative != rightNegative) return leftNegative ? -1 : 1;
+	}
+	return cmpUnsignedBigInt(left, right);
+}
+
+/// Returns `left + right` wrapped to `left.bitWidth`.
+///
+/// Params:
+///   left = Left addend.
+///   right = Right addend.
+///
+/// Returns: Wrapped sum.
+///
+/// Examples:
+/// ---
+/// immutable left = bigIntFromSignedI64(ulong.max, 256);
+/// immutable right = bigIntFromU64(1, 256);
+/// immutable sum = addBigInt(left, right);
+/// assert(bigIntIsZero(sum));
+/// ---
+BigInt addBigInt(const ref BigInt left, const ref BigInt right) {
+	BigInt result;
+	result.bitWidth = left.bitWidth;
+	immutable used = bigIntLimbCount(left.bitWidth);
+	ulong carry = 0;
+	foreach (i; 0 .. used) {
+		immutable s0 = left.limbs[i] + right.limbs[i];
+		immutable c0 = s0 < left.limbs[i] ? 1UL : 0UL;
+		immutable s1 = s0 + carry;
+		immutable c1 = s1 < s0 ? 1UL : 0UL;
+		result.limbs[i] = s1;
+		carry = c0 + c1;
+	}
+	return maskBigInt(result);
+}
+
+/// Returns `left - right` wrapped to `left.bitWidth`.
+///
+/// Params:
+///   left = Minuend.
+///   right = Subtrahend.
+///
+/// Returns: Wrapped difference.
+///
+/// Examples:
+/// ---
+/// immutable zero = bigIntFromU64(0, 256);
+/// immutable one = bigIntFromU64(1, 256);
+/// immutable diff = subBigInt(zero, one);
+/// assert(diff.limbs[3] == ulong.max);
+/// ---
+BigInt subBigInt(const ref BigInt left, const ref BigInt right) {
+	BigInt result;
+	result.bitWidth = left.bitWidth;
+	immutable used = bigIntLimbCount(left.bitWidth);
+	ulong borrow = 0;
+	foreach (i; 0 .. used) {
+		immutable d0 = left.limbs[i] - right.limbs[i];
+		immutable b0 = left.limbs[i] < right.limbs[i] ? 1UL : 0UL;
+		immutable d1 = d0 - borrow;
+		immutable b1 = d0 < borrow ? 1UL : 0UL;
+		result.limbs[i] = d1;
+		borrow = b0 + b1;
+	}
+	return maskBigInt(result);
+}
+
+/// Returns two's-complement negation `-value` wrapped to `value.bitWidth`.
+///
+/// Params:
+///   value = Operand to negate.
+///
+/// Returns: Wrapped negation.
+///
+/// Examples:
+/// ---
+/// immutable seven = bigIntFromU64(7, 192);
+/// immutable negSeven = negBigInt(seven);
+/// immutable sum = addBigInt(seven, negSeven);
+/// assert(bigIntIsZero(sum));
+/// ---
+BigInt negBigInt(const ref BigInt value) {
+	BigInt zero;
+	zero.bitWidth = value.bitWidth;
+	return subBigInt(zero, value);
+}
+
+/// Returns `left * right` wrapped to `left.bitWidth`.
+///
+/// Params:
+///   left = Left factor.
+///   right = Right factor.
+///
+/// Returns: Wrapped product.
+///
+/// Examples:
+/// ---
+/// immutable one = bigIntFromU64(1, 256);
+/// immutable shifted = shlBigInt(one, 100);
+/// immutable product = mulBigInt(shifted, shifted);
+/// assert(product.limbs[3] == (1UL << 8));
+/// ---
+BigInt mulBigInt(const ref BigInt left, const ref BigInt right) {
+	BigInt result;
+	result.bitWidth = left.bitWidth;
+	immutable used = bigIntLimbCount(left.bitWidth);
+	foreach (i; 0 .. used) {
+		if (left.limbs[i] == 0) continue;
+		ulong carry = 0;
+		foreach (j; 0 .. used - i) {
+			immutable prod = mul64x64(left.limbs[i], right.limbs[j]);
+			immutable k = i + j;
+			immutable s0 = result.limbs[k] + prod.low;
+			immutable c0 = s0 < result.limbs[k] ? 1UL : 0UL;
+			immutable s1 = s0 + carry;
+			immutable c1 = s1 < s0 ? 1UL : 0UL;
+			result.limbs[k] = s1;
+			carry = prod.high + c0 + c1;
+		}
+	}
+	return maskBigInt(result);
+}
+
+/// Shifts `value` left by `amount` bits (`amount < value.bitWidth`), masking to `value.bitWidth`.
+///
+/// Params:
+///   value = Input operand.
+///   amount = Non-negative shift count.
+///
+/// Returns: Shifted `BigInt`.
+///
+/// Examples:
+/// ---
+/// immutable one = bigIntFromU64(1, 256);
+/// immutable shifted = shlBigInt(one, 130);
+/// assert(shifted.limbs[2] == 4);
+/// ---
+BigInt shlBigInt(const ref BigInt value, ulong amount) {
+	BigInt result;
+	result.bitWidth = value.bitWidth;
+	if (amount >= value.bitWidth) return result;
+	immutable used = bigIntLimbCount(value.bitWidth);
+	immutable wordShift = cast(size_t) (amount >> 6);
+	immutable bitShift = cast(uint) (amount & 63);
+	foreach (i; wordShift .. used) {
+		ulong word = value.limbs[i - wordShift] << bitShift;
+		if (bitShift != 0 && i > wordShift)
+			word |= value.limbs[i - wordShift - 1] >> (64 - bitShift);
+		result.limbs[i] = word;
+	}
+	return maskBigInt(result);
+}
+
+/// Shifts `value` right by `amount` bits (arithmetic when `Signedness.signed`, logical when unsigned).
+///
+/// Params:
+///   signedness = Signed (arithmetic) or unsigned (logical) shift.
+///   value = Input operand.
+///   amount = Shift count (`< value.bitWidth`).
+///
+/// Returns: Shifted `BigInt`.
+///
+/// Examples:
+/// ---
+/// immutable neg = bigIntFromSignedI64(ulong.max, 256);
+/// assert(shrBigInt(Signedness.signed, neg, 100).limbs[3] == ulong.max);
+/// ---
+BigInt shrBigInt(Signedness signedness, const ref BigInt value, ulong amount) {
+	BigInt result;
+	result.bitWidth = value.bitWidth;
+	immutable isNeg = signedness == Signedness.signed && bigIntIsNegative(value);
+	immutable used = bigIntLimbCount(value.bitWidth);
+	if (amount >= value.bitWidth) {
+		if (isNeg) {
+			foreach (i; 0 .. used) result.limbs[i] = ulong.max;
+		}
+		return maskBigInt(result);
+	}
+	immutable wordShift = cast(size_t) (amount >> 6);
+	immutable bitShift = cast(uint) (amount & 63);
+	foreach (i; 0 .. used - wordShift) {
+		ulong word = value.limbs[i + wordShift] >> bitShift;
+		if (bitShift != 0 && i + wordShift + 1 < used)
+			word |= value.limbs[i + wordShift + 1] << (64 - bitShift);
+		result.limbs[i] = word;
+	}
+	if (isNeg && amount > 0) {
+		foreach (bit; value.bitWidth - amount .. value.bitWidth)
+			bigIntSetBit(result, bit);
+	}
+	return maskBigInt(result);
+}
+
+/// Computes unsigned arbitrary-width `dividend / divisor` and `dividend % divisor`.
+///
+/// Params:
+///   dividend = Unsigned numerator.
+///   divisor = Unsigned denominator.
+///   quotient = Receives quotient.
+///   remainder = Receives remainder.
+///
+/// Returns: False when `divisor == 0`.
+///
+/// Examples:
+/// ---
+/// immutable one = bigIntFromU64(1, 256);
+/// immutable dividend = shlBigInt(one, 200);
+/// immutable divisor = bigIntFromU64(97, 256);
+/// BigInt quotient;
+/// BigInt remainder;
+/// assert(divRemUnsignedBigInt(dividend, divisor, quotient, remainder));
+/// immutable prod = mulBigInt(quotient, divisor);
+/// assert(addBigInt(prod, remainder) == dividend);
+/// ---
+bool divRemUnsignedBigInt(const ref BigInt dividend, const ref BigInt divisor, ref BigInt quotient, ref BigInt remainder) {
+	if (bigIntIsZero(divisor)) return false;
+	quotient = BigInt.init;
+	quotient.bitWidth = dividend.bitWidth;
+	remainder = BigInt.init;
+	remainder.bitWidth = dividend.bitWidth;
+	immutable used = bigIntLimbCount(dividend.bitWidth);
+	for (ulong step = dividend.bitWidth; step > 0; --step) {
+		immutable ulong bitIdx = step - 1;
+		ulong carry = bigIntGetBit(dividend, bitIdx) ? 1UL : 0UL;
+		foreach (i; 0 .. used) {
+			immutable nextCarry = remainder.limbs[i] >> 63;
+			remainder.limbs[i] = (remainder.limbs[i] << 1) | carry;
+			carry = nextCarry;
+		}
+		if (cmpUnsignedBigInt(remainder, divisor) >= 0) {
+			remainder = subBigInt(remainder, divisor);
+			bigIntSetBit(quotient, bitIdx);
+		}
+	}
+	quotient = maskBigInt(quotient);
+	remainder = maskBigInt(remainder);
+	return true;
+}
+
+private BigIntAnswer bigIntDivRem(doir.core.primitives.Operation operation, Signedness signedness, const ref BigInt left, const ref BigInt right) {
+	if (bigIntIsZero(right)) return BigIntAnswer(BigInt.init, 0, doir.core.primitives.Status.undefined);
+	BigInt quotient;
+	BigInt remainder;
+	if (signedness == Signedness.unsigned) {
+		cast(void) divRemUnsignedBigInt(left, right, quotient, remainder);
+		return BigIntAnswer(operation == doir.core.primitives.Operation.divide ? quotient : remainder);
+	}
+	immutable lNeg = bigIntIsNegative(left);
+	immutable rNeg = bigIntIsNegative(right);
+	immutable lMag = lNeg ? negBigInt(left) : left;
+	immutable rMag = rNeg ? negBigInt(right) : right;
+	cast(void) divRemUnsignedBigInt(lMag, rMag, quotient, remainder);
+	if (operation == doir.core.primitives.Operation.divide)
+		return BigIntAnswer((lNeg != rNeg) ? negBigInt(quotient) : quotient);
+	return BigIntAnswer(lNeg ? negBigInt(remainder) : remainder);
+}
+
+private BigIntAnswer bigIntBitwise(doir.core.primitives.Operation operation, Signedness signedness, const ref BigInt left, const ref BigInt right) {
+	alias Op = doir.core.primitives.Operation;
+	BigInt outVal;
+	outVal.bitWidth = left.bitWidth;
+	immutable used = bigIntLimbCount(left.bitWidth);
+	if (operation == Op.bitwiseAnd) {
+		foreach (i; 0 .. used) outVal.limbs[i] = left.limbs[i] & right.limbs[i];
+		return BigIntAnswer(maskBigInt(outVal));
+	}
+	if (operation == Op.bitwiseOr) {
+		foreach (i; 0 .. used) outVal.limbs[i] = left.limbs[i] | right.limbs[i];
+		return BigIntAnswer(maskBigInt(outVal));
+	}
+	if (operation == Op.bitwiseXor) {
+		foreach (i; 0 .. used) outVal.limbs[i] = left.limbs[i] ^ right.limbs[i];
+		return BigIntAnswer(maskBigInt(outVal));
+	}
+	if (operation == Op.bitwiseNot) {
+		foreach (i; 0 .. used) outVal.limbs[i] = ~left.limbs[i];
+		return BigIntAnswer(maskBigInt(outVal));
+	}
+	foreach (i; 1 .. used)
+		if (right.limbs[i] != 0) return BigIntAnswer(BigInt.init, 0, doir.core.primitives.Status.undefined);
+	if (right.limbs[0] >= left.bitWidth)
+		return BigIntAnswer(BigInt.init, 0, doir.core.primitives.Status.undefined);
+	return BigIntAnswer(operation == Op.shiftLeft ? shlBigInt(left, right.limbs[0]) : shrBigInt(signedness, left, right.limbs[0]));
+}
+
+/// Evaluates any integer primitive `operation` on same-width arbitrary-width `BigInt` operands (`1..4096` bits).
+///
+/// Params:
+///   operation = Primitive operation.
+///   signedness = Signed or unsigned interpretation.
+///   left = Left operand.
+///   right = Right operand (ignored for unary operations).
+///
+/// Returns: Exact `BigIntAnswer` with wrapped value or `u1` scalar result.
+///
+/// Examples:
+/// ---
+/// immutable left = bigIntFromU64(100, 192);
+/// immutable right = bigIntFromU64(30, 192);
+/// immutable ans = evaluateBigInt(doir.core.primitives.Operation.add, Signedness.unsigned, left, right);
+/// assert(ans.value.limbs[0] == 130);
+/// ---
+BigIntAnswer evaluateBigInt(doir.core.primitives.Operation operation, Signedness signedness, const ref BigInt left, const ref BigInt right) {
+	alias Op = doir.core.primitives.Operation;
+	final switch (operation) {
+		case Op.add: return BigIntAnswer(addBigInt(left, right));
+		case Op.subtract: return BigIntAnswer(subBigInt(left, right));
+		case Op.multiply: return BigIntAnswer(mulBigInt(left, right));
+		case Op.divide, Op.remainder: return bigIntDivRem(operation, signedness, left, right);
+		case Op.negate: return BigIntAnswer(negBigInt(left));
+		case Op.max: return BigIntAnswer(cmpBigInt(signedness, left, right) < 0 ? right : left);
+		case Op.min: return BigIntAnswer(cmpBigInt(signedness, left, right) < 0 ? left : right);
+		case Op.isEqual: return BigIntAnswer(BigInt.init, cmpUnsignedBigInt(left, right) == 0 ? 1UL : 0UL);
+		case Op.isNotEqual: return BigIntAnswer(BigInt.init, cmpUnsignedBigInt(left, right) != 0 ? 1UL : 0UL);
+		case Op.isLess: return BigIntAnswer(BigInt.init, cmpBigInt(signedness, left, right) < 0 ? 1UL : 0UL);
+		case Op.isLessEqual: return BigIntAnswer(BigInt.init, cmpBigInt(signedness, left, right) <= 0 ? 1UL : 0UL);
+		case Op.isGreater: return BigIntAnswer(BigInt.init, cmpBigInt(signedness, left, right) > 0 ? 1UL : 0UL);
+		case Op.isGreaterEqual: return BigIntAnswer(BigInt.init, cmpBigInt(signedness, left, right) >= 0 ? 1UL : 0UL);
+		case Op.isNegative: return BigIntAnswer(BigInt.init, (signedness == Signedness.signed && bigIntIsNegative(left)) ? 1UL : 0UL);
+		case Op.isPositive: return BigIntAnswer(BigInt.init, (!bigIntIsZero(left) && (signedness == Signedness.unsigned || !bigIntIsNegative(left))) ? 1UL : 0UL);
+		case Op.bitwiseAnd, Op.bitwiseOr, Op.bitwiseXor, Op.bitwiseNot, Op.shiftLeft, Op.shiftRight:
+			return bigIntBitwise(operation, signedness, left, right);
+		case Op.logicalAnd, Op.logicalOr, Op.logicalNot:
+			return BigIntAnswer(BigInt.init, 0, doir.core.primitives.Status.unsupported);
+	}
+}
+
+/// Reports whether `operation` on `BigInt` operands would overflow their `bitWidth` (`N-Overflow`).
+///
+/// Params:
+///   operation = Checked operation (`add`, `subtract`, `multiply`, `divide`, `negate`, `shiftLeft`).
+///   signedness = Signed or unsigned interpretation.
+///   left = Left operand.
+///   right = Right operand.
+///
+/// Returns: `Answer` with `bits == 1` on overflow, `0` when exact, or `Status.undefined`/`unsupported`.
+///
+/// Examples:
+/// ---
+/// immutable maxU = bigIntFromSignedI64(ulong.max, 192);
+/// immutable one = bigIntFromU64(1, 192);
+/// assert(wouldOverflowBigInt(doir.core.primitives.Operation.add, Signedness.unsigned, maxU, one).bits == 1);
+/// ---
+doir.core.primitives.Answer wouldOverflowBigInt(doir.core.primitives.Operation operation, Signedness signedness, const ref BigInt left, const ref BigInt right) {
+	alias Op = doir.core.primitives.Operation;
+	immutable width = left.bitWidth;
+	if (operation == Op.add) {
+		immutable sum = addBigInt(left, right);
+		if (signedness == Signedness.unsigned) return doir.core.primitives.Answer(cmpUnsignedBigInt(sum, left) < 0 ? 1UL : 0UL);
+		immutable sameSign = bigIntIsNegative(left) == bigIntIsNegative(right);
+		return doir.core.primitives.Answer((sameSign && bigIntIsNegative(sum) != bigIntIsNegative(left)) ? 1UL : 0UL);
+	}
+	if (operation == Op.subtract) {
+		immutable diff = subBigInt(left, right);
+		if (signedness == Signedness.unsigned) return doir.core.primitives.Answer(cmpUnsignedBigInt(left, right) < 0 ? 1UL : 0UL);
+		immutable diffSign = bigIntIsNegative(left) != bigIntIsNegative(right);
+		return doir.core.primitives.Answer((diffSign && bigIntIsNegative(diff) != bigIntIsNegative(left)) ? 1UL : 0UL);
+	}
+	if (operation == Op.negate) {
+		if (signedness == Signedness.unsigned) return doir.core.primitives.Answer(bigIntIsZero(left) ? 0UL : 1UL);
+		BigInt minSigned;
+		minSigned.bitWidth = width;
+		bigIntSetBit(minSigned, width - 1);
+		return doir.core.primitives.Answer(cmpUnsignedBigInt(left, minSigned) == 0 ? 1UL : 0UL);
+	}
+	if (operation == Op.divide) {
+		if (bigIntIsZero(right)) return doir.core.primitives.Answer(0, doir.core.primitives.Status.undefined);
+		if (signedness == Signedness.unsigned) return doir.core.primitives.Answer(0);
+		BigInt minSigned;
+		minSigned.bitWidth = width;
+		bigIntSetBit(minSigned, width - 1);
+		immutable one = bigIntFromU64(1, width);
+		immutable minusOne = negBigInt(one);
+		return doir.core.primitives.Answer((cmpUnsignedBigInt(left, minSigned) == 0 && cmpUnsignedBigInt(right, minusOne) == 0) ? 1UL : 0UL);
+	}
+	if (operation == Op.multiply) {
+		if (bigIntIsZero(left) || bigIntIsZero(right)) return doir.core.primitives.Answer(0);
+		immutable prod = mulBigInt(left, right);
+		immutable check = bigIntDivRem(Op.divide, signedness, prod, right);
+		if (check.status != doir.core.primitives.Status.defined) return doir.core.primitives.Answer(1);
+		return doir.core.primitives.Answer(cmpUnsignedBigInt(check.value, left) != 0 ? 1UL : 0UL);
+	}
+	return doir.core.primitives.Answer(0, doir.core.primitives.Status.unsupported);
+}
+
+/// Converts between a `<= 64`-bit scalar or arbitrary-width `BigInt` and another integer width (`N-Convert`).
+///
+/// Params:
+///   from = Source numeric descriptor.
+///   into = Destination numeric descriptor.
+///   wideSrc = Source `BigInt` when `from.width > 64`.
+///   scalarSrc = Source bits when `from.width <= 64`.
+///
+/// Returns: Converted `BigIntAnswer` (`value` when `into.width > 64`, `scalar` when `into.width <= 64`).
+///
+/// Examples:
+/// ---
+/// immutable sourceType = doir.core.primitives.Number(192, true, false);
+/// immutable targetType = doir.core.primitives.Number(256, true, false);
+/// immutable value = bigIntFromSignedI64(ulong.max, 192);
+/// immutable ans = convertBigInt(sourceType, targetType, value, 0);
+/// assert(ans.value.limbs[3] == ulong.max);
+/// ---
+BigIntAnswer convertBigInt(doir.core.primitives.Number from, doir.core.primitives.Number into, const ref BigInt wideSrc, ulong scalarSrc) {
+	if (from.float_ || into.float_ || from.width == 0 || into.width == 0 || from.width > maxBigIntBits || into.width > maxBigIntBits)
+		return BigIntAnswer(BigInt.init, 0, doir.core.primitives.Status.unsupported);
+	BigInt source = wideSrc;
+	if (from.width <= 64) {
+		immutable mask = doir.core.primitives.maskOf(from.width);
+		immutable masked = scalarSrc & mask;
+		immutable isNeg = from.signed && from.width < 64 && ((masked >> (from.width - 1)) & 1UL) != 0;
+		immutable ext = isNeg ? (masked | ~mask) : masked;
+		source = from.signed ? bigIntFromSignedI64(ext, from.width) : bigIntFromU64(masked, from.width);
+	}
+	if (into.width <= 64) {
+		immutable mask = doir.core.primitives.maskOf(into.width);
+		return BigIntAnswer(BigInt.init, source.limbs[0] & mask);
+	}
+	BigInt target;
+	target.bitWidth = into.width;
+	immutable srcUsed = bigIntLimbCount(from.width);
+	immutable dstUsed = bigIntLimbCount(into.width);
+	immutable copyCount = srcUsed < dstUsed ? srcUsed : dstUsed;
+	foreach (i; 0 .. copyCount) target.limbs[i] = source.limbs[i];
+	if (into.width > from.width && from.signed && bigIntIsNegative(source)) {
+		foreach (bit; from.width .. into.width)
+			bigIntSetBit(target, bit);
+	}
+	return BigIntAnswer(maskBigInt(target));
+}
+
+@system unittest {
+	alias Op = doir.core.primitives.Operation;
+	immutable one = bigIntFromU64(1, 256);
+	immutable dividend = shlBigInt(one, 200);
+	immutable divisor = bigIntFromU64(97, 256);
+	BigInt quotient;
+	BigInt remainder;
+	assert(divRemUnsignedBigInt(dividend, divisor, quotient, remainder), "256-bit division succeeds");
+	immutable prod = mulBigInt(quotient, divisor);
+	assert(addBigInt(prod, remainder) == dividend, "256-bit div/rem identity");
+	immutable neg5 = bigIntFromSignedI64(cast(ulong) -5L, 192);
+	immutable wide256 = convertBigInt(doir.core.primitives.Number(192, true, false), doir.core.primitives.Number(256, true, false), neg5, 0);
+	assert(wide256.value.limbs[3] == ulong.max, "192-bit to 256-bit sign extension");
+	immutable five = bigIntFromU64(5, 256);
+	assert(evaluateBigInt(Op.add, Signedness.signed, wide256.value, five).value == bigIntFromU64(0, 256), "256-bit signed add cancels");
+}
 
 @system unittest {
 	alias Op = doir.core.primitives.Operation;

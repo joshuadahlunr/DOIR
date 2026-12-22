@@ -9,9 +9,10 @@ plus_program <- _ (statement / bad_top_stmt)* !.
 statement <- (declaration / expression_statement) ~stmt_err(recover_stmt)
 
 @symbol
-declaration <- exported? Identifier wsc (inferred / declared) wsc statement_end
+declaration <- (exported / internal_vis)? Identifier wsc (inferred / declared) wsc statement_end
 
 exported <- export_kw
+internal_vis <- internal_kw
 inferred <- ':=' ^stmt_err _ expr
 declared <- ':' ^stmt_err _ plus_type (wsc '=' ^stmt_err _ expr)?
 expression_statement <- expr wsc statement_end
@@ -56,8 +57,7 @@ StringConst <- RawString / StringLiteral
 ScalarConst <- CharLiteral / NumberConstant
 SourceInfo <- source_info_tok
 
-@inline
-recover_comment <- '/*' (!'*/' .)* '*/'?
+recover_comment <- '/*' (recover_comment / (!'/*' !'*/' .))* '*/'?
 
 recover_brace <- '{' (recover_brace / recover_comment / LineComment / RawString / StringLiteral / CharLiteral / ![{}] .)* '}'
 
@@ -80,6 +80,10 @@ bad_block_stmt <- !'}' &. ((^stmt_err !'') ~stmt_err(recover_block_stmt))
 @token
 @semantic(keyword)
 export_kw <- 'export' !IdentCont _
+
+@token
+@semantic(keyword)
+internal_kw <- 'internal' !IdentCont _
 
 @token
 @semantic(keyword)
@@ -119,28 +123,37 @@ StringChar <- (!["\n\r\\] .) / ('\\' ['"?\\%abfnrtv]) / ('\\' [0-7]+) / ('\\x' H
 
 @token
 @semantic(number)
-NumberConstant <- '-'? (HexNumber / BinNumber / DotFloat / DecOrOctNumber)
+NumberConstant <- '-'? (HexNumber / BinNumber / OctNumber / DotFloat / DecNumber)
 
 @inline
-HexNumber <- '0' [xX] (HexDigit+ ('.' HexDigit* HexExponent? / HexExponent)? / '.' HexDigit+ HexExponent?)
+HexDigits <- HexDigit ('_'? HexDigit)*
 
 @inline
-BinNumber <- '0' [bB] [01_]+
+DecDigits <- [0-9] ('_'? [0-9])*
 
 @inline
-DotFloat <- '.' [0-9]+ DecExponent?
+HexNumber <- '0x' (HexDigits ('.' HexDigits? HexExponent? / HexExponent)? / '.' HexDigits HexExponent?)
 
 @inline
-DecOrOctNumber <- '0' (!([0-9.] / [eE]) / [0-9_]* ('.' [0-9_]* DecExponent? / DecExponent) / [0-7_]*) / [1-9] [0-9_]* ('.' [0-9_]* DecExponent? / DecExponent)?
+BinNumber <- '0b' [01] ('_'? [01])*
+
+@inline
+OctNumber <- '0o' [0-7] ('_'? [0-7])*
+
+@inline
+DotFloat <- '.' DecDigits DecExponent?
+
+@inline
+DecNumber <- '0' (!([0-9_.] / [eE]) / ('_'? [0-9])* ('.' DecDigits? DecExponent? / DecExponent) / ![0-9_]) / [1-9] ('_'? [0-9])* ('.' DecDigits? DecExponent? / DecExponent)?
 
 @inline
 HexDigit <- [a-fA-F0-9]
 
 @inline
-HexExponent <- [pP] [-+]? [0-9]+
+HexExponent <- [pP] [-+]? DecDigits
 
 @inline
-DecExponent <- [eE] [-+]? [0-9]+
+DecExponent <- [eE] [-+]? DecDigits
 
 @token
 @semantic(punctuation)
@@ -149,17 +162,17 @@ source_info_tok <- ('<"' (!'"' .)* '":' / '<' (!':' .)* ':') [0-9]+ ('-' [0-9]+)
 @token
 Terminator <- ';' / '\r\n' / '\n' / '\r'
 
-@trivia
+@skipped
 _ <- ([ \t\r\n] / LongComment / LineComment)*
 
-@trivia
+@skipped
 wsc <- ([ \t] / LongComment / LineComment)*
 
-@trivia
+@skipped
 @semantic(comment)
-LongComment <- '/*' (!'*/' .)* '*/'
+LongComment <- '/*' (LongComment / (!'/*' !'*/' .))* '*/'
 
-@trivia
+@skipped
 @semantic(comment)
 LineComment <- ('//' / '#') (!('\n' / '\r') .)*
 
@@ -1182,7 +1195,7 @@ emit_dependent_prologue : (st: state_ptr, fn_blk: compiler.entity, pro_nodes: en
 		cond_n : compiler.byte_pointer = fresh_name(st, c_pfx)
 		msg_n : compiler.byte_pointer = fresh_name(st, c_pfx)
 		t_u1 : compiler.byte_pointer = "std.u1"
-		t_cs : compiler.byte_pointer = "std.c_string"
+		t_cs : compiler.byte_pointer = "std.null_terminated_string"
 		t_void : compiler.byte_pointer = "void"
 		us : compiler.byte_pointer = "_"
 		f_same : compiler.byte_pointer = "std.types.is_same_type"
@@ -2272,6 +2285,7 @@ lower_declaration : (st: state_ptr, decl_node: compiler.entity, blk: compiler.en
 	z64 : compiler.u64 = 0
 	empty_s : compiler.byte_pointer = ""
 	r_exp : compiler.byte_pointer = "exported"
+	r_int : compiler.byte_pointer = "internal_vis"
 	r_id : compiler.byte_pointer = "Identifier"
 	r_inf : compiler.byte_pointer = "inferred"
 	r_dec : compiler.byte_pointer = "declared"
@@ -2292,7 +2306,16 @@ lower_declaration : (st: state_ptr, decl_node: compiler.entity, blk: compiler.en
 			_ : _ = std.block_result(compiler.attributes.flag_bits.export_flag)
 		}
 		df_f : block = {
-			_ : _ = std.block_result(z64)
+			int_n : compiler.entity = find_child(decl_node, r_int)
+			has_int : compiler.bit = is_valid(int_n)
+			di_t : block = {
+				_ : _ = std.block_result(compiler.attributes.flag_bits.internal_flag)
+			}
+			di_f : block = {
+				_ : _ = std.block_result(z64)
+			}
+			di_fval : compiler.u64 = std.if(has_int, di_t, di_f)
+			_ : _ = std.block_result(di_fval)
 		}
 		dflags : compiler.u64 = std.if(has_exp, df_t, df_f)
 		inf_n : compiler.entity = find_child(decl_node, r_inf)

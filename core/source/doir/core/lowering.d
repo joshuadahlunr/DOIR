@@ -12,10 +12,13 @@
 module doir.core.lowering;
 
 static import diagnose;
+static import doir.core.attributes;
+static import doir.core.compiles;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.components.types;
+static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
@@ -63,7 +66,7 @@ enum size_t maxDepth = 64;
 enum size_t maxArguments = 16;
 
 /// Maximum number of formal parameters on one lowered function.
-enum size_t maxFormal = 32;
+enum size_t maxFormal = 256;
 
 /// One comptime specialization argument bound to a callee's formal parameter (`C-Specialize`).
 struct KeyEntry {
@@ -109,6 +112,7 @@ struct LoweredFunction {
 	bool provenanceRecorded; /// True if `LoweredFrom` components were attached to `created`.
 	bool isComptime; /// True if lowered in `LowerMode.comptime` for in-process comptime execution.
 	bool isRuntimeVariadic; /// True if the source function type carries `Flags.RuntimeVariadic` (`F-Pack`).
+	bool hasUnwind; /// True if the lowered function contains exception cleanup landing pads or `UnwindLsda` call sites (`B-Defer`).
 
 	/// Remaps every entity id held inside `self` (`E-Remap`).
 	///
@@ -150,6 +154,54 @@ struct LoweredFunction {
 
 // --- public API --------------------------------------------------------------
 
+/// Controls whether `hasRoutineFlag` checks only the routine and its type, or also enclosing namespaces along `Parent`.
+enum FlagScope : ubyte {
+	declarationOnly, /// Check `routine` and its resolved function type only.
+	inheritNamespaces, /// Also walk enclosing `Parent` namespaces (e.g. `Flags.NoRedZone`).
+}
+
+/// Tests whether routine entity `routine` carries `flagBit` directly, on its resolved function type, or (when `flagScope == FlagScope.inheritNamespaces`) on an enclosing namespace (`REG-Phys`, `B-Naked`).
+///
+/// Params:
+///   evaluation = Core evaluation holding the store.
+///   routine = Function declaration entity to inspect.
+///   flagBit = Single-bit mask from `doir.core.components.ast.Flags`.
+///   flagScope = Whether to inherit the flag from enclosing namespaces.
+///
+/// Returns: `true` if `flagBit` is active on `routine`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(!hasRoutineFlag(evaluation, ecrs.registry.invalidEntity, doir.core.components.ast.Flags.Naked));
+/// ---
+bool hasRoutineFlag(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine, ulong flagBit, FlagScope flagScope = FlagScope.declarationOnly) {
+	if (routine == ecrs.registry.invalidEntity || evaluation.store is null) return false;
+	auto store = evaluation.store;
+	if (const ownFlags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, routine))
+		if ((ownFlags.flags & flagBit) != 0) return true;
+	immutable fnType = functionTypeOf(evaluation, routine);
+	if (fnType != ecrs.registry.invalidEntity && (doir.core.types.flagsAt(evaluation, fnType, doir.core.positions.end) & flagBit) != 0)
+		return true;
+	if (flagScope != FlagScope.inheritNamespaces) return false;
+	ecrs.registry.EntityId cursor = routine;
+	foreach (_; 0 .. doir.core.limits.maxChain) {
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, cursor);
+		if (parent is null || parent.parent == ecrs.registry.invalidEntity || parent.parent == cursor) break;
+		cursor = parent.parent;
+		if (const nsFlags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, cursor))
+			if ((nsFlags.flags & flagBit) != 0) return true;
+	}
+	return false;
+}
+
 /// Whether `path` below `std` is an intrinsic core primitive emitted directly in flat standard DOIR rather than inlined from `standard.emulated.doir` (`T-Intrinsic`).
 ///
 /// Params:
@@ -166,15 +218,18 @@ struct LoweredFunction {
 /// ---
 bool isIntrinsicPrimitive(const(char)[] path) {
 	if (path.length == 0) return false;
-	if (fp.string.startsWith(path, "integer.") || fp.string.startsWith(path, "float.") || fp.string.startsWith(path, "would_overflow.") || fp.string.startsWith(path, "vector.") || fp.string.startsWith(path, "atomics."))
+	if (fp.string.startsWith(path, "integer.") || fp.string.startsWith(path, "float.") || fp.string.startsWith(path, "would_overflow.") || fp.string.startsWith(path, "vector.") || fp.string.startsWith(path, "atomics.") || fp.string.startsWith(path, "memory."))
 		return true;
 	if (fp.string.startsWith(path, "pointers.") || fp.string.startsWith(path, "stack."))
-		return path != "pointers.read_only";
+		return true;
 	if (fp.string.startsWith(path, "variadic."))
 		return path != "variadic.available";
-	static immutable string[23] exact = [
+	if (path == "unwind.enter_landing_pad" || path == "unwind.resume")
+		return true;
+	static immutable string[27] exact = [
 		"return", "block_result", "run_block", "if", "while", "for",
 		"place_label", "jump_to", "jump_to_if", "jump_table", "halt",
+		"unreachable", "assume", "expect", "prefetch",
 		"comptime_to_runtime", "copy",
 		"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_not",
 		"shift_left", "shift_right", "logical_and", "logical_or", "logical_not",
@@ -185,6 +240,25 @@ bool isIntrinsicPrimitive(const(char)[] path) {
 	return path == "numbers.widen" || path == "numbers.truncate" || path == "numbers.float_convert"
 		|| path == "square_root" || path == "is_infinite" || path == "is_not_a_number"
 		|| path == "types.field_pointer";
+}
+
+private bool isDispatchedBitwiseOrShift(const(char)[] path) {
+	return path == "bitwise_and" || path == "bitwise_or" || path == "bitwise_xor"
+		|| path == "bitwise_not" || path == "shift_left" || path == "shift_right";
+}
+
+private bool isInlineDispatchedBitwiseOrShift(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, const(char)[] path) {
+	if (!isDispatchedBitwiseOrShift(path) || !doir.core.evaluation.hasBody(*evaluation.store, callee))
+		return false;
+	const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, callee);
+	return typed !is null
+		&& (doir.core.types.flagsAt(evaluation, doir.core.types.through(*evaluation.store, typed.type), doir.core.positions.end) & doir.core.components.ast.Flags.Inline) != 0;
+}
+
+private bool isIntrinsicCallee(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, const(char)[] path) {
+	if (isInlineDispatchedBitwiseOrShift(evaluation, callee, path))
+		return false;
+	return isIntrinsicPrimitive(path);
 }
 
 /// Lowers function `routine` (optionally specialized by `specializationKey`) into a detached flat standard-DOIR `Block` in `evaluation.store`.
@@ -235,6 +309,7 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 	state.reads = reads;
 	state.mode = mode;
 	state.recordProvenance = !evaluation.disableLoweringProvenance;
+	state.targetSupportsUnwind = mode == LowerMode.runtime && targetSupportsUnwind(evaluation, targetHost);
 	state.handles = collectHandles(evaluation, targetHost);
 	scope(exit) freeState(state);
 
@@ -256,9 +331,15 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 	immutable savedRuntimeStage = evaluation.loweringRuntime;
 	evaluation.loweringRuntime = mode == LowerMode.runtime;
 	scope(exit) evaluation.loweringRuntime = savedRuntimeStage;
+	immutable bool pushedTrace = specializationKey.length > 0;
+	if (pushedTrace)
+		doir.core.evaluation.pushComptimeTrace(evaluation, routine, routine, doir.core.evaluation.ComptimeTraceKind.specialization);
+	scope(exit) if (pushedTrace) doir.core.evaluation.popComptimeTrace(evaluation);
 	Yield yield;
 	immutable result = lowerBlockEntity(state, routine, 0, RegionMode.functionBody, yield);
 	if (result != Lowered.done) return abortLowering(evaluation, lowered, result);
+	if (fp.dynarray.size(state.moveSites) > 0 && !verifyLoweredMoves(state))
+		return abortLowering(evaluation, lowered);
 
 	if (!attachLoweredSignature(state, lowered)) return abortLowering(evaluation, lowered);
 	validateInvariants(*store, lowered);
@@ -305,6 +386,7 @@ Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 	state.targetHost = targetHost;
 	state.reads = reads;
 	state.recordProvenance = !evaluation.disableLoweringProvenance;
+	state.targetSupportsUnwind = targetSupportsUnwind(evaluation, targetHost);
 	state.handles = collectHandles(evaluation, targetHost);
 	scope(exit) freeState(state);
 
@@ -322,9 +404,16 @@ Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 	evaluation.loweringRuntime = true;
 	scope(exit) evaluation.loweringRuntime = savedRuntimeStage;
 	immutable entryCount = fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, program).related);
-	foreach (i; 0 .. entryCount) {
-		immutable entry = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, program).related[i];
+	for (size_t index = 0; index < entryCount; ++index) {
+		immutable entry = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, program).related[index];
 		if (!ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*store, entry)) continue;
+		if (!state.targetSupportsUnwind) {
+			immutable skipTo = unwindRegionEndIndex(evaluation, program, index);
+			if (skipTo != 0) {
+				index = skipTo - 1;
+				continue;
+			}
+		}
 		if (!doir.core.evaluation.read(evaluation, reads, entry)) return abortLowering(evaluation, lowered);
 		if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, entry)) {
 			const found = lookUpValueOrOperand(state, entry);
@@ -339,6 +428,8 @@ Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 		immutable loweredLine = lowerLine(state, entry, 0, RegionMode.functionBody, yield);
 		if (loweredLine != Lowered.done) return abortLowering(evaluation, lowered, loweredLine);
 	}
+	if (fp.dynarray.size(state.moveSites) > 0 && !verifyLoweredMoves(state))
+		return abortLowering(evaluation, lowered);
 
 	if (!attachLoweredSignature(state, lowered)) return abortLowering(evaluation, lowered);
 	validateInvariants(*store, lowered);
@@ -515,15 +606,17 @@ private doir.core.components.lowering.EffectKind classifyStatementEffect(ref doi
 	const path = doir.core.folding.stdPath(evaluation, callee, pathBuf);
 	if (path.length == 0)
 		return doir.core.components.lowering.EffectKind.call;
-	if (fp.string.startsWith(path, "os.") || path == "diagnostics.assert" || path == "halt")
+	if (fp.string.startsWith(path, "os.") || path == "diagnostics.assert" || path == "halt" || path == "unreachable" || path == "assume" || path == "prefetch" || fp.string.startsWith(path, "unwind."))
 		return doir.core.components.lowering.EffectKind.osEffect;
 	if (path == "pointers.load_volatile" || path == "pointers.store_volatile")
 		return doir.core.components.lowering.EffectKind.volatileIo;
 	if (fp.string.startsWith(path, "atomics."))
 		return doir.core.components.lowering.EffectKind.atomic;
-	if (path == "pointers.store" || path == "pointers.store_field" || path == "stack.store" || path == "stack.push" || path == "stack.pop")
+	if (path == "pointers.store" || path == "pointers.store_field" || path == "stack.store" || path == "stack.push" || path == "stack.restore"
+		|| path == "memory.copy" || path == "memory.move" || path == "memory.set"
+		|| path == "integer.add_with_carry" || path == "integer.subtract_with_borrow")
 		return doir.core.components.lowering.EffectKind.memoryWrite;
-	if (path == "pointers.load" || path == "pointers.load_field" || path == "stack.load")
+	if (path == "pointers.load" || path == "pointers.load_field" || path == "stack.load" || path == "memory.compare")
 		return doir.core.components.lowering.EffectKind.memoryRead;
 	return doir.core.components.lowering.EffectKind.pure_;
 }
@@ -578,6 +671,35 @@ private struct Binding {
 	doir.core.components.semantics.Comptime value;
 	BindingKind kind = BindingKind.comptime;
 	bool fromBindArguments = false;
+	size_t scopeDepth = 0;
+}
+
+private struct DeferEntry {
+	ecrs.registry.EntityId cleanupBlock = ecrs.registry.invalidEntity;
+	size_t scopeDepth = 0;
+	size_t inlineDepth = 0;
+	bool returnOnly = false;
+}
+
+private enum DeferExitKind : ubyte {
+	blockOrJump,
+	return_,
+}
+
+private struct MoveSite {
+	ecrs.registry.EntityId statement = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId movedEntity = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId sourceLine = ecrs.registry.invalidEntity;
+	bool isStackSlot = false;
+}
+
+private struct AggregateOrigin {
+	ecrs.registry.EntityId valueEntity = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId backingCell = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId aggType = ecrs.registry.invalidEntity;
+	bool hasFields = false;
+	size_t fieldOffset = 0;
+	size_t fieldCount = 0;
 }
 
 private struct StandardHandles {
@@ -594,6 +716,9 @@ private struct StandardHandles {
 	ecrs.registry.EntityId pointersStore = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId pointersLoadField = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId pointersStoreField = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId pointersElementPointer = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId integerAdd = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId reinterpretBits = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId numbersFloatConvert = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId numbersWiden = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId returnOp = ecrs.registry.invalidEntity;
@@ -601,6 +726,7 @@ private struct StandardHandles {
 	ecrs.registry.EntityId i32Type = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId u32Type = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId f64Type = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId pointerSizedType = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId entityType = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId labelType = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId voidType = ecrs.registry.invalidEntity;
@@ -644,16 +770,26 @@ private struct State {
 	doir.core.evaluation.ReadLog* reads = null;
 	StandardHandles handles;
 	fp.dynarray.DynamicArray!Binding bindings;
+	fp.dynarray.DynamicArray!DeferEntry defers;
+	fp.dynarray.DynamicArray!MoveSite moveSites;
+	fp.dynarray.DynamicArray!AggregateOrigin aggregateOrigins;
+	fp.dynarray.DynamicArray!Binding aggregateFieldBindings;
 	fp.dynarray.DynamicArray!ExternLevelCache externLevels;
+	size_t scopeDepth;
 	size_t dynamicDepth;
 	size_t inlineDepth;
 	InlineReturnTarget* inlineTarget = null;
 	LowerMode mode = LowerMode.runtime;
 	bool recordProvenance = true;
+	bool targetSupportsUnwind = false;
 }
 
 private void freeState(ref State state) {
 	fp.dynarray.free(state.bindings);
+	fp.dynarray.free(state.defers);
+	fp.dynarray.free(state.moveSites);
+	fp.dynarray.free(state.aggregateOrigins);
+	fp.dynarray.free(state.aggregateFieldBindings);
 	foreach (ref cache; fp.dynarray.slice(state.externLevels))
 		fp.dynarray.free(cache.entries);
 	fp.dynarray.free(state.externLevels);
@@ -756,7 +892,9 @@ private StandardHandles collectHandles(ref doir.core.evaluation.Evaluation evalu
 	handles.jumpTo = findStd(evaluation, "jump_to");
 	handles.jumpToIf = findStd(evaluation, "jump_to_if");
 	handles.logicalNot = findStd(evaluation, "logical_not");
-	handles.bitwiseNot = findStd(evaluation, "bitwise_not");
+	handles.bitwiseNot = findStd(evaluation, "integer", "bitwise_not");
+	if (handles.bitwiseNot == ecrs.registry.invalidEntity)
+		handles.bitwiseNot = findStd(evaluation, "bitwise_not");
 	handles.copy = findStd(evaluation, "copy");
 	handles.comptimeToRuntime = findStd(evaluation, "comptime_to_runtime");
 	handles.shareRegister = findCompiler(evaluation, "assembler", "share_register");
@@ -765,6 +903,9 @@ private StandardHandles collectHandles(ref doir.core.evaluation.Evaluation evalu
 	handles.pointersStore = findStd(evaluation, "pointers", "store");
 	handles.pointersLoadField = findStd(evaluation, "pointers", "load_field");
 	handles.pointersStoreField = findStd(evaluation, "pointers", "store_field");
+	handles.pointersElementPointer = findStd(evaluation, "pointers", "element_pointer");
+	handles.integerAdd = findStd(evaluation, "integer", "add");
+	handles.reinterpretBits = findStd(evaluation, "reinterpret_bits");
 	handles.numbersFloatConvert = findStd(evaluation, "numbers", "float_convert");
 	handles.numbersWiden = findStd(evaluation, "numbers", "widen");
 	handles.returnOp = findStd(evaluation, "return");
@@ -774,6 +915,7 @@ private StandardHandles collectHandles(ref doir.core.evaluation.Evaluation evalu
 	handles.i32Type = findMachineBaseType(evaluation, targetHost, "i32");
 	handles.u32Type = findMachineBaseType(evaluation, targetHost, "u32");
 	handles.f64Type = findMachineBaseType(evaluation, targetHost, "f64");
+	handles.pointerSizedType = findMachineBaseType(evaluation, targetHost, "pointer_sized");
 	handles.entityType = findStd(evaluation, "meta", "entity");
 	if (handles.entityType == ecrs.registry.invalidEntity)
 		handles.entityType = findCompiler(evaluation, "entity");
@@ -837,37 +979,75 @@ private ecrs.registry.EntityId emitCallStatement(ref State state, ecrs.registry.
 	return statement;
 }
 
+private ecrs.registry.EntityId mapLoweredLabelTarget(ref const State state, ecrs.registry.EntityId rawTarget) {
+	ecrs.registry.EntityId mapped = doir.core.types.through(*state.evaluation.store, rawTarget);
+	if (const bound = findBinding(state, rawTarget)) {
+		if (bound.loweredEntity != ecrs.registry.invalidEntity) mapped = bound.loweredEntity;
+		else if (bound.kind == BindingKind.comptime && bound.value.kind == doir.core.components.semantics.ComptimeKind.entity) mapped = bound.value.entity;
+	} else if (const boundThrough = findBinding(state, mapped)) {
+		if (boundThrough.loweredEntity != ecrs.registry.invalidEntity) mapped = boundThrough.loweredEntity;
+		else if (boundThrough.kind == BindingKind.comptime && boundThrough.value.kind == doir.core.components.semantics.ComptimeKind.entity) mapped = boundThrough.value.entity;
+	}
+	return mapped;
+}
+
+private const(doir.core.components.lowering.UnwindLsda)* findSourceUnwindLsda(ref const State state, ecrs.registry.EntityId source) {
+	auto store = state.evaluation.store;
+	if (const active = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.UnwindLsda)(*store, source, state.evaluation.activeTarget))
+		return active;
+	if (state.evaluation.activeTarget != 0)
+		return doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.UnwindLsda)(*store, source, 0);
+	return null;
+}
+
+private bool propagateUnwindLsda(ref State state, ecrs.registry.EntityId source, ecrs.registry.EntityId statement) {
+	if (!state.targetSupportsUnwind) return true;
+	const existing = findSourceUnwindLsda(state, source);
+	if (existing is null || existing.landingPad == ecrs.registry.invalidEntity) return true;
+	immutable mappedPad = mapLoweredLabelTarget(state, existing.landingPad);
+	if (mappedPad == ecrs.registry.invalidEntity) return true;
+	immutable entry = doir.core.components.lowering.UnwindLsda([mappedPad, existing.actionType], existing.typeIndex, existing.isCleanup);
+	if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.UnwindLsda)(*state.evaluation.store, statement, state.evaluation.activeTarget, entry)) {
+		state.evaluation.refused = true;
+		return false;
+	}
+	if (state.evaluation.activeTarget == 0 && !doir.core.evaluation.wrote!(doir.core.components.lowering.UnwindLsda)(*state.evaluation, statement)) {
+		state.evaluation.refused = true;
+		return false;
+	}
+	state.lowered.hasUnwind = true;
+	return true;
+}
+
 private bool propagateExtraSuccessors(ref State state, ecrs.registry.EntityId source, ecrs.registry.EntityId statement) {
 	auto store = state.evaluation.store;
+	const lsda = findSourceUnwindLsda(state, source);
 	const existing = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, source);
-	if (existing is null || fp.dynarray.size(existing.related) == 0) return true;
+	if (existing is null || fp.dynarray.size(existing.related) == 0)
+		return propagateUnwindLsda(state, source, statement);
 	doir.core.components.lowering.ExtraSuccessor copied;
 	bool ownsCopied = true;
 	scope(exit) if (ownsCopied) copied.finalize();
 	foreach (rawTarget; fp.dynarray.slice(existing.related)) {
-		ecrs.registry.EntityId mapped = doir.core.types.through(*store, rawTarget);
-		if (const bound = findBinding(state, rawTarget)) {
-			if (bound.loweredEntity != ecrs.registry.invalidEntity) mapped = bound.loweredEntity;
-			else if (bound.kind == BindingKind.comptime && bound.value.kind == doir.core.components.semantics.ComptimeKind.entity) mapped = bound.value.entity;
-		} else if (const boundThrough = findBinding(state, mapped)) {
-			if (boundThrough.loweredEntity != ecrs.registry.invalidEntity) mapped = boundThrough.loweredEntity;
-			else if (boundThrough.kind == BindingKind.comptime && boundThrough.value.kind == doir.core.components.semantics.ComptimeKind.entity) mapped = boundThrough.value.entity;
-		}
+		if (!state.targetSupportsUnwind && lsda !is null && rawTarget == lsda.landingPad) continue;
+		immutable mapped = mapLoweredLabelTarget(state, rawTarget);
 		if (!fp.dynarray.pushBack(copied.related, mapped)) {
 			state.evaluation.refused = true;
 			return false;
 		}
 	}
-	if (!ecrs.context.setComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, statement, copied)) {
-		state.evaluation.refused = true;
-		return false;
+	if (fp.dynarray.size(copied.related) > 0) {
+		if (!ecrs.context.setComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, statement, copied)) {
+			state.evaluation.refused = true;
+			return false;
+		}
+		ownsCopied = false;
+		if (!doir.core.evaluation.wrote!(doir.core.components.lowering.ExtraSuccessor)(*state.evaluation, statement)) {
+			state.evaluation.refused = true;
+			return false;
+		}
 	}
-	ownsCopied = false;
-	if (!doir.core.evaluation.wrote!(doir.core.components.lowering.ExtraSuccessor)(*state.evaluation, statement)) {
-		state.evaluation.refused = true;
-		return false;
-	}
-	return true;
+	return propagateUnwindLsda(state, source, statement);
 }
 
 private bool populateCall(ref State state, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, ecrs.registry.EntityId resultType, const(ecrs.registry.EntityId)[] arguments) {
@@ -954,10 +1134,42 @@ private ecrs.registry.EntityId stateTypeHook(void* raw, ecrs.registry.EntityId t
 	return resolveTypeEntity(*cast(State*) raw, type);
 }
 
-private bool isComptimeParameterType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parameterType) {
-	if (parameterType == ecrs.registry.invalidEntity) return false;
-	if (doir.core.types.shapeOf(*evaluation.store, parameterType) == doir.core.types.Shape.function_) return true;
-	return (doir.core.types.flagsAt(evaluation, parameterType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
+private std.typecons.Nullable!(doir.core.components.semantics.Comptime) stateComptimeLookup(void* raw, ecrs.registry.EntityId entity) {
+	auto state = cast(State*) raw;
+	if (const found = findBinding(*state, entity))
+		return found.kind == BindingKind.comptime ? typeof(return)(found.value) : typeof(return).init;
+	return typeof(return).init;
+}
+
+private ecrs.registry.EntityId stateRuntimeTypeLookup(void* raw, ecrs.registry.EntityId entity) {
+	auto state = cast(State*) raw;
+	if (const found = findBinding(*state, entity))
+		return bindingType(*state, *found, entity);
+	return ecrs.registry.invalidEntity;
+}
+
+private Lowered lowerCompiles(ref State state, ecrs.registry.EntityId line, ref const Binding probeArg, size_t depth) {
+	immutable probeEntity = probeArg.kind == BindingKind.comptime ? probeArg.value.entity : ecrs.registry.invalidEntity;
+	doir.core.compiles.ProbeContext probeContext;
+	probeContext.context = &state;
+	probeContext.resolveType = &stateTypeHook;
+	probeContext.lookupComptime = &stateComptimeLookup;
+	probeContext.lookupRuntimeType = &stateRuntimeTypeLookup;
+	probeContext.targetHost = state.targetHost;
+	probeContext.inRuntimeVariadic = state.lowered.isRuntimeVariadic;
+	immutable outcome = doir.core.compiles.probeBlock(*state.evaluation, line, probeEntity, probeContext, depth + 1);
+	if (outcome == doir.core.compiles.ProbeResult.refused) return Lowered.failed;
+	if (outcome == doir.core.compiles.ProbeResult.perSpecialization) return Lowered.pending;
+	immutable resultType = resolvedLineType(state, line) != ecrs.registry.invalidEntity ? resolvedLineType(state, line) : state.handles.u1Type;
+	immutable bits = outcome == doir.core.compiles.ProbeResult.compiles ? 1UL : 0UL;
+	immutable answer = doir.core.components.semantics.Comptime([resultType], bits, doir.core.components.semantics.ComptimeKind.integer);
+	return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, resultType, answer, BindingKind.comptime)) ? Lowered.done : Lowered.failed;
+}
+
+private bool isComptimeParameterType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parameter, ecrs.registry.EntityId parameterType) {
+	if (parameterType != ecrs.registry.invalidEntity && doir.core.types.shapeOf(*evaluation.store, parameterType) == doir.core.types.Shape.function_)
+		return true;
+	return doir.core.types.isComptimeParameter(evaluation, parameter, parameterType);
 }
 
 private bool isNonScalarComptimeParam(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parameterType) {
@@ -1070,7 +1282,7 @@ private Lowered bindFunctionParameters(ref State state, ecrs.registry.EntityId r
 		}
 		immutable paramType = resolvedLineType(state, parameter);
 		immutable mustSpecialize = paramType == deduced
-			|| (state.mode == LowerMode.runtime ? isComptimeParameterType(*state.evaluation, paramType) : isNonScalarComptimeParam(*state.evaluation, paramType));
+			|| (state.mode == LowerMode.runtime ? isComptimeParameterType(*state.evaluation, parameter, paramType) : isNonScalarComptimeParam(*state.evaluation, paramType));
 		if (mustSpecialize)
 			return failLowering(*state.evaluation, routine, "C-Specialize: lowering a function with a comptime parameter needs a specialization value", "pass a KeyEntry binding each deduced or comptime parameter");
 		immutable detached = createDetached(state, parameter, doir.core.components.lowering.RegionRole.statement);
@@ -1102,7 +1314,7 @@ private bool precreateLabels(ref State state, ecrs.registry.EntityId blockEntity
 		if (doir.core.folding.stdPath(*state.evaluation, doir.core.types.through(*store, call.callee), buffer) != "place_label") continue;
 		immutable label = createPendingLabel(state, entry, doir.core.components.lowering.RegionRole.statement);
 		if (label == ecrs.registry.invalidEntity) return false;
-		if (!pushBinding(state, Binding(entry, label, state.handles.labelType, doir.core.components.semantics.Comptime([label], 0, doir.core.components.semantics.ComptimeKind.entity), BindingKind.label)))
+		if (!pushBinding(state, Binding(entry, label, state.handles.labelType, doir.core.components.semantics.Comptime([label], 0, doir.core.components.semantics.ComptimeKind.entity), BindingKind.label, false, state.scopeDepth)))
 			return false;
 	}
 	return true;
@@ -1110,6 +1322,87 @@ private bool precreateLabels(ref State state, ecrs.registry.EntityId blockEntity
 
 
 // --- helpers: lowering walk --------------------------------------------------
+
+private bool isPlaceLabelStatement(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entry) {
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, entry);
+	if (call is null) return false;
+	char[256] buffer;
+	return doir.core.folding.stdPath(evaluation, doir.core.types.through(*evaluation.store, call.callee), buffer) == "place_label";
+}
+
+private size_t unwindRegionEndIndex(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId blockEntity, size_t startIndex) {
+	auto store = evaluation.store;
+	const entries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, blockEntity).related);
+	if (startIndex >= entries.length) return 0;
+	const jumpCall = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entries[startIndex]);
+	if (jumpCall is null) return 0;
+	char[256] buffer;
+	if (doir.core.folding.stdPath(evaluation, doir.core.types.through(*store, jumpCall.callee), buffer) != "jump_to") return 0;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entries[startIndex]);
+	if (inputs is null || fp.dynarray.size(inputs.related) == 0) return 0;
+	immutable targetLabel = doir.core.types.through(*store, inputs.related[0]);
+	bool sawUnwindOp = false;
+	foreach (scan; startIndex + 1 .. entries.length) {
+		if (entries[scan] == targetLabel) return sawUnwindOp ? scan + 1 : 0;
+		const innerCall = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entries[scan]);
+		if (innerCall is null) continue;
+		const innerPath = doir.core.folding.stdPath(evaluation, doir.core.types.through(*store, innerCall.callee), buffer);
+		if (innerPath == "unwind.enter_landing_pad" || innerPath == "unwind.resume") sawUnwindOp = true;
+	}
+	return 0;
+}
+
+private ecrs.registry.EntityId findTargetCompilerImplDecl(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, const(char)[] hookName) {
+	if (block == ecrs.registry.invalidEntity || evaluation.strings is null) return ecrs.registry.invalidEntity;
+	const rootEntries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, block);
+	if (rootEntries is null) return ecrs.registry.invalidEntity;
+	foreach (entry; fp.dynarray.slice(rootEntries.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
+		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != "compiler_impl") continue;
+		const implEntries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, entry);
+		if (implEntries is null) continue;
+		foreach (member; fp.dynarray.slice(implEntries.related)) {
+			const memberName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, member);
+			if (memberName !is null && doir.core.strings.text(*evaluation.strings, memberName.value) == hookName)
+				return member;
+		}
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private bool targetSupportsUnwind(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId targetHost) {
+	if (targetHost == ecrs.registry.invalidEntity) return false;
+	return findTargetCompilerImplDecl(evaluation, targetHost, "unwind_enter_landing_pad") != ecrs.registry.invalidEntity
+		&& findTargetCompilerImplDecl(evaluation, targetHost, "unwind_resume") != ecrs.registry.invalidEntity
+		&& findTargetCompilerImplDecl(evaluation, targetHost, "unwind_personality") != ecrs.registry.invalidEntity
+		&& findTargetCompilerImplDecl(evaluation, targetHost, "unwind_resume_symbol") != ecrs.registry.invalidEntity
+		&& findTargetCompilerImplDecl(evaluation, targetHost, "unwind_format_supported") != ecrs.registry.invalidEntity;
+}
+
+private bool runOptionalBlockPasses(ref State state, ecrs.registry.EntityId blockEntity) {
+	auto store = state.evaluation.store;
+	immutable hasBlockPasses = blockEntity == state.lowered.source
+		? !doir.core.attributes.effectiveBlockPassesOf(*store, blockEntity).isNull
+		: ecrs.context.hasComponent!(doir.core.components.types.BlockPasses)(*store, blockEntity);
+	if (state.mode == LowerMode.runtime && state.evaluation.demand.runBlockPasses !is null && hasBlockPasses)
+		return state.evaluation.demand.runBlockPasses(state.evaluation.demand.blockPassesContext, *state.evaluation, blockEntity);
+	return true;
+}
+
+private Lowered bindNonCallEntry(ref State state, ecrs.registry.EntityId entry) {
+	auto store = state.evaluation.store;
+	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entry))
+		return pushBinding(state, Binding(entry, ecrs.registry.invalidEntity, resolvedLineType(state, entry), doir.core.components.semantics.Comptime([entry], 0, doir.core.components.semantics.ComptimeKind.entity), BindingKind.comptime)) ? Lowered.done : Lowered.failed;
+	if (ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(*store, entry))
+		return state.evaluation.pendingAt != ecrs.registry.invalidEntity ? Lowered.pending : Lowered.failed;
+	const found = lookUpValueOrOperand(state, entry);
+	if (!found.isNull) {
+		Binding bound = found.get;
+		bound.source = entry;
+		if (!pushBinding(state, bound)) return Lowered.failed;
+	}
+	return Lowered.done;
+}
 
 // bounded: `maxDepth`, checked on every nested entry
 private Lowered lowerBlockEntity(ref State state, ecrs.registry.EntityId blockEntity, size_t depth, RegionMode mode, ref Yield yield) {
@@ -1119,45 +1412,71 @@ private Lowered lowerBlockEntity(ref State state, ecrs.registry.EntityId blockEn
 	}
 	auto store = state.evaluation.store;
 	if (!doir.core.evaluation.read(*state.evaluation, state.reads, blockEntity)) return Lowered.failed;
-	if (state.mode == LowerMode.runtime && state.evaluation.demand.runBlockPasses !is null && ecrs.context.hasComponent!(doir.core.components.types.BlockPasses)(*store, blockEntity)) {
-		if (!state.evaluation.demand.runBlockPasses(state.evaluation.demand.blockPassesContext, *state.evaluation, blockEntity))
-			return Lowered.failed;
+	if (!runOptionalBlockPasses(state, blockEntity)) return Lowered.failed;
+	++state.scopeDepth;
+	immutable deferMark = fp.dynarray.size(state.defers);
+	scope(exit) {
+		cast(void) fp.dynarray.resize(state.defers, deferMark);
+		--state.scopeDepth;
 	}
 	if (!precreateLabels(state, blockEntity)) return Lowered.failed;
 	immutable entryCount = fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, blockEntity).related);
-	foreach (i; 0 .. entryCount) {
-		immutable entry = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, blockEntity).related[i];
+	Yield savedReturnYield;
+	bool hasSavedReturn = false;
+	for (size_t index = 0; index < entryCount; ++index) {
+		if (!state.targetSupportsUnwind) {
+			immutable skipTo = unwindRegionEndIndex(*state.evaluation, blockEntity, index);
+			if (skipTo != 0) {
+				index = skipTo - 1;
+				continue;
+			}
+		}
+		immutable entry = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, blockEntity).related[index];
 		if (!doir.core.evaluation.read(*state.evaluation, state.reads, entry)) return Lowered.failed;
 		doir.core.types.demand(*state.evaluation, entry);
-		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entry)) {
-			if (!pushBinding(state, Binding(entry, ecrs.registry.invalidEntity, resolvedLineType(state, entry), doir.core.components.semantics.Comptime([entry], 0, doir.core.components.semantics.ComptimeKind.entity), BindingKind.comptime)))
-				return Lowered.failed;
-			continue;
-		}
 		if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, entry)) {
-			if (ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(*store, entry)) {
-				if (state.evaluation.pendingAt != ecrs.registry.invalidEntity) return Lowered.pending;
-				return Lowered.failed;
-			}
-			const found = lookUpValueOrOperand(state, entry);
-			if (!found.isNull) {
-				Binding bound = found.get;
-				bound.source = entry;
-				if (!pushBinding(state, bound)) return Lowered.failed;
-			}
+			immutable nonCall = bindNonCallEntry(state, entry);
+			if (nonCall != Lowered.done) return nonCall;
 			continue;
 		}
 		immutable loweredLine = lowerLine(state, entry, depth, mode, yield);
-		if (loweredLine != Lowered.done || yield.yielded) return loweredLine;
+		if (loweredLine != Lowered.done) return loweredLine;
+		if (yield.yielded) {
+			if (!yield.returned) {
+				immutable ran = runDefersRange(state, deferMark, fp.dynarray.size(state.defers), depth, DeferExitKind.blockOrJump);
+				if (ran != Lowered.done) return ran;
+			}
+			if (yield.returned && index + 1 < entryCount
+				&& isPlaceLabelStatement(*state.evaluation, ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, blockEntity).related[index + 1])) {
+				savedReturnYield = yield;
+				hasSavedReturn = true;
+				yield = Yield.init;
+				continue;
+			}
+			return loweredLine;
+		}
 	}
-	return Lowered.done;
+	if (!yield.yielded && hasSavedReturn) yield = savedReturnYield;
+	return yield.returned ? Lowered.done : runDefersRange(state, deferMark, fp.dynarray.size(state.defers), depth, DeferExitKind.blockOrJump);
+}
+
+private ecrs.registry.EntityId resolveCalleeEntity(ref State state, ecrs.registry.EntityId raw) {
+	immutable callee = doir.core.types.through(*state.evaluation.store, raw);
+	if (const bound = findBinding(state, callee)) {
+		if (bound.kind == BindingKind.comptime
+			&& bound.value.kind == doir.core.components.semantics.ComptimeKind.entity
+			&& bound.value.entity != ecrs.registry.invalidEntity
+			&& bound.value.entity != callee)
+			return doir.core.types.through(*state.evaluation.store, bound.value.entity);
+	}
+	return callee;
 }
 
 // bounded: `maxDepth`, through `lowerBlockEntries`
 private Lowered lowerLine(ref State state, ecrs.registry.EntityId line, size_t depth, RegionMode mode, ref Yield yield) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
-	ecrs.registry.EntityId callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, line).callee);
+	ecrs.registry.EntityId callee = resolveCalleeEntity(state, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, line).callee);
 	if (callee == state.handles.voidType)
 		return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, state.handles.voidType, doir.core.components.semantics.Comptime.init, BindingKind.comptime)) ? Lowered.done : Lowered.failed;
 	bool isIndirect = false;
@@ -1208,7 +1527,7 @@ private Lowered lowerLine(ref State state, ecrs.registry.EntityId line, size_t d
 	if (gathered != Lowered.done) return gathered;
 	const given = fp.dynarray.slice(givenBuf);
 	if (isIndirect)
-		return emitIndirectCall(state, line, indirectTarget, given, yield);
+		return emitIndirectCall(state, line, indirectTarget, given, depth, yield);
 	if (hasRuntime && doir.core.types.shapeOf(*store, callee) == doir.core.types.Shape.aggregate
 		&& !(state.mode == LowerMode.comptime && isCoreAttributeStruct(*store, callee)))
 		return lowerAggregateConstruct(state, line, callee, given);
@@ -1249,27 +1568,40 @@ private bool isMetaReflectionOp(const(char)[] path, const(char)[] builtinName) {
 }
 
 // bounded: `maxDepth`, through `lowerCallOrFold` / `spliceBlock` / `lowerIf` / `lowerWhile` / `lowerFor`
-private Lowered dispatchLoweredCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(char)[] builtinName, const(Binding)[] given, bool hasRuntime, size_t depth, RegionMode mode, ref Yield yield) {
+private Lowered dispatchControlCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(char)[] builtinName, const(Binding)[] given, size_t depth, ref Yield yield) {
 	if (path == "place_label") return placePrecreatedLabel(state, line);
+	if ((path == "defer" || path == "defer_on_return") && given.length == 1) return lowerDefer(state, line, given[0], path == "defer_on_return");
+	if ((path == "jump_to" && given.length == 1) || (path == "jump_to_if" && given.length == 2)) {
+		immutable jumped = tryLowerJumpWithDefers(state, line, callee, path, given, depth);
+		if (jumped != Lowered.pending) return jumped;
+	}
 	immutable isReturnOp = path == "return" || (path.length == 0 && builtinName == "return");
 	immutable isBlockResultOp = path == "block_result" || (path.length == 0 && builtinName == "block_result");
-	if (isReturnOp || isBlockResultOp) return lowerTerminator(state, line, isReturnOp, given, yield);
+	if (isReturnOp || isBlockResultOp) return lowerTerminator(state, line, isReturnOp, given, depth, yield);
 	if (path == "run_block" && given.length == 1) return spliceBlock(state, line, given[0], depth, RegionMode.directSplice, yield);
+	if ((path == "compiles" || builtinName == "compiles") && given.length == 1) return lowerCompiles(state, line, given[0], depth);
 	if (path == "if" && given.length == 3) return lowerIf(state, line, given[0 .. 3], depth, yield);
 	if (path == "while" && given.length == 2) return lowerWhile(state, line, given[0 .. 2], depth);
 	if (path == "for" && given.length == 4) return lowerFor(state, line, given[0 .. 4], depth);
+	return Lowered.pending;
+}
+
+// bounded: `maxDepth`, through `dispatchControlCall` / `lowerCallOrFold`
+private Lowered dispatchLoweredCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(char)[] builtinName, const(Binding)[] given, bool hasRuntime, size_t depth, RegionMode mode, ref Yield yield) {
+	immutable controlled = dispatchControlCall(state, line, callee, path, builtinName, given, depth, yield);
+	if (controlled != Lowered.pending) return controlled;
 	if (path == "comptime_to_runtime" && given.length == 1) return lowerToRuntime(state, line, callee, given[0]);
-	if (path.length == 0 && builtinName == "field_of" && given.length == 2) {
-		immutable fieldResult = lowerFieldOf(state, line, given);
-		if (fieldResult != Lowered.pending) return fieldResult;
-	}
+	if (path == "copy" && given.length == 1 && !checkCopyNotMoveOnly(state, line, given[0])) return Lowered.failed;
+	if (path == "move" && given.length == 1) return lowerMove(state, line, given[0]);
+	immutable projected = tryLowerAggregateProjection(state, line, path, builtinName, given);
+	if (projected != Lowered.pending) return projected;
 	immutable outcome = lowerCallOrFold(state, line, callee, path, given, hasRuntime, depth, mode, yield);
 	if (outcome != Lowered.done || yield.yielded || !hasTailFlag(*state.evaluation.store, line)) return outcome;
 	if (const produced = findBinding(state, line)) {
 		Binding[1] returned = [*produced];
-		return lowerTerminator(state, line, true, returned[], yield);
+		return lowerTerminator(state, line, true, returned[], depth, yield);
 	}
-	return lowerTerminator(state, line, true, null, yield);
+	return lowerTerminator(state, line, true, null, depth, yield);
 }
 
 private Lowered lowerMetaReflection(ref State state, ecrs.registry.EntityId line, bool isFromEntity, ecrs.registry.EntityId argument) {
@@ -1298,12 +1630,77 @@ private Lowered placePrecreatedLabel(ref State state, ecrs.registry.EntityId lin
 	return appendStatement(state, existing.loweredEntity) ? Lowered.done : Lowered.failed;
 }
 
-private Lowered lowerTerminator(ref State state, ecrs.registry.EntityId line, bool isReturn, const(Binding)[] given, ref Yield yield) {
+private Lowered lowerDefer(ref State state, ecrs.registry.EntityId line, ref const Binding bodyBinding, bool returnOnly) {
+	if (bodyBinding.kind != BindingKind.comptime || bodyBinding.value.kind != doir.core.components.semantics.ComptimeKind.entity
+		|| !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*state.evaluation.store, bodyBinding.value.entity))
+		return failLowering(*state.evaluation, line, "B-Defer: `std.defer` requires a block operand", "pass a block declared with `: block = { ... }`");
+	if (!fp.dynarray.pushBack(state.defers, DeferEntry(bodyBinding.value.entity, state.scopeDepth, state.inlineDepth, returnOnly)))
+		return refuseLowering(*state.evaluation);
+	return Lowered.done;
+}
+
+// bounded: `maxDepth`, through `lowerBlockEntity`
+private Lowered runDefersRange(ref State state, size_t fromIndex, size_t toIndex, size_t depth, DeferExitKind exitKind) {
+	if (fromIndex >= toIndex) return Lowered.done;
+	fp.dynarray.DynamicArray!DeferEntry snapshot;
+	scope(exit) fp.dynarray.free(snapshot);
+	foreach (i; fromIndex .. toIndex)
+		if (!fp.dynarray.pushBack(snapshot, state.defers[i])) return refuseLowering(*state.evaluation);
+	immutable savedLen = fp.dynarray.size(state.defers);
+	scope(exit) cast(void) fp.dynarray.resize(state.defers, savedLen);
+	for (size_t offset = fp.dynarray.size(snapshot); offset > 0; --offset) {
+		if (snapshot[offset - 1].returnOnly && exitKind != DeferExitKind.return_) continue;
+		cast(void) fp.dynarray.resize(state.defers, fromIndex + offset - 1);
+		immutable mark = fp.dynarray.size(state.bindings);
+		scope(exit) cast(void) fp.dynarray.resize(state.bindings, mark);
+		Yield deferYield;
+		immutable outcome = lowerBlockEntity(state, snapshot[offset - 1].cleanupBlock, depth + 1, RegionMode.directSplice, deferYield);
+		if (outcome != Lowered.done) return outcome;
+	}
+	return Lowered.done;
+}
+
+// bounded: `maxDepth`, through `runDefersRange`
+private Lowered tryLowerJumpWithDefers(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, size_t depth) {
+	immutable labelIdx = path == "jump_to" ? 0 : 1;
+	immutable targetDepth = given[labelIdx].scopeDepth;
+	immutable deferCount = fp.dynarray.size(state.defers);
+	size_t firstToRun = deferCount;
+	while (firstToRun > 0 && state.defers[firstToRun - 1].scopeDepth > targetDepth) --firstToRun;
+	if (firstToRun == deferCount) return Lowered.pending;
+	if (path == "jump_to") {
+		immutable ran = runDefersRange(state, firstToRun, deferCount, depth, DeferExitKind.blockOrJump);
+		if (ran != Lowered.done) return ran;
+		return emitFlatPrimitive(state, line, callee, path, given);
+	}
+	immutable notOp = conditionNotHandle(state);
+	immutable skipLabel = createPendingLabel(state, line, doir.core.components.lowering.RegionRole.statement);
+	if (skipLabel == ecrs.registry.invalidEntity || notOp == ecrs.registry.invalidEntity) return Lowered.failed;
+	immutable condEntity = materializeOperand(state, line, given[0]);
+	if (condEntity == ecrs.registry.invalidEntity) return Lowered.failed;
+	ecrs.registry.EntityId[1] notArgs = [condEntity];
+	immutable inverted = emitCallStatement(state, line, notOp, state.handles.u1Type, notArgs[]);
+	if (inverted == ecrs.registry.invalidEntity) return Lowered.failed;
+	ecrs.registry.EntityId[2] skipArgs = [inverted, skipLabel];
+	if (emitCallStatement(state, line, state.handles.jumpToIf, state.handles.voidType, skipArgs[]) == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	immutable ran = runDefersRange(state, firstToRun, deferCount, depth, DeferExitKind.blockOrJump);
+	if (ran != Lowered.done) return ran;
+	immutable targetEntity = materializeOperand(state, line, given[1]);
+	if (targetEntity == ecrs.registry.invalidEntity) return Lowered.failed;
+	ecrs.registry.EntityId[1] jumpArgs = [targetEntity];
+	if (emitCallStatement(state, line, state.handles.jumpTo, state.handles.voidType, jumpArgs[]) == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	return appendStatement(state, skipLabel) ? Lowered.done : Lowered.failed;
+}
+
+// bounded: `maxDepth`, through `runDefersRange`
+private Lowered lowerTerminator(ref State state, ecrs.registry.EntityId line, bool isReturn, const(Binding)[] given, size_t depth, ref Yield yield) {
 	yield.yielded = true;
 	yield.returned = isReturn;
 	if (given.length == 1) yield.value = given[0];
 	if (!isReturn) return Lowered.done;
-	if (state.inlineDepth > 0) return lowerInlineReturn(state, line, given, yield);
+	if (state.inlineDepth > 0) return lowerInlineReturn(state, line, given, depth, yield);
 	yield.emittedReturn = true;
 	immutable nothing = given.length == 0 || (given[0].kind == BindingKind.comptime && given[0].value.kind == doir.core.components.semantics.ComptimeKind.none);
 	ecrs.registry.EntityId[1] operands;
@@ -1319,18 +1716,27 @@ private Lowered lowerTerminator(ref State state, ecrs.registry.EntityId line, bo
 			if (operands[0] == ecrs.registry.invalidEntity) return Lowered.failed;
 		}
 	}
+	immutable ran = runDefersRange(state, 0, fp.dynarray.size(state.defers), depth, DeferExitKind.return_);
+	if (ran != Lowered.done) return ran;
 	immutable emitted = emitCallStatement(state, line, state.handles.returnOp, state.handles.voidType, operands[0 .. count]);
 	return emitted == ecrs.registry.invalidEntity ? Lowered.failed : Lowered.done;
 }
 
-private Lowered lowerInlineReturn(ref State state, ecrs.registry.EntityId line, const(Binding)[] given, ref Yield yield) {
-	if (state.inlineTarget is null || state.dynamicDepth == 0) return Lowered.done;
+// bounded: `maxDepth`, through `runDefersRange`
+private Lowered lowerInlineReturn(ref State state, ecrs.registry.EntityId line, const(Binding)[] given, size_t depth, ref Yield yield) {
+	immutable deferCount = fp.dynarray.size(state.defers);
+	size_t firstInline = deferCount;
+	while (firstInline > 0 && state.defers[firstInline - 1].inlineDepth >= state.inlineDepth) --firstInline;
+	if (state.inlineTarget is null || state.dynamicDepth == 0)
+		return runDefersRange(state, firstInline, deferCount, depth, DeferExitKind.return_);
 	auto target = state.inlineTarget;
 	immutable hasValue = given.length == 1 && !(given[0].kind == BindingKind.comptime && given[0].value.kind == doir.core.components.semantics.ComptimeKind.none);
 	if (hasValue && target.resultType != ecrs.registry.invalidEntity && target.resultType != state.handles.voidType) {
 		immutable copied = emitJoinAssign(state, line, given[0], target.resultType, target.joinEntity, target.joinCell);
 		if (copied != Lowered.done) return copied;
 	}
+	immutable ran = runDefersRange(state, firstInline, deferCount, depth, DeferExitKind.return_);
+	if (ran != Lowered.done) return ran;
 	ecrs.registry.EntityId[1] labelArg = [target.exitLabel];
 	if (emitCallStatement(state, line, state.handles.jumpTo, state.handles.voidType, labelArg[]) == ecrs.registry.invalidEntity)
 		return Lowered.failed;
@@ -1351,6 +1757,13 @@ private Lowered lowerToRuntime(ref State state, ecrs.registry.EntityId line, ecr
 		if ((doir.core.types.flagsAt(*state.evaluation, resultType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
 			return failLowering(*state.evaluation, line, "C-Type: a value of an always-comptime type has no runtime form", "keep this value at comptime instead of calling `std.comptime_to_runtime`");
 	}
+	if (operand.value.kind == doir.core.components.semantics.ComptimeKind.entity
+		&& ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*state.evaluation.store, operand.value.entity)) {
+		immutable aggType = resultType != ecrs.registry.invalidEntity ? doir.core.types.through(*state.evaluation.store, resultType) : operand.type;
+		immutable materialized = materializeComptimeAggregate(state, line, aggType, operand.value.entity, 0);
+		if (materialized == ecrs.registry.invalidEntity) return Lowered.failed;
+		return pushBinding(state, Binding(line, materialized, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
+	}
 	immutable holder = createComptimeHolder(state, line, resultType, operand.value);
 	if (holder == ecrs.registry.invalidEntity) return Lowered.failed;
 	ecrs.registry.EntityId[1] operands = [holder];
@@ -1360,25 +1773,26 @@ private Lowered lowerToRuntime(ref State state, ecrs.registry.EntityId line, ecr
 }
 
 private bool isEffectfulHook(const(char)[] path) {
-	return fp.string.startsWith(path, "meta.ir.")
-		|| fp.string.startsWith(path, "meta.builder.")
+	return fp.string.startsWith(path, "meta.builder.")
 		|| fp.string.startsWith(path, "meta.attributes.")
 		|| path == "diagnostics.assert"
 		|| path == "diagnostics.info" || path == "diagnostics.warning" || path == "diagnostics.error"
-		|| path == "attributes.mark" || path == "attributes.set" || path == "meta.types.set_attribute_id"
+		|| path == "attributes.mark" || path == "attributes.set" || path == "attributes.set_inheritable" || path == "meta.types.set_attribute_id"
 		|| path == "meta.types.always_comptime" || path == "meta.types.never_comptime"
 		|| path == "meta.types.union" || path == "meta.types.packed"
 		|| path == "meta.functions.always_inline" || path == "meta.functions.never_inline"
 		|| path == "meta.functions.always_inline_recursively" || path == "meta.functions.mark_terminator"
 		|| path == "meta.functions.runtime_variadic" || path == "functions.runtime_variadic"
-		|| path == "functions.mark_terminator" || path == "pointers.read_only";
+		|| path == "functions.mark_terminator";
 }
 
 private bool isPerExecutionPrimitive(const(char)[] path, LowerMode mode) {
 	if (fp.string.startsWith(path, "stack.") || fp.string.startsWith(path, "os.")) return true;
 	if (fp.string.startsWith(path, "variadic.") && path != "variadic.available") return true;
-	if (mode == LowerMode.comptime && (fp.string.startsWith(path, "meta.ir.") || fp.string.startsWith(path, "meta.builder.") || fp.string.startsWith(path, "attributes.") || fp.string.startsWith(path, "meta.attributes.") || fp.string.startsWith(path, "diagnostics.") || fp.string.startsWith(path, "meta.source_location."))) return true;
-	return mode == LowerMode.runtime && fp.string.startsWith(path, "pointers.") && path != "pointers.read_only" && path != "pointers.null";
+	if (mode == LowerMode.comptime && (fp.string.startsWith(path, "meta.builder.") || fp.string.startsWith(path, "attributes.") || fp.string.startsWith(path, "meta.attributes.") || fp.string.startsWith(path, "diagnostics.") || fp.string.startsWith(path, "meta.source_location."))) return true;
+	if (mode == LowerMode.runtime && (path == "unreachable" || path == "assume" || path == "prefetch" || fp.string.startsWith(path, "memory.") || path == "integer.add_with_carry" || path == "integer.subtract_with_borrow"))
+		return true;
+	return mode == LowerMode.runtime && fp.string.startsWith(path, "pointers.") && path != "pointers.null";
 }
 
 private bool withinRoot(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, ecrs.registry.EntityId root) {
@@ -1435,7 +1849,8 @@ private bool isEmitterBuiltin(const(char)[] builtin) {
 		|| builtin == "assembler.placed_label" || builtin == "assembler.label_number"
 		|| builtin == "assembler.frame_size" || builtin == "assembler.frame_alignment"
 		|| builtin == "assembler.callee_saved_count"
-		|| builtin == "assembler.callee_saved_at" || builtin == "assembler.stack_offset";
+		|| builtin == "assembler.callee_saved_at" || builtin == "assembler.stack_offset"
+		|| builtin == "assembler.clobber_registers";
 }
 
 // bounded: `depth <= 4`
@@ -1451,9 +1866,15 @@ private bool isMachineEmitterBody(ref doir.core.evaluation.Evaluation evaluation
 			if (isMachineEmitterBody(evaluation, entry, targetHost, depth + 1)) return true;
 			continue;
 		}
-		const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, entry);
-		if (call is null) continue;
-		immutable called = doir.core.types.through(*evaluation.store, call.callee);
+		ecrs.registry.EntityId called = ecrs.registry.invalidEntity;
+		if (const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, entry))
+			called = doir.core.types.through(*evaluation.store, call.callee);
+		else if (const lookupCall = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*evaluation.store, entry)) {
+			immutable found = doir.core.resolution.lookup(evaluation, entry, lookupCall.name, null);
+			if (found.outcome == doir.core.resolution.Outcome.found)
+				called = doir.core.types.through(*evaluation.store, found.entity);
+		}
+		if (called == ecrs.registry.invalidEntity) continue;
 		char[128] builtinBuf;
 		if (isEmitterBuiltin(doir.core.profile.builtinPath(evaluation, called, builtinBuf))) return true;
 		char[256] stdBuf;
@@ -1553,7 +1974,6 @@ private const(ExternSymbolEntry)[] externEntriesForLevel(ref State state, ecrs.r
 	}
 	std.algorithm.sorting.sort!((ref firstEntry, ref secondEntry) => firstEntry.symbol.value < secondEntry.symbol.value)(fp.dynarray.slice(fresh.entries));
 	if (!fp.dynarray.pushBack(state.externLevels, fresh)) {
-		fp.dynarray.free(fresh.entries);
 		state.evaluation.refused = true;
 		return null;
 	}
@@ -1597,7 +2017,7 @@ private ecrs.registry.EntityId owningLevelRoot(ref const doir.core.evaluation.Ev
 }
 
 // Binds bodyless prototype `callee` to the lowest-ranked definition with the same `SymbolName` in `LevelOf(callee)` or `View_τ(LevelOf(callee))` (`I-Extern`).
-private ExternResolution resolveExternDefinition(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee) {
+private ExternResolution resolveExternDefinition(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, bool skipEmitters = false) {
 	auto evaluation = state.evaluation;
 	immutable calleeRoot = owningLevelRoot(*evaluation, callee);
 	immutable calleeLevel = calleeRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(*evaluation, calleeRoot);
@@ -1624,8 +2044,10 @@ private ExternResolution resolveExternDefinition(ref State state, ecrs.registry.
 			cast(void) failLowering(*evaluation, line, "I-Extern: ambiguous binding — multiple definitions at the same level share this prototype's symbol name", "keep one definition per symbol at each level or move one to a lower level");
 			return ExternResolution(ExternLookup.failed);
 		}
-		if (matches == 1)
-			return verifyExternMatch(*evaluation, line, callee, found, levels[index]);
+		if (matches == 1) {
+			immutable matched = verifyExternMatch(*evaluation, line, callee, found, levels[index]);
+			if (!skipEmitters || matched.status != ExternLookup.bound || !matched.isEmitter) return matched;
+		}
 	}
 	return resolveStdEmulatedFallback(state, line, callee, calleeRoot, calleeLevel, symId);
 }
@@ -1676,7 +2098,7 @@ private bool isWideScalarEntity(ref doir.core.evaluation.Evaluation evaluation, 
 
 private const(char)[] wideHookForPath(const(char)[] path) {
 	if (path == "float.remainder") return "wide_f80_binary";
-	if (path == "integer.max" || path == "integer.min") return "wide_int_binary";
+	if (path == "integer.maximum" || path == "integer.minimum") return "wide_int_binary";
 	if (path == "would_overflow.truncate") return "wide_int_convert";
 	if (fp.string.startsWith(path, "would_overflow.")) return "wide_int_compare";
 	return null;
@@ -1711,6 +2133,16 @@ private bool usesTargetWideHook(ref State state, ecrs.registry.EntityId line, co
 	return findTargetWideHook(*state.evaluation, state.targetHost, hook) != ecrs.registry.invalidEntity;
 }
 
+private bool preferEmulatedForWide(ref State state, ecrs.registry.EntityId line, const(char)[] path, const(Binding)[] given) {
+	if (path != "integer.leading_zeros" && path != "integer.trailing_zeros" && path != "integer.byte_swap"
+		&& path != "integer.rotate_left" && path != "integer.rotate_right")
+		return false;
+	if (isWideScalarEntity(*state.evaluation, resolvedLineType(state, line))) return true;
+	foreach (ref bound; given)
+		if (isWideScalarEntity(*state.evaluation, bindingType(state, bound, ecrs.registry.invalidEntity))) return true;
+	return false;
+}
+
 // bounded: `maxDepth`, through `inlineUserCall`
 private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, size_t depth, RegionMode mode, ref Yield yield) {
 	auto evaluation = state.evaluation;
@@ -1726,7 +2158,7 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 		if (shouldInlineCallee(state, callee, given)) return inlineUserCall(state, line, callee, given, depth, mode);
 		return emitDirectUserCall(state, line, callee, given, yield);
 	}
-	immutable bound = resolveExternDefinition(state, line, callee);
+	immutable bound = resolveExternDefinition(state, line, callee, preferEmulatedForWide(state, line, path, given));
 	final switch (bound.status) {
 		case ExternLookup.failed: return Lowered.failed;
 		case ExternLookup.bound:
@@ -1736,14 +2168,17 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 			return emitDirectUserCall(state, line, bound.definition, given, yield);
 		case ExternLookup.notFound: break;
 	}
-	// Backends need not define `std.stack.allocate_aligned` separately when they provide `std.stack.allocate`.
-	if (path == "stack.allocate_aligned" && findTargetStd(*evaluation, state.targetHost, "stack.allocate") != ecrs.registry.invalidEntity)
-		return emitFlatPrimitive(state, line, callee, path, given);
 	if (isVariadicRuntimeOp(path)) {
 		if (findMachineVaList(*evaluation, state.targetHost) == ecrs.registry.invalidEntity)
 			return failLowering(*evaluation, line, "T-Optional: the active target backend does not provide `machine.va_list` for `std.variadic.*`", "query `std.variadic.available()` first or build for a target that defines `machine.va_list`");
 		return emitFlatPrimitive(state, line, callee, path, given);
 	}
+	if (path == "unwind.enter_landing_pad" || path == "unwind.resume") {
+		state.lowered.hasUnwind = true;
+		return emitFlatPrimitive(state, line, callee, path, given);
+	}
+	if (path == "unreachable" || path == "assume")
+		return emitFlatPrimitive(state, line, callee, path, given);
 	if (evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee))
 		return emitFlatCall(state, line, callee, given);
 	// Valueless user function prototypes lower as direct calls to external linker symbols (`I-Extern`).
@@ -1777,6 +2212,7 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 	const builtin = doir.core.profile.builtinPath(*evaluation, callee, builtinBuffer);
 	if (builtin == "assembler.share_register") return lowerShareRegister(state, line, callee, given);
 	if (builtin == "assembler.pin_register") return lowerPinRegister(state, line, callee, given);
+	if (builtin == "assembler.clobber_registers") return lowerClobberRegisters(state, line, callee, given);
 	if (builtin.length != 0) {
 		if (state.mode == LowerMode.comptime) return emitFlatCall(state, line, callee, given);
 		return foldCallLine(state, line, given, true);
@@ -1788,18 +2224,18 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 		&& evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee);
 	immutable flags = doir.core.folding.calleeFlags(*evaluation, line);
 	immutable neverComptime = (flags & doir.core.components.ast.Flags.NeverComptime) != 0;
-	immutable inlineBody = state.mode == LowerMode.runtime && (flags & doir.core.components.ast.Flags.Inline) != 0
+	immutable inlineBody = (flags & doir.core.components.ast.Flags.Inline) != 0
 		&& (flags & doir.core.components.ast.Flags.AlwaysComptime) == 0 && doir.core.evaluation.hasBody(*store, callee)
-		&& !isIntrinsicPrimitive(path);
+		&& !isIntrinsicCallee(*evaluation, callee, path);
 	if (!hasRuntime && !deferHook && !neverComptime && !inlineBody && !isHostExternal && !isComptimeOrderedUserCall(state, line, callee, path, flags) && !isPerExecutionPrimitive(path, state.mode)) {
 		immutable folded = foldCallLine(state, line, given, false);
 		if (folded != Lowered.pending) return folded;
 	}
 	if (state.mode == LowerMode.runtime && state.targetHost != ecrs.registry.invalidEntity)
 		return lowerTargetCall(state, line, callee, path, given, depth, mode, yield);
-	if (isIntrinsicPrimitive(path)) return emitFlatPrimitive(state, line, callee, path, given);
+	if (isIntrinsicCallee(*evaluation, callee, path)) return emitFlatPrimitive(state, line, callee, path, given);
 	if (fp.string.startsWith(path, "os.")) return emitFlatCall(state, line, callee, given);
-	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null)
+	if (path.length != 0 && !isInlineDispatchedBitwiseOrShift(*evaluation, callee, path) && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null)
 		return emitFlatCall(state, line, callee, given);
 	if (isHostExternal) return emitFlatCall(state, line, callee, given);
 	if (!doir.core.evaluation.hasBody(*store, callee)) {
@@ -1842,7 +2278,10 @@ private Lowered foldCallLine(ref State state, ecrs.registry.EntityId line, const
 				return pushBinding(state, Binding(line, result.entity, type, doir.core.components.semantics.Comptime.init, BindingKind.label)) ? Lowered.done : Lowered.failed;
 			return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, type, result, BindingKind.comptime)) ? Lowered.done : Lowered.failed;
 		case doir.core.folding.Folding.notACall, doir.core.folding.Folding.failed: return Lowered.failed;
-		case doir.core.folding.Folding.pending: return Lowered.pending;
+		case doir.core.folding.Folding.pending:
+			if (isBuiltin && evaluation.pendingAt == ecrs.registry.invalidEntity)
+				doir.core.evaluation.pending(*evaluation, line, "a compiler builtin call could not fold during lowering");
+			return Lowered.pending;
 	}
 }
 
@@ -1948,9 +2387,7 @@ private Lowered emitJoinAssign(ref State state, ecrs.registry.EntityId line, ref
 		doir.core.evaluation.pending(*state.evaluation, line, "joining scalar `std.if` requires `std.copy` and `compiler.assembler.share_register`");
 		return Lowered.pending;
 	}
-	immutable typeHolder = createComptimeHolder(state, line, doir.core.resolution.builtinNamed(*state.evaluation, "type"), doir.core.components.semantics.Comptime([resultType], 0, doir.core.components.semantics.ComptimeKind.entity));
-	if (typeHolder == ecrs.registry.invalidEntity) return Lowered.failed;
-	ecrs.registry.EntityId[2] copyArgs = [typeHolder, operandEntity];
+	ecrs.registry.EntityId[1] copyArgs = [operandEntity];
 	immutable copied = emitCallStatement(state, line, state.handles.copy, resultType, copyArgs[]);
 	if (copied == ecrs.registry.invalidEntity) return Lowered.failed;
 	if (joinEntity == ecrs.registry.invalidEntity) {
@@ -1971,6 +2408,7 @@ private Lowered finalizeIfJoin(ref State state, ecrs.registry.EntityId line, boo
 	ecrs.registry.EntityId[1] loadArgs = [cell];
 	immutable loaded = emitCallStatement(state, line, state.handles.pointersLoad, resultType, loadArgs[]);
 	if (loaded == ecrs.registry.invalidEntity) return Lowered.failed;
+	cast(void) recordAggregateOrigin(state, loaded, cell, resultType, false, null);
 	return pushBinding(state, Binding(line, loaded, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
 }
 
@@ -1985,27 +2423,344 @@ private ecrs.registry.EntityId emitStackCell(ref State state, ecrs.registry.Enti
 	return emitCallStatement(state, line, state.handles.stackAllocate, pointerType, allocArgs[]);
 }
 
-// bounded: `maxDepth`, through `lowerLoopBody`
+// bounded: `maxDepth`, through `lowerLoopCore`
 private Lowered lowerWhile(ref State state, ecrs.registry.EntityId line, const(Binding)[] given, size_t depth) {
 	immutable resultType = resolvedLineType(state, line);
-	if (resultType != ecrs.registry.invalidEntity && resultType != state.handles.voidType) {
-		doir.core.evaluation.pending(*state.evaluation, line, "value-yielding `std.while` loops wait for Phase 10");
-		return Lowered.pending;
-	}
+	if (resultType != ecrs.registry.invalidEntity && resultType != state.handles.voidType)
+		return lowerArrayWhile(state, line, resultType, given[0]);
 	return lowerLoopCore(state, line, ecrs.registry.invalidEntity, given[0], ecrs.registry.invalidEntity, given[1], depth);
 }
 
-// bounded: `maxDepth`, through `lowerLoopCore`
+// bounded: `maxDepth`, through `lowerLoopCore` / `lowerArrayFor`
 private Lowered lowerFor(ref State state, ecrs.registry.EntityId line, const(Binding)[] given, size_t depth) {
 	immutable resultType = resolvedLineType(state, line);
-	if (resultType != ecrs.registry.invalidEntity && resultType != state.handles.voidType) {
-		doir.core.evaluation.pending(*state.evaluation, line, "value-yielding `std.for` loops wait for Phase 10");
-		return Lowered.pending;
-	}
+	if (resultType != ecrs.registry.invalidEntity && resultType != state.handles.voidType)
+		return lowerArrayFor(state, line, resultType, given, depth);
 	Yield initYield;
 	immutable initialized = spliceBlock(state, line, given[0], depth, RegionMode.directSplice, initYield);
 	if (initialized != Lowered.done) return initialized;
 	return lowerLoopCore(state, line, ecrs.registry.invalidEntity, given[1], given[2].value.entity, given[3], depth);
+}
+
+private struct StaticCellValue {
+	ecrs.registry.EntityId cell = ecrs.registry.invalidEntity;
+	doir.core.components.semantics.Comptime value;
+}
+
+private struct StaticLocalValue {
+	ecrs.registry.EntityId source = ecrs.registry.invalidEntity;
+	doir.core.components.semantics.Comptime value;
+	ecrs.registry.EntityId cell = ecrs.registry.invalidEntity;
+}
+
+private bool isStackCellEntity(ref State state, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return false;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*state.evaluation.store, entity);
+	if (call is null) return false;
+	char[256] buffer;
+	return doir.core.folding.stdPath(*state.evaluation, doir.core.types.through(*state.evaluation.store, call.callee), buffer) == "stack.allocate";
+}
+
+private bool resolveStaticOperand(ref State state, ecrs.registry.EntityId argument, const(StaticLocalValue)[] locals, ref StaticLocalValue resolved) {
+	auto store = state.evaluation.store;
+	immutable target = doir.core.types.through(*store, argument);
+	for (size_t i = locals.length; i > 0; --i) {
+		if (locals[i - 1].source == argument || locals[i - 1].source == target) {
+			resolved = locals[i - 1];
+			return true;
+		}
+	}
+	const found = lookUpOperand(state, argument);
+	if (found.isNull) return false;
+	const bound = found.get;
+	if (bound.kind == BindingKind.comptime) {
+		resolved = StaticLocalValue(argument, bound.value, ecrs.registry.invalidEntity);
+		return true;
+	}
+	if (isStackCellEntity(state, bound.loweredEntity)) {
+		resolved = StaticLocalValue(argument, doir.core.components.semantics.Comptime.init, bound.loweredEntity);
+		return true;
+	}
+	if (const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, bound.loweredEntity)) {
+		if (doir.core.types.through(*store, call.callee) == state.handles.comptimeToRuntime) {
+			const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, bound.loweredEntity);
+			if (inputs !is null && fp.dynarray.size(inputs.related) == 1) {
+				if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, inputs.related[0])) {
+					resolved = StaticLocalValue(argument, *constant, ecrs.registry.invalidEntity);
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+private bool isPureStaticLoopOp(const(char)[] path) {
+	return fp.string.startsWith(path, "integer.") || fp.string.startsWith(path, "logical_")
+		|| fp.string.startsWith(path, "bitwise_") || fp.string.startsWith(path, "shift_");
+}
+
+private bool evalStaticCellStore(ref State state, const(ecrs.registry.EntityId)[] arguments, const(StaticLocalValue)[] locals, ref fp.dynarray.DynamicArray!StaticCellValue cells) {
+	StaticLocalValue targetVal, sourceVal;
+	if (!resolveStaticOperand(state, arguments[0], locals, targetVal) || targetVal.cell == ecrs.registry.invalidEntity) return false;
+	if (!resolveStaticOperand(state, arguments[1], locals, sourceVal) || sourceVal.cell != ecrs.registry.invalidEntity) return false;
+	foreach (ref slot; fp.dynarray.slice(cells)) {
+		if (slot.cell == targetVal.cell) {
+			slot.value = sourceVal.value;
+			return true;
+		}
+	}
+	return fp.dynarray.pushBack(cells, StaticCellValue(targetVal.cell, sourceVal.value));
+}
+
+private bool evalStaticCellLoad(ref State state, ecrs.registry.EntityId entry, const(ecrs.registry.EntityId)[] arguments, ref fp.dynarray.DynamicArray!StaticLocalValue locals, const(StaticCellValue)[] cells) {
+	StaticLocalValue ptrVal;
+	if (!resolveStaticOperand(state, arguments[0], fp.dynarray.slice(locals), ptrVal) || ptrVal.cell == ecrs.registry.invalidEntity) return false;
+	foreach (ref slot; cells) {
+		if (slot.cell == ptrVal.cell)
+			return fp.dynarray.pushBack(locals, StaticLocalValue(entry, slot.value, ecrs.registry.invalidEntity));
+	}
+	return false;
+}
+
+private bool evalStaticPureCall(ref State state, ecrs.registry.EntityId entry, ecrs.registry.EntityId callee, const(char)[] path, const(ecrs.registry.EntityId)[] arguments, ref fp.dynarray.DynamicArray!StaticLocalValue locals) {
+	if (!isPureStaticLoopOp(path) || arguments.length > 4 || isInlineDispatchedBitwiseOrShift(*state.evaluation, callee, path)) return false;
+	const hook = doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision);
+	if (hook is null) return false;
+	doir.core.components.semantics.Comptime[4] argVals;
+	foreach (i, argument; arguments) {
+		StaticLocalValue resolvedArg;
+		if (!resolveStaticOperand(state, argument, fp.dynarray.slice(locals), resolvedArg) || resolvedArg.cell != ecrs.registry.invalidEntity) return false;
+		argVals[i] = resolvedArg.value;
+	}
+	doir.core.components.semantics.Comptime computed;
+	if (hook(state.evaluation, entry, entry, callee, argVals.ptr, arguments.length, &computed) != doir.core.host.HookResult.done) return false;
+	return fp.dynarray.pushBack(locals, StaticLocalValue(entry, computed, ecrs.registry.invalidEntity));
+}
+
+private bool evalStaticLoopBlock(ref State state, ecrs.registry.EntityId blockEntity, ref fp.dynarray.DynamicArray!StaticCellValue cells, ref doir.core.components.semantics.Comptime yielded, ref bool hasYield) {
+	auto store = state.evaluation.store;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, blockEntity);
+	if (entries is null) return false;
+	fp.dynarray.DynamicArray!StaticLocalValue locals;
+	scope(exit) fp.dynarray.free(locals);
+	hasYield = false;
+	foreach (entry; fp.dynarray.slice(entries.related)) {
+		if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, entry)) {
+			StaticLocalValue resolved;
+			if (!resolveStaticOperand(state, entry, fp.dynarray.slice(locals), resolved)) return false;
+			resolved.source = entry;
+			if (!fp.dynarray.pushBack(locals, resolved)) return false;
+			continue;
+		}
+		const call = ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, entry);
+		immutable callee = doir.core.types.through(*store, call.callee);
+		char[256] buffer;
+		const path = doir.core.folding.stdPath(*state.evaluation, callee, buffer);
+		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entry);
+		const arguments = inputs !is null ? fp.dynarray.slice(inputs.related) : null;
+		if (path == "block_result" && arguments.length == 1) {
+			StaticLocalValue resolved;
+			if (!resolveStaticOperand(state, arguments[0], fp.dynarray.slice(locals), resolved) || resolved.cell != ecrs.registry.invalidEntity) return false;
+			yielded = resolved.value;
+			hasYield = true;
+			return true;
+		}
+		if ((path == "comptime_to_runtime" || path == "comptime_to_runtime_if_needed") && arguments.length == 1) {
+			StaticLocalValue resolved;
+			if (!resolveStaticOperand(state, arguments[0], fp.dynarray.slice(locals), resolved)) return false;
+			resolved.source = entry;
+			if (!fp.dynarray.pushBack(locals, resolved)) return false;
+			continue;
+		}
+		if (path == "pointers.store" && arguments.length >= 2) {
+			if (!evalStaticCellStore(state, arguments, fp.dynarray.slice(locals), cells)) return false;
+			continue;
+		}
+		if (path == "pointers.load" && arguments.length >= 1) {
+			if (!evalStaticCellLoad(state, entry, arguments, locals, fp.dynarray.slice(cells))) return false;
+			continue;
+		}
+		if (!evalStaticPureCall(state, entry, callee, path, arguments, locals)) return false;
+	}
+	return true;
+}
+
+// bounded: `maxDepth`, through nested blocks
+private bool blockMutatesTrackedCell(ref State state, ecrs.registry.EntityId blockEntity, const(StaticCellValue)[] cells, size_t depth) {
+	if (cells.length == 0) return false;
+	if (depth >= maxDepth) return true;
+	auto store = state.evaluation.store;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, blockEntity);
+	if (entries is null) return false;
+	foreach (entry; fp.dynarray.slice(entries.related)) {
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entry)) {
+			if (blockMutatesTrackedCell(state, entry, cells, depth + 1)) return true;
+			continue;
+		}
+		const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entry);
+		if (call is null) continue;
+		char[256] buffer;
+		const path = doir.core.folding.stdPath(*state.evaluation, doir.core.types.through(*store, call.callee), buffer);
+		if (path == "pointers.load") continue;
+		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entry);
+		if (inputs is null) continue;
+		foreach (argument; fp.dynarray.slice(inputs.related)) {
+			const bound = lookUpOperand(state, argument);
+			if (bound.isNull || bound.get.kind == BindingKind.comptime) continue;
+			foreach (ref tracked; cells)
+				if (bound.get.loweredEntity == tracked.cell) return true;
+		}
+	}
+	return false;
+}
+
+private enum StaticTripStatus : ubyte { unknown, matched, mismatch }
+
+private StaticTripStatus analyzeStaticForTripCount(ref State state, const(Binding)[] given, ulong expectedLen) {
+	if (given[0].kind != BindingKind.comptime || given[1].kind != BindingKind.comptime || given[2].kind != BindingKind.comptime || given[3].kind != BindingKind.comptime)
+		return StaticTripStatus.unknown;
+	fp.dynarray.DynamicArray!StaticCellValue cells;
+	scope(exit) fp.dynarray.free(cells);
+	doir.core.components.semantics.Comptime initVal;
+	bool hasInitYield;
+	hasInitYield = false;
+	if (!evalStaticLoopBlock(state, given[0].value.entity, cells, initVal, hasInitYield))
+		return StaticTripStatus.unknown;
+	ulong trips = 0;
+	while (trips <= expectedLen) {
+		doir.core.components.semantics.Comptime condVal;
+		bool hasCondYield;
+		hasCondYield = false;
+		if (!evalStaticLoopBlock(state, given[1].value.entity, cells, condVal, hasCondYield))
+			return StaticTripStatus.unknown;
+		if (!hasCondYield || condVal.kind != doir.core.components.semantics.ComptimeKind.integer)
+			return StaticTripStatus.unknown;
+		if (condVal.bits == 0) break;
+		if (trips == expectedLen) return StaticTripStatus.mismatch;
+		doir.core.components.semantics.Comptime stepVal;
+		bool hasStepYield;
+		hasStepYield = false;
+		if (!evalStaticLoopBlock(state, given[2].value.entity, cells, stepVal, hasStepYield))
+			return StaticTripStatus.unknown;
+		++trips;
+	}
+	if (blockMutatesTrackedCell(state, given[3].value.entity, fp.dynarray.slice(cells), 0))
+		return StaticTripStatus.unknown;
+	return trips == expectedLen ? StaticTripStatus.matched : StaticTripStatus.mismatch;
+}
+
+private Lowered lowerArrayWhile(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId resultType, ref const Binding condBlock) {
+	auto store = state.evaluation.store;
+	const arrInfo = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, resultType);
+	if (arrInfo is null || arrInfo.kind != doir.core.components.types.PointerKind.array)
+		return failLowering(*state.evaluation, line, "B-Loop: `std.while` only yields `void` or comptime-counted `array(T, n)`", "use `std.collect_while` to collect values into a heap fat pointer");
+	if (arrInfo.elementCount != 0)
+		return failLowering(*state.evaluation, line, "B-Loop: `std.while` into `array(T, n)` requires `n == 0` because `while` has no comptime trip count", "use `std.for` for comptime-counted arrays or `std.collect_while` for dynamic heap collection");
+	fp.dynarray.DynamicArray!StaticCellValue cells;
+	scope(exit) fp.dynarray.free(cells);
+	doir.core.components.semantics.Comptime condVal;
+	bool hasCond;
+	hasCond = false;
+	immutable staticFalse = condBlock.kind == BindingKind.comptime
+		&& evalStaticLoopBlock(state, condBlock.value.entity, cells, condVal, hasCond)
+		&& hasCond && condVal.kind == doir.core.components.semantics.ComptimeKind.integer && condVal.bits == 0;
+	if (!staticFalse)
+		return failLowering(*state.evaluation, line, "B-Loop: `std.while` into `array(T, 0)` requires a comptime-false condition", "use `std.collect_while` for runtime-controlled loops");
+	immutable cell = emitStackCell(state, line, resultType);
+	if (cell == ecrs.registry.invalidEntity || state.handles.pointersLoad == ecrs.registry.invalidEntity) return Lowered.failed;
+	ecrs.registry.EntityId[1] loadArgs = [cell];
+	immutable loaded = emitCallStatement(state, line, state.handles.pointersLoad, resultType, loadArgs[]);
+	if (loaded == ecrs.registry.invalidEntity) return Lowered.failed;
+	cast(void) recordAggregateOrigin(state, loaded, cell, resultType, false, null);
+	return pushBinding(state, Binding(line, loaded, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
+}
+
+private ecrs.registry.EntityId emitWordConstant(ref State state, ecrs.registry.EntityId line, ulong value) {
+	immutable holder = createComptimeHolder(state, line, state.handles.pointerSizedType, doir.core.components.semantics.Comptime([state.handles.pointerSizedType], value, doir.core.components.semantics.ComptimeKind.integer));
+	if (holder == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (state.mode != LowerMode.runtime) return holder;
+	ecrs.registry.EntityId[1] convertArgs = [holder];
+	return emitCallStatement(state, line, state.handles.comptimeToRuntime, state.handles.pointerSizedType, convertArgs[]);
+}
+
+private bool emitArrayStoreAndAdvance(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId baseElemPtr, ecrs.registry.EntityId elemPtrType, ecrs.registry.EntityId elemType, ecrs.registry.EntityId iterSlot, ecrs.registry.EntityId oneWord, ref const Binding bodyValue) {
+	ecrs.registry.EntityId[1] iterLoadArgs = [iterSlot];
+	immutable curIter = emitCallStatement(state, line, state.handles.pointersLoad, state.handles.pointerSizedType, iterLoadArgs[]);
+	ecrs.registry.EntityId[2] elemPtrArgs = [baseElemPtr, curIter];
+	immutable slotPtr = emitCallStatement(state, line, state.handles.pointersElementPointer, elemPtrType, elemPtrArgs[]);
+	immutable valEntity = materializeOperand(state, line, bodyValue);
+	if (curIter == ecrs.registry.invalidEntity || slotPtr == ecrs.registry.invalidEntity || valEntity == ecrs.registry.invalidEntity) return false;
+	ecrs.registry.EntityId[2] elemStore = [slotPtr, valEntity];
+	if (emitCallStatement(state, line, state.handles.pointersStore, elemType, elemStore[]) == ecrs.registry.invalidEntity) return false;
+	ecrs.registry.EntityId[2] addArgs = [curIter, oneWord];
+	immutable nextIter = emitCallStatement(state, line, state.handles.integerAdd, state.handles.pointerSizedType, addArgs[]);
+	ecrs.registry.EntityId[2] iterStore = [iterSlot, nextIter];
+	return nextIter != ecrs.registry.invalidEntity && emitCallStatement(state, line, state.handles.pointersStore, state.handles.pointerSizedType, iterStore[]) != ecrs.registry.invalidEntity;
+}
+
+private bool hasArrayForHandles(ref const State state) {
+	return state.handles.integerAdd != ecrs.registry.invalidEntity
+		&& state.handles.pointersLoad != ecrs.registry.invalidEntity
+		&& state.handles.pointersStore != ecrs.registry.invalidEntity
+		&& state.handles.pointersElementPointer != ecrs.registry.invalidEntity
+		&& state.handles.reinterpretBits != ecrs.registry.invalidEntity;
+}
+
+// bounded: `maxDepth`, through `lowerSpliceForLoop`
+private Lowered lowerArrayFor(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId resultType, const(Binding)[] given, size_t depth) {
+	auto store = state.evaluation.store;
+	const arrInfo = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, resultType);
+	if (arrInfo is null || arrInfo.kind != doir.core.components.types.PointerKind.array)
+		return failLowering(*state.evaluation, line, "B-Loop: `std.for` only yields `void` or comptime-counted `array(T, n)`", "use `std.collect_for` to collect values into a heap fat pointer");
+	immutable tripStatus = analyzeStaticForTripCount(state, given, arrInfo.elementCount);
+	if (tripStatus == StaticTripStatus.unknown)
+		return failLowering(*state.evaluation, line, "B-Loop: `array(T, n)` loop destination requires a comptime-known trip count", "use `std.collect_for` for runtime-counted heap collection");
+	if (tripStatus == StaticTripStatus.mismatch)
+		return failLowering(*state.evaluation, line, "B-Loop: `std.for` iteration count did not match `array(T, n)` length", "match the array length to the loop trip count");
+	immutable notOp = conditionNotHandle(state);
+	immutable cell = emitStackCell(state, line, resultType);
+	immutable iterSlot = emitStackCell(state, line, state.handles.pointerSizedType);
+	immutable zeroWord = emitWordConstant(state, line, 0);
+	immutable oneWord = emitWordConstant(state, line, 1);
+	if (cell == ecrs.registry.invalidEntity || iterSlot == ecrs.registry.invalidEntity || zeroWord == ecrs.registry.invalidEntity || oneWord == ecrs.registry.invalidEntity || notOp == ecrs.registry.invalidEntity || !hasArrayForHandles(state))
+		return Lowered.failed;
+	immutable elemType = doir.core.types.through(*store, arrInfo.pointee);
+	immutable ptrBits = state.evaluation.targetPointerBits != 0 ? state.evaluation.targetPointerBits : size_t.sizeof * 8;
+	immutable elemPtrType = doir.core.types.constructed(*state.evaluation, state.handles.stackAllocate, line, elemType, 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(ptrBits, ptrBits));
+	ecrs.registry.EntityId[1] castArgs = [cell];
+	immutable baseElemPtr = emitCallStatement(state, line, state.handles.reinterpretBits, elemPtrType, castArgs[]);
+	ecrs.registry.EntityId[2] zeroStore = [iterSlot, zeroWord];
+	if (baseElemPtr == ecrs.registry.invalidEntity || emitCallStatement(state, line, state.handles.pointersStore, state.handles.pointerSizedType, zeroStore[]) == ecrs.registry.invalidEntity) return Lowered.failed;
+	Yield initYield;
+	immutable initialized = spliceBlock(state, line, given[0], depth, RegionMode.directSplice, initYield);
+	if (initialized != Lowered.done) return initialized;
+	immutable headerLabel = createPendingLabel(state, line, doir.core.components.lowering.RegionRole.loopHeader);
+	immutable exitLabel = createPendingLabel(state, line, doir.core.components.lowering.RegionRole.loopExit);
+	if (headerLabel == ecrs.registry.invalidEntity || exitLabel == ecrs.registry.invalidEntity || !appendStatement(state, headerLabel)) return Lowered.failed;
+	Yield condYield;
+	immutable condDone = lowerSpliceForLoop(state, line, given[1].value.entity, depth, condYield);
+	if (condDone != Lowered.done) return condDone;
+	ecrs.registry.EntityId[1] notArg = [materializeOperand(state, line, condYield.value)];
+	immutable stopping = emitCallStatement(state, line, notOp, state.handles.u1Type, notArg[]);
+	ecrs.registry.EntityId[2] exitArgs = [stopping, exitLabel];
+	if (stopping == ecrs.registry.invalidEntity || emitCallStatement(state, line, state.handles.jumpToIf, state.handles.voidType, exitArgs[]) == ecrs.registry.invalidEntity) return Lowered.failed;
+	Yield bodyYield;
+	immutable bodyDone = lowerSpliceForLoop(state, line, given[3].value.entity, depth, bodyYield);
+	if (bodyDone != Lowered.done) return bodyDone;
+	if (!bodyYield.yielded) return failLowering(*state.evaluation, line, "B-Loop: value-yielding `std.for` body yielded no value", "end the loop body with `std.block_result(value)`");
+	if (!emitArrayStoreAndAdvance(state, line, baseElemPtr, elemPtrType, elemType, iterSlot, oneWord, bodyYield.value)) return Lowered.failed;
+	Yield stepYield;
+	immutable stepDone = lowerSpliceForLoop(state, line, given[2].value.entity, depth, stepYield);
+	if (stepDone != Lowered.done) return stepDone;
+	ecrs.registry.EntityId[1] backEdge = [headerLabel];
+	if (emitCallStatement(state, line, state.handles.jumpTo, state.handles.voidType, backEdge[], doir.core.components.lowering.RegionRole.loopBackEdge) == ecrs.registry.invalidEntity || !appendStatement(state, exitLabel))
+		return Lowered.failed;
+	ecrs.registry.EntityId[1] loadArgs = [cell];
+	immutable loaded = emitCallStatement(state, line, state.handles.pointersLoad, resultType, loadArgs[]);
+	if (loaded == ecrs.registry.invalidEntity) return Lowered.failed;
+	cast(void) recordAggregateOrigin(state, loaded, cell, resultType, false, null);
+	return pushBinding(state, Binding(line, loaded, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
 }
 
 private ecrs.registry.EntityId conditionNotHandle(ref State state) {
@@ -2100,6 +2855,23 @@ private Lowered lowerPinRegister(ref State state, ecrs.registry.EntityId line, e
 	return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, resultType, given[2].value, BindingKind.comptime)) ? Lowered.done : Lowered.failed;
 }
 
+private Lowered lowerClobberRegisters(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(Binding)[] given) {
+	if (given.length == 0) return Lowered.done;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) operands;
+	scope(exit) fp.dynarray.free(operands);
+	foreach (ref bound; given) {
+		if (bound.kind != BindingKind.comptime || bound.value.kind != doir.core.components.semantics.ComptimeKind.integer)
+			return failLowering(*state.evaluation, line, "REG-Phys: `compiler.assembler.clobber_registers` requires comptime register numbers", "pass constant `compiler.assembler.register` values");
+		immutable regOperand = materializeOperand(state, line, bound);
+		if (regOperand == ecrs.registry.invalidEntity) return Lowered.failed;
+		if (!fp.dynarray.pushBack(operands, regOperand)) return refuseLowering(*state.evaluation);
+	}
+	immutable resultType = state.handles.voidType != ecrs.registry.invalidEntity ? state.handles.voidType : resolvedLineType(state, line);
+	if (emitCallStatement(state, line, callee, resultType, fp.dynarray.slice(operands)) == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	return Lowered.done;
+}
+
 private bool isVariadicRuntimeOp(const(char)[] path) {
 	return path == "variadic.start" || path == "variadic.arg" || path == "variadic.copy" || path == "variadic.end";
 }
@@ -2145,13 +2917,13 @@ private Lowered validateVariadicPrimitive(ref State state, ecrs.registry.EntityI
 			return failLowering(*evaluation, line, "F-Pack: `std.variadic` expects a pointer to `std.variadic.list`", "allocate `std.variadic.list` on the stack with `std.stack.allocate(std.variadic.list)`");
 	}
 	if (path == "variadic.arg") {
-		if (given.length != 2 || given[1].kind != BindingKind.comptime || given[1].value.kind != doir.core.components.semantics.ComptimeKind.entity)
-			return failLowering(*evaluation, line, "F-Pack: `std.variadic.arg` requires a comptime type as its second argument", "pass the runtime value type to read, such as `std.numbers.i32`");
-		immutable argType = doir.core.types.demandThrough(*evaluation, given[1].value.entity);
-		immutable shape = doir.core.types.shapeOf(*evaluation.store, argType);
-		immutable alwaysCt = (doir.core.types.flagsAt(*evaluation, argType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
+		if (given.length != 1)
+			return failLowering(*evaluation, line, "F-Pack: `std.variadic.arg` takes only a pointer to `std.variadic.list`; its result type is deduced from the destination", "write `x : std.i32 = std.variadic.arg(ap)`");
+		immutable argType = resolvedLineType(state, line);
+		immutable shape = argType == ecrs.registry.invalidEntity ? doir.core.types.Shape.none : doir.core.types.shapeOf(*evaluation.store, argType);
+		immutable alwaysCt = argType != ecrs.registry.invalidEntity && (doir.core.types.flagsAt(*evaluation, argType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
 		if (shape == doir.core.types.Shape.none || shape == doir.core.types.Shape.function_ || argType == state.handles.voidType || alwaysCt)
-			return failLowering(*evaluation, line, "F-Pack: `std.variadic.arg` requires a concrete runtime value type", "pass a scalar, pointer, vector, or aggregate type");
+			return failLowering(*evaluation, line, "F-Pack: `std.variadic.arg` requires a concrete runtime destination type", "declare the destination with a scalar, pointer, vector, or aggregate type");
 	}
 	return Lowered.done;
 }
@@ -2243,25 +3015,38 @@ private Lowered emitJumpTableStatement(ref State state, ecrs.registry.EntityId l
 	return appendExtraSuccessorsUnique(state, statement, opSlice[1 .. $]) ? Lowered.done : Lowered.failed;
 }
 
+private Lowered validateOptionalAlignmentArg(ref State state, ecrs.registry.EntityId line, const(Binding)[] given, size_t alignIndex, string message, string hint) {
+	if (given.length <= alignIndex) return Lowered.done;
+	if (given[alignIndex].kind != BindingKind.comptime || given[alignIndex].value.kind != doir.core.components.semantics.ComptimeKind.integer)
+		return failLowering(*state.evaluation, line, message, hint);
+	immutable reqAlign = given[alignIndex].value.bits;
+	if (reqAlign != 0 && ((reqAlign & (reqAlign - 1)) != 0 || reqAlign > uint.max))
+		return failLowering(*state.evaluation, line, message, hint);
+	return Lowered.done;
+}
+
 private Lowered emitFlatPrimitive(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given) {
 	if (path == "jump_table") return emitJumpTableStatement(state, line, callee, given);
-	if (path == "stack.allocate_aligned") {
-		if (given.length < 2 || given[1].kind != BindingKind.comptime || given[1].value.kind != doir.core.components.semantics.ComptimeKind.integer)
-			return failLowering(*state.evaluation, line, "MEM-Stack: `std.stack.allocate_aligned` requires a comptime integer alignment in bytes", "pass a power-of-two byte alignment such as 16, 32, or 64");
-		immutable reqAlign = given[1].value.bits;
-		if (reqAlign == 0 || (reqAlign & (reqAlign - 1)) != 0 || reqAlign > uint.max)
-			return failLowering(*state.evaluation, line, "MEM-Stack: stack allocation alignment must be a positive power of two", "pass a power-of-two byte alignment such as 16, 32, or 64");
+	if (path == "stack.allocate") {
+		immutable alignChecked = validateOptionalAlignmentArg(state, line, given, 1, "MEM-Stack: stack allocation alignment must be comptime zero or a power of two", "pass 0 for natural alignment or a power-of-two byte alignment such as 16, 32, or 64");
+		if (alignChecked != Lowered.done) return alignChecked;
+	}
+	immutable isLoadAlign = (path == "pointers.load" || path == "pointers.load_volatile") && given.length >= 2;
+	immutable isStoreAlign = (path == "pointers.store" || path == "pointers.store_volatile") && given.length >= 3;
+	if (isLoadAlign || isStoreAlign) {
+		immutable alignChecked = validateOptionalAlignmentArg(state, line, given, isLoadAlign ? 1 : 2, "MEM-Access: explicit access alignment must be comptime zero or a power of two", "pass 0 for natural alignment, 1 for unaligned access, or a power-of-two byte alignment");
+		if (alignChecked != Lowered.done) return alignChecked;
 	}
 	if (isVariadicRuntimeOp(path)) {
 		immutable checked = validateVariadicPrimitive(state, line, path, given);
 		if (checked != Lowered.done) return checked;
 	}
-	immutable allowComptime = state.mode == LowerMode.comptime || path == "stack.allocate" || path == "stack.allocate_aligned" || path == "stack.allocate_array" || path == "copy" || path == "pointers.load_field" || path == "pointers.store_field" || path == "types.field_pointer" || path == "pointers.null";
+	immutable allowComptime = state.mode == LowerMode.comptime || path == "stack.allocate" || path == "stack.allocate_array" || path == "copy" || path == "pointers.load_field" || path == "pointers.store_field" || path == "types.field_pointer" || path == "pointers.null";
 	fp.dynarray.DynamicArray!Binding materialized;
 	scope(exit) fp.dynarray.free(materialized);
 	foreach (argIndex, ref bound; given) {
 		Binding entry = bound;
-		immutable keepComptime = allowComptime || (path == "variadic.arg" && argIndex == 1);
+		immutable keepComptime = allowComptime || (isLoadAlign && argIndex == 1) || (isStoreAlign && argIndex == 2);
 		if (!keepComptime
 			&& !(bound.type != ecrs.registry.invalidEntity && (doir.core.types.flagsAt(*state.evaluation, bound.type, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
 			&& bound.kind == BindingKind.comptime && bound.value.kind != doir.core.components.semantics.ComptimeKind.entity && bound.value.kind != doir.core.components.semantics.ComptimeKind.none) {
@@ -2290,6 +3075,13 @@ private Lowered emitFlatCall(ref State state, ecrs.registry.EntityId line, ecrs.
 	return pushBinding(state, Binding(line, statement, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
 }
 
+private bool hasComptimeStageParam(ref State state, ecrs.registry.EntityId fnType) {
+	if (auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*state.evaluation.store, fnType))
+		foreach (parameter; fp.dynarray.slice(inputs.related))
+			if (isComptimeParameterType(*state.evaluation, parameter, resolvedLineType(state, parameter))) return true;
+	return false;
+}
+
 private bool shouldInlineCallee(ref State state, ecrs.registry.EntityId callee, const(Binding)[] given) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
@@ -2297,6 +3089,7 @@ private bool shouldInlineCallee(ref State state, ecrs.registry.EntityId callee, 
 	if (fnType == ecrs.registry.invalidEntity) return true;
 	immutable flags = doir.core.types.flagsAt(*evaluation, fnType, doir.core.positions.end);
 	if ((flags & doir.core.components.ast.Flags.RuntimeVariadic) != 0) return false;
+	if (hasRoutineFlag(*evaluation, callee, doir.core.components.ast.Flags.Naked)) return false;
 	immutable blockType = doir.core.resolution.builtinNamed(*evaluation, "block");
 	immutable packType = doir.core.resolution.builtinNamed(*evaluation, "pack");
 	if (auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, fnType))
@@ -2308,12 +3101,19 @@ private bool shouldInlineCallee(ref State state, ecrs.registry.EntityId callee, 
 		if (bound.kind == BindingKind.comptime && bound.value.kind == doir.core.components.semantics.ComptimeKind.entity && resolvedLineType(state, bound.value.entity) == blockType)
 			return true;
 	if ((flags & doir.core.components.ast.Flags.NeverInline) != 0) return false;
+	if ((flags & doir.core.components.ast.Flags.Inline) != 0) return true;
 	char[256] buffer;
 	const stdName = doir.core.folding.stdPath(*evaluation, callee, buffer);
 	if (stdName.length != 0 && !fp.string.startsWith(stdName, "emulated.") && !fp.string.startsWith(stdName, "os.")
-		&& !fp.string.startsWith(stdName, "passes.") && !fp.string.startsWith(stdName, "optimize."))
+		&& !fp.string.startsWith(stdName, "passes.") && !fp.string.startsWith(stdName, "optimize.")
+		&& !fp.string.startsWith(stdName, "fat_pointers.")) {
+		// Recursive or `never_comptime` backend emitter helpers inside `std` lower as direct calls (`L-Lower`).
+		if (state.mode == LowerMode.comptime && (flags & doir.core.components.ast.Flags.NeverComptime) != 0)
+			return false;
+		if (callee == state.lowered.source && !hasComptimeStageParam(state, fnType))
+			return false;
 		return true;
-	if ((flags & doir.core.components.ast.Flags.Inline) != 0) return true;
+	}
 	if (state.mode == LowerMode.runtime && (flags & doir.core.components.ast.Flags.AlwaysComptime) != 0) return true;
 	return false;
 }
@@ -2343,8 +3143,10 @@ private Lowered inlineUserCall(ref State state, ecrs.registry.EntityId line, ecr
 	++state.inlineDepth;
 	state.dynamicDepth = 0;
 	if (!fp.dynarray.pushBack(state.evaluation.inlinedCalls, line)) return refuseLowering(*state.evaluation);
+	doir.core.evaluation.pushComptimeTrace(*state.evaluation, line, callee, doir.core.evaluation.ComptimeTraceKind.specialization);
 	Yield inner;
 	immutable lowered = lowerBlockEntity(state, callee, depth + 1, mode, inner);
+	doir.core.evaluation.popComptimeTrace(*state.evaluation);
 	cast(void) fp.dynarray.removeLast(state.evaluation.inlinedCalls, 1);
 	state.inlineTarget = savedTarget;
 	--state.inlineDepth;
@@ -2430,9 +3232,12 @@ private Lowered bindInlineParameters(ref State state, ecrs.registry.EntityId lin
 			continue;
 		}
 		if (next >= given.length) {
+			doir.core.types.demand(*state.evaluation, parameter);
 			const defaultVal = doir.core.folding.valueOf(*state.evaluation, parameter);
 			if (defaultVal.isNull) return failLowering(*state.evaluation, line, "L-Lower: call passes too few arguments", "pass one argument per parameter without a default");
-			if (!pushBinding(state, Binding(parameter, ecrs.registry.invalidEntity, defaultVal.get.entity, defaultVal.get, BindingKind.comptime))) return Lowered.failed;
+			immutable defaultType = paramType != ecrs.registry.invalidEntity ? paramType : defaultVal.get.entity;
+			immutable fromDefault = !isComptimeParameterType(*state.evaluation, parameter, paramType);
+			if (!pushBinding(state, Binding(parameter, ecrs.registry.invalidEntity, defaultType, defaultVal.get, BindingKind.comptime, fromDefault))) return Lowered.failed;
 			continue;
 		}
 		Binding bound = given[next++];
@@ -2469,7 +3274,7 @@ private Lowered finalizeCallTailOrBind(ref State state, ecrs.registry.EntityId l
 	return pushBinding(state, Binding(line, statement, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
 }
 
-private Lowered emitIndirectCall(ref State state, ecrs.registry.EntityId line, ref const Binding target, const(Binding)[] given, ref Yield yield) {
+private Lowered emitIndirectCall(ref State state, ecrs.registry.EntityId line, ref const Binding target, const(Binding)[] given, size_t depth, ref Yield yield) {
 	ecrs.registry.EntityId targetEntity = ecrs.registry.invalidEntity;
 	if (target.kind == BindingKind.comptime && state.mode == LowerMode.runtime) {
 		targetEntity = materializeRuntimeBound(state, line, target);
@@ -2516,15 +3321,295 @@ private Lowered emitIndirectCall(ref State state, ecrs.registry.EntityId line, r
 	if (done != Lowered.done || yield.yielded || !hasTailFlag(*state.evaluation.store, line)) return done;
 	if (const produced = findBinding(state, line)) {
 		Binding[1] returned = [*produced];
-		return lowerTerminator(state, line, true, returned[], yield);
+		return lowerTerminator(state, line, true, returned[], depth, yield);
 	}
-	return lowerTerminator(state, line, true, null, yield);
+	return lowerTerminator(state, line, true, null, depth, yield);
 }
 
 private bool isCoreAttributeStruct(ref const ecrs.context.Context store, ecrs.registry.EntityId typeEntity) {
 	const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(store, typeEntity);
 	return attrId !is null && attrId.value >= doir.core.components.types.CoreAttributeId.location
-		&& attrId.value <= doir.core.components.types.CoreAttributeId.unwindLsda;
+		&& attrId.value <= doir.core.components.types.CoreAttributeId.mangler;
+}
+
+private bool checkCopyNotMoveOnly(ref State state, ecrs.registry.EntityId line, ref const Binding operand) {
+	if (operand.type == ecrs.registry.invalidEntity) return true;
+	immutable flags = doir.core.types.flagsAt(*state.evaluation, operand.type, doir.core.positions.end);
+	if ((flags & doir.core.components.ast.Flags.MoveOnly) == 0) return true;
+	cast(void) doir.core.evaluation.report(*state.evaluation, line, diagnose.Kind.error,
+		"V-Move: cannot copy a `std.types.move_only` value",
+		"transfer ownership with `std.move` instead of `std.copy`");
+	return false;
+}
+
+private ecrs.registry.EntityId loadedStackSlotEntity(ref State state, ecrs.registry.EntityId loweredValue) {
+	auto store = state.evaluation.store;
+	const loadCall = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, loweredValue);
+	if (loadCall is null || doir.core.types.through(*store, loadCall.callee) != state.handles.pointersLoad)
+		return ecrs.registry.invalidEntity;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, loweredValue);
+	if (inputs is null || fp.dynarray.size(inputs.related) != 1) return ecrs.registry.invalidEntity;
+	immutable slot = inputs.related[0];
+	const slotCall = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, slot);
+	if (slotCall is null || doir.core.types.through(*store, slotCall.callee) != state.handles.stackAllocate)
+		return ecrs.registry.invalidEntity;
+	return slot;
+}
+
+private Lowered lowerMove(ref State state, ecrs.registry.EntityId line, ref const Binding operand) {
+	immutable resultType = resolvedLineType(state, line) != ecrs.registry.invalidEntity ? resolvedLineType(state, line) : operand.type;
+	if (operand.kind == BindingKind.comptime)
+		return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, resultType, operand.value, BindingKind.comptime)) ? Lowered.done : Lowered.failed;
+	if (state.handles.copy == ecrs.registry.invalidEntity) return Lowered.pending;
+	ecrs.registry.EntityId[1] copyArgs = [operand.loweredEntity];
+	immutable statement = emitCallStatement(state, line, state.handles.copy, resultType, copyArgs[]);
+	if (statement == ecrs.registry.invalidEntity) return Lowered.failed;
+	if (!fp.dynarray.pushBack(state.moveSites, MoveSite(statement, operand.loweredEntity, line, false)))
+		return refuseLowering(*state.evaluation);
+	immutable loadedSlot = loadedStackSlotEntity(state, operand.loweredEntity);
+	if (loadedSlot != ecrs.registry.invalidEntity && !fp.dynarray.pushBack(state.moveSites, MoveSite(statement, loadedSlot, line, true)))
+		return refuseLowering(*state.evaluation);
+	return pushBinding(state, Binding(line, statement, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
+}
+
+private size_t findMovedIndex(const(ecrs.registry.EntityId)[] tracked, ecrs.registry.EntityId entity) {
+	foreach (i, item; tracked)
+		if (item == entity) return i;
+	return tracked.length;
+}
+
+private bool isMoveTerminatorPath(const(char)[] path) {
+	return path == "return" || path == "halt" || path == "unreachable" || path == "jump_to" || path == "jump_table";
+}
+
+private size_t findLabelBlock(const(ecrs.registry.EntityId)[] statements, const(size_t)[] blockStarts, ecrs.registry.EntityId labelEntity) {
+	foreach (blockIdx, start; blockStarts)
+		if (start < statements.length && statements[start] == labelEntity) return blockIdx;
+	return blockStarts.length;
+}
+
+private void collectJumpSuccessors(ref State state, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] statements, const(size_t)[] blockStarts, ref fp.dynarray.DynamicArray!size_t outSuccs) {
+	auto store = state.evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+	if (call is null) return;
+	char[256] buffer;
+	const path = doir.core.folding.stdPath(*state.evaluation, doir.core.types.through(*store, call.callee), buffer);
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	const arguments = inputs !is null ? fp.dynarray.slice(inputs.related) : null;
+	if ((path == "jump_to" && arguments.length == 1) || (path == "jump_to_if" && arguments.length == 2)) {
+		immutable labelIdx = path == "jump_to" ? 0 : 1;
+		immutable targetBlock = findLabelBlock(statements, blockStarts, arguments[labelIdx]);
+		if (targetBlock < blockStarts.length) cast(void) fp.dynarray.pushBack(outSuccs, targetBlock);
+	} else if (path == "jump_table") {
+		foreach (i; 1 .. arguments.length) {
+			immutable targetBlock = findLabelBlock(statements, blockStarts, arguments[i]);
+			if (targetBlock < blockStarts.length) cast(void) fp.dynarray.pushBack(outSuccs, targetBlock);
+		}
+	}
+	if (const extra = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, statement)) {
+		foreach (rawTarget; fp.dynarray.slice(extra.related)) {
+			immutable targetBlock = findLabelBlock(statements, blockStarts, rawTarget);
+			if (targetBlock < blockStarts.length) cast(void) fp.dynarray.pushBack(outSuccs, targetBlock);
+		}
+	}
+}
+
+private bool buildMoveBasicBlocks(ref State state, const(ecrs.registry.EntityId)[] statements, ref fp.dynarray.DynamicArray!size_t blockStarts) {
+	auto store = state.evaluation.store;
+	if (statements.length == 0) return true;
+	if (!fp.dynarray.pushBack(blockStarts, 0)) return false;
+	bool nextStartsBlock = false;
+	foreach (i, statement; statements) {
+		const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+		char[256] buffer;
+		const path = call !is null ? doir.core.folding.stdPath(*state.evaluation, doir.core.types.through(*store, call.callee), buffer) : null;
+		if (i > 0 && (nextStartsBlock || path == "place_label")) {
+			if (blockStarts[fp.dynarray.size(blockStarts) - 1] != i && !fp.dynarray.pushBack(blockStarts, i))
+				return false;
+		}
+		nextStartsBlock = isMoveTerminatorPath(path) || path == "jump_to_if"
+			|| ecrs.context.hasComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, statement);
+	}
+	return true;
+}
+
+private bool reportUseAfterMove(ref State state, ecrs.registry.EntityId useStatement, ecrs.registry.EntityId movedEntity) {
+	ecrs.registry.EntityId useSource = state.lowered.source;
+	if (const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*state.evaluation.store, useStatement))
+		if (prov.source != ecrs.registry.invalidEntity) useSource = prov.source;
+	ecrs.registry.EntityId moveSource = ecrs.registry.invalidEntity;
+	foreach (ref site; fp.dynarray.slice(state.moveSites))
+		if (site.movedEntity == movedEntity) { moveSource = site.sourceLine; break; }
+	if (moveSource != ecrs.registry.invalidEntity) {
+		const doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([moveSource], "value was moved here")];
+		cast(void) doir.core.evaluation.report(*state.evaluation, useSource, diagnose.Kind.error, "V-Move: value was already moved by an earlier `std.move`", "use `std.copy` if the original binding is still needed on a reachable path", related[]);
+	} else {
+		cast(void) doir.core.evaluation.report(*state.evaluation, useSource, diagnose.Kind.error, "V-Move: value was already moved by an earlier `std.move`", "use `std.copy` if the original binding is still needed on a reachable path");
+	}
+	return false;
+}
+
+private bool transferMoveBlock(ref State state, const(ecrs.registry.EntityId)[] statements, size_t start, size_t stop, const(ecrs.registry.EntityId)[] tracked, ulong[] working, bool reportErrors) {
+	auto store = state.evaluation.store;
+	foreach (index; start .. stop) {
+		immutable statement = statements[index];
+		immutable defIdx = findMovedIndex(tracked, statement);
+		if (defIdx < tracked.length)
+			working[defIdx / 64] &= ~(1UL << (defIdx % 64));
+		const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+		immutable isSlotStore = call !is null && doir.core.types.through(*store, call.callee) == state.handles.pointersStore;
+		if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement)) {
+			const operands = fp.dynarray.slice(inputs.related);
+			foreach (argIdx, operand; operands) {
+				if (isSlotStore && argIdx == 0) {
+					immutable dstIdx = findMovedIndex(tracked, operand);
+					if (dstIdx < tracked.length) working[dstIdx / 64] &= ~(1UL << (dstIdx % 64));
+					continue;
+				}
+				immutable useIdx = findMovedIndex(tracked, operand);
+				if (useIdx < tracked.length && (working[useIdx / 64] & (1UL << (useIdx % 64))) != 0)
+					if (reportErrors) return reportUseAfterMove(state, statement, operand);
+			}
+		}
+		foreach (ref site; fp.dynarray.slice(state.moveSites)) {
+			if (site.statement != statement) continue;
+			immutable movedIdx = findMovedIndex(tracked, site.movedEntity);
+			if (movedIdx < tracked.length)
+				working[movedIdx / 64] |= 1UL << (movedIdx % 64);
+		}
+	}
+	return true;
+}
+
+private bool propagateMoveBlockOut(ref State state, size_t blockIdx, size_t blockCount, size_t stop, size_t words, const(ecrs.registry.EntityId)[] statements, const(size_t)[] blockStarts, ref fp.dynarray.DynamicArray!size_t succs, ulong[] inBits, const(ulong)[] outBits) {
+	auto store = state.evaluation.store;
+	cast(void) fp.dynarray.resize(succs, 0);
+	immutable lastStmt = statements[stop - 1];
+	collectJumpSuccessors(state, lastStmt, statements, blockStarts, succs);
+	const lastCall = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, lastStmt);
+	char[256] buffer;
+	const lastPath = lastCall !is null ? doir.core.folding.stdPath(*state.evaluation, doir.core.types.through(*store, lastCall.callee), buffer) : null;
+	if (!isMoveTerminatorPath(lastPath) && blockIdx + 1 < blockCount)
+		cast(void) fp.dynarray.pushBack(succs, blockIdx + 1);
+	bool changed = false;
+	foreach (nextIdx; fp.dynarray.slice(succs)) {
+		foreach (wordIndex; 0 .. words) {
+			immutable merged = inBits[nextIdx * words + wordIndex] | outBits[blockIdx * words + wordIndex];
+			if (merged != inBits[nextIdx * words + wordIndex]) {
+				inBits[nextIdx * words + wordIndex] = merged;
+				changed = true;
+			}
+		}
+	}
+	return changed;
+}
+
+private bool verifyLoweredMoves(ref State state) {
+	auto store = state.evaluation.store;
+	const rootBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, state.lowered.root);
+	if (rootBlock is null) return true;
+	const statements = fp.dynarray.slice(rootBlock.related);
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) tracked;
+	fp.dynarray.DynamicArray!size_t blockStarts, succs;
+	fp.dynarray.DynamicArray!ulong inBits, outBits, scratch;
+	scope(exit) {
+		fp.dynarray.free(tracked);
+		fp.dynarray.free(blockStarts);
+		fp.dynarray.free(succs);
+		fp.dynarray.free(inBits);
+		fp.dynarray.free(outBits);
+		fp.dynarray.free(scratch);
+	}
+	foreach (ref site; fp.dynarray.slice(state.moveSites))
+		if (findMovedIndex(fp.dynarray.slice(tracked), site.movedEntity) == fp.dynarray.size(tracked))
+			if (!fp.dynarray.pushBack(tracked, site.movedEntity)) return false;
+	if (!buildMoveBasicBlocks(state, statements, blockStarts)) return false;
+	immutable blockCount = fp.dynarray.size(blockStarts);
+	immutable words = (fp.dynarray.size(tracked) + 63) / 64;
+	if (blockCount == 0 || words == 0) return true;
+	if (!fp.dynarray.resize(inBits, blockCount * words) || !fp.dynarray.resize(outBits, blockCount * words) || !fp.dynarray.resize(scratch, words)) return false;
+	foreach (ref word; fp.dynarray.slice(inBits)) word = 0;
+	foreach (ref word; fp.dynarray.slice(outBits)) word = 0;
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		foreach (blockIdx; 0 .. blockCount) {
+			immutable start = blockStarts[blockIdx];
+			immutable stop = blockIdx + 1 < blockCount ? blockStarts[blockIdx + 1] : statements.length;
+			foreach (wordIndex; 0 .. words) scratch[wordIndex] = inBits[blockIdx * words + wordIndex];
+			cast(void) transferMoveBlock(state, statements, start, stop, fp.dynarray.slice(tracked), fp.dynarray.slice(scratch), false);
+			bool outChanged = false;
+			foreach (wordIndex; 0 .. words) {
+				if (outBits[blockIdx * words + wordIndex] != scratch[wordIndex]) {
+					outBits[blockIdx * words + wordIndex] = scratch[wordIndex];
+					outChanged = true;
+				}
+			}
+			if (!outChanged) continue;
+			changed = true;
+			if (propagateMoveBlockOut(state, blockIdx, blockCount, stop, words, statements, fp.dynarray.slice(blockStarts), succs, fp.dynarray.slice(inBits), fp.dynarray.slice(outBits)))
+				changed = true;
+		}
+	}
+	foreach (blockIdx; 0 .. blockCount) {
+		immutable start = blockStarts[blockIdx];
+		immutable stop = blockIdx + 1 < blockCount ? blockStarts[blockIdx + 1] : statements.length;
+		foreach (wordIndex; 0 .. words) scratch[wordIndex] = inBits[blockIdx * words + wordIndex];
+		if (!transferMoveBlock(state, statements, start, stop, fp.dynarray.slice(tracked), fp.dynarray.slice(scratch), true))
+			return false;
+	}
+	return true;
+}
+
+private const(AggregateOrigin)* findAggregateOrigin(ref const State state, ecrs.registry.EntityId valueEntity) {
+	if (valueEntity == ecrs.registry.invalidEntity) return null;
+	const origins = fp.dynarray.slice(state.aggregateOrigins);
+	for (size_t i = origins.length; i > 0; --i)
+		if (origins[i - 1].valueEntity == valueEntity) return &origins[i - 1];
+	return null;
+}
+
+private bool recordAggregateOrigin(ref State state, ecrs.registry.EntityId valueEntity, ecrs.registry.EntityId backingCell, ecrs.registry.EntityId aggType, bool hasFields, const(Binding)[] fieldBindings) {
+	if (valueEntity == ecrs.registry.invalidEntity) return true;
+	immutable offset = fp.dynarray.size(state.aggregateFieldBindings);
+	if (hasFields) {
+		foreach (ref fieldBinding; fieldBindings)
+			if (!fp.dynarray.pushBack(state.aggregateFieldBindings, fieldBinding)) return false;
+	}
+	return fp.dynarray.pushBack(state.aggregateOrigins, AggregateOrigin(valueEntity, backingCell, aggType, hasFields, offset, hasFields ? fieldBindings.length : 0));
+}
+
+private ecrs.registry.EntityId ensureAggregateCell(ref State state, ecrs.registry.EntityId line, ref const Binding aggregateBinding, ecrs.registry.EntityId aggType) {
+	if (const origin = findAggregateOrigin(state, aggregateBinding.loweredEntity))
+		if (origin.backingCell != ecrs.registry.invalidEntity) return origin.backingCell;
+	immutable cell = emitStackCell(state, line, aggType);
+	if (cell == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	immutable aggVal = materializeOperand(state, line, aggregateBinding);
+	if (aggVal == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId[2] storeArgs = [cell, aggVal];
+	if (emitCallStatement(state, line, state.handles.pointersStore, aggType, storeArgs[]) == ecrs.registry.invalidEntity)
+		return ecrs.registry.invalidEntity;
+	cast(void) recordAggregateOrigin(state, aggregateBinding.loweredEntity, cell, aggType, false, null);
+	return cell;
+}
+
+private ecrs.registry.EntityId materializeValueForStore(ref State state, ecrs.registry.EntityId line, ref const Binding bound, string errorMessage) {
+	if (bound.kind == BindingKind.comptime && state.mode == LowerMode.runtime) {
+		immutable converted = materializeRuntimeBound(state, line, bound);
+		if (converted != ecrs.registry.invalidEntity) return converted;
+		cast(void) failLowering(*state.evaluation, line, errorMessage, "convert constants with `std.comptime_to_runtime` first");
+		return ecrs.registry.invalidEntity;
+	}
+	return materializeOperand(state, line, bound);
+}
+
+private ecrs.registry.EntityId materializeIndexOperand(ref State state, ecrs.registry.EntityId line, ref const Binding indexBinding) {
+	if (indexBinding.kind == BindingKind.comptime) {
+		if (indexBinding.value.kind != doir.core.components.semantics.ComptimeKind.integer)
+			return ecrs.registry.invalidEntity;
+		return emitWordConstant(state, line, indexBinding.value.bits);
+	}
+	return indexBinding.loweredEntity;
 }
 
 private Lowered lowerFieldOf(ref State state, ecrs.registry.EntityId line, const(Binding)[] given) {
@@ -2536,17 +3621,31 @@ private Lowered lowerFieldOf(ref State state, ecrs.registry.EntityId line, const
 		|| doir.core.types.shapeOf(*store, aggType) != doir.core.types.Shape.aggregate
 		|| isCoreAttributeStruct(*store, aggType))
 		return Lowered.pending;
+	immutable isUnion = (doir.core.types.flagsAt(*state.evaluation, aggType, doir.core.positions.end) & doir.core.components.ast.Flags.Union) != 0;
+	if (!isUnion && given[1].kind == BindingKind.comptime && given[1].value.kind == doir.core.components.semantics.ComptimeKind.entity) {
+		if (const origin = findAggregateOrigin(state, given[0].loweredEntity)) {
+			if (origin.hasFields) {
+				fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+				scope(exit) fp.dynarray.free(fields);
+				immutable targetField = doir.core.types.demandThrough(*state.evaluation, given[1].value.entity);
+				if (doir.core.types.fieldsOf(*state.evaluation, aggType, fields)) {
+					foreach (fieldIndex, fieldEntity; fp.dynarray.slice(fields)) {
+						if (fieldEntity == targetField && fieldIndex < origin.fieldCount) {
+							Binding forwarded = state.aggregateFieldBindings[origin.fieldOffset + fieldIndex];
+							forwarded.source = line;
+							return pushBinding(state, forwarded) ? Lowered.done : Lowered.failed;
+						}
+					}
+				}
+			}
+		}
+	}
 	if (state.handles.stackAllocate == ecrs.registry.invalidEntity
 		|| state.handles.pointersStore == ecrs.registry.invalidEntity
 		|| state.handles.pointersLoadField == ecrs.registry.invalidEntity)
 		return Lowered.pending;
-	immutable cell = emitStackCell(state, line, aggType);
+	immutable cell = ensureAggregateCell(state, line, given[0], aggType);
 	if (cell == ecrs.registry.invalidEntity) return Lowered.failed;
-	immutable aggVal = materializeOperand(state, line, given[0]);
-	if (aggVal == ecrs.registry.invalidEntity) return Lowered.failed;
-	ecrs.registry.EntityId[2] storeArgs = [cell, aggVal];
-	if (emitCallStatement(state, line, state.handles.pointersStore, aggType, storeArgs[]) == ecrs.registry.invalidEntity)
-		return Lowered.failed;
 	immutable fieldArg = materializeOperand(state, line, given[1]);
 	if (fieldArg == ecrs.registry.invalidEntity) return Lowered.failed;
 	ecrs.registry.EntityId fieldType = resolvedLineType(state, line);
@@ -2560,13 +3659,213 @@ private Lowered lowerFieldOf(ref State state, ecrs.registry.EntityId line, const
 	return pushBinding(state, Binding(line, loaded, fieldType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
 }
 
+private Lowered tryLowerAggregateProjection(ref State state, ecrs.registry.EntityId line, const(char)[] path, const(char)[] builtinName, const(Binding)[] given) {
+	if ((path == "extract_field" || (path.length == 0 && builtinName == "field_of")) && given.length == 2)
+		return lowerFieldOf(state, line, given);
+	if (path == "insert_field" && given.length == 3)
+		return lowerInsertField(state, line, given);
+	if (path == "extract_element" && given.length == 2)
+		return lowerExtractElement(state, line, given);
+	if (path == "insert_element" && given.length == 3)
+		return lowerInsertElement(state, line, given);
+	return Lowered.pending;
+}
+
+// bounded: 16, materializing nested `ComptimeAggregate` values into runtime stack slots
+private ecrs.registry.EntityId materializeComptimeAggregate(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId aggType, ecrs.registry.EntityId aggHolder, size_t depth) {
+	if (depth >= 16) return ecrs.registry.invalidEntity;
+	if (state.handles.stackAllocate == ecrs.registry.invalidEntity || state.handles.pointersLoad == ecrs.registry.invalidEntity
+		|| state.handles.pointersStoreField == ecrs.registry.invalidEntity || state.handles.comptimeToRuntime == ecrs.registry.invalidEntity)
+		return ecrs.registry.invalidEntity;
+	immutable cell = emitStackCell(state, line, aggType);
+	if (cell == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (storeComptimeAggregateIntoCell(state, line, cell, aggType, aggHolder, depth) != Lowered.done)
+		return ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId[1] loadArgs = [cell];
+	immutable loaded = emitCallStatement(state, line, state.handles.pointersLoad, aggType, loadArgs[]);
+	if (loaded == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	cast(void) recordAggregateOrigin(state, loaded, cell, aggType, false, null);
+	return loaded;
+}
+
+// bounded: 16, storing fields of a `ComptimeAggregate` into a runtime aggregate stack cell
+private Lowered storeComptimeAggregateIntoCell(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId cell, ecrs.registry.EntityId aggType, ecrs.registry.EntityId aggHolder, size_t depth) {
+	auto store = state.evaluation.store;
+	const aggComp = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, aggHolder);
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	scope(exit) fp.dynarray.free(fields);
+	if (aggComp is null || !doir.core.types.fieldsOf(*state.evaluation, aggType, fields)) return Lowered.pending;
+	fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) itemsCopy;
+	scope(exit) fp.dynarray.free(itemsCopy);
+	foreach (item; fp.dynarray.slice(aggComp.items))
+		if (!fp.dynarray.pushBack(itemsCopy, item)) return refuseLowering(*state.evaluation);
+	immutable itemCount = fp.dynarray.size(itemsCopy);
+	foreach (fieldIndex, fieldEntity; fp.dynarray.slice(fields)) {
+		if (fieldIndex >= itemCount) break;
+		immutable item = itemsCopy[fieldIndex];
+		if (item.kind == doir.core.components.semantics.ComptimeKind.none) continue;
+		immutable fieldType = resolvedLineType(state, fieldEntity);
+		ecrs.registry.EntityId runtimeVal = ecrs.registry.invalidEntity;
+		if (item.kind == doir.core.components.semantics.ComptimeKind.entity
+			&& ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, item.entity)) {
+			runtimeVal = materializeComptimeAggregate(state, line, fieldType, item.entity, depth + 1);
+		} else {
+			immutable holder = createComptimeHolder(state, line, fieldType, item);
+			ecrs.registry.EntityId[1] convertArgs = [holder];
+			runtimeVal = state.mode == LowerMode.runtime
+				? emitCallStatement(state, line, state.handles.comptimeToRuntime, fieldType, convertArgs[])
+				: holder;
+		}
+		immutable fieldHolder = createComptimeHolder(state, line, state.handles.entityType, doir.core.components.semantics.Comptime([fieldEntity], 0, doir.core.components.semantics.ComptimeKind.entity));
+		ecrs.registry.EntityId[3] storeArgs = [cell, fieldHolder, runtimeVal];
+		if (runtimeVal == ecrs.registry.invalidEntity || fieldHolder == ecrs.registry.invalidEntity
+			|| emitCallStatement(state, line, state.handles.pointersStoreField, fieldType, storeArgs[]) == ecrs.registry.invalidEntity)
+			return Lowered.failed;
+	}
+	return Lowered.done;
+}
+
+private Lowered initInsertFieldCell(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId cell, ecrs.registry.EntityId aggType, ref const Binding sourceBinding) {
+	if (sourceBinding.kind == BindingKind.runtime) {
+		ecrs.registry.EntityId[2] initStore = [cell, sourceBinding.loweredEntity];
+		return emitCallStatement(state, line, state.handles.pointersStore, aggType, initStore[]) != ecrs.registry.invalidEntity ? Lowered.done : Lowered.failed;
+	}
+	if (sourceBinding.value.kind != doir.core.components.semantics.ComptimeKind.entity) return Lowered.pending;
+	return storeComptimeAggregateIntoCell(state, line, cell, aggType, sourceBinding.value.entity, 0);
+}
+
+private void propagateInsertFieldOrigin(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId loaded, ecrs.registry.EntityId cell, ecrs.registry.EntityId aggType, const(Binding)[] given, ecrs.registry.EntityId newVal, ecrs.registry.EntityId fieldType) {
+	immutable isUnion = (doir.core.types.flagsAt(*state.evaluation, aggType, doir.core.positions.end) & doir.core.components.ast.Flags.Union) != 0;
+	if (!isUnion && given[0].kind == BindingKind.runtime && given[1].kind == BindingKind.comptime && given[1].value.kind == doir.core.components.semantics.ComptimeKind.entity) {
+		if (const origin = findAggregateOrigin(state, given[0].loweredEntity)) {
+			if (origin.hasFields) {
+				fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+				fp.dynarray.DynamicArray!Binding updated;
+				scope(exit) { fp.dynarray.free(fields); fp.dynarray.free(updated); }
+				immutable targetField = doir.core.types.demandThrough(*state.evaluation, given[1].value.entity);
+				if (doir.core.types.fieldsOf(*state.evaluation, aggType, fields)) {
+					foreach (i; 0 .. origin.fieldCount) {
+						immutable nextB = (i < fp.dynarray.size(fields) && fields[i] == targetField)
+							? Binding(line, newVal, fieldType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)
+							: state.aggregateFieldBindings[origin.fieldOffset + i];
+						cast(void) fp.dynarray.pushBack(updated, nextB);
+					}
+					cast(void) recordAggregateOrigin(state, loaded, cell, aggType, true, fp.dynarray.slice(updated));
+					return;
+				}
+			}
+		}
+	}
+	cast(void) recordAggregateOrigin(state, loaded, cell, aggType, false, null);
+}
+
+private Lowered lowerInsertField(ref State state, ecrs.registry.EntityId line, const(Binding)[] given) {
+	auto store = state.evaluation.store;
+	if (given.length != 3 || (given[0].kind == BindingKind.comptime && given[2].kind == BindingKind.comptime))
+		return Lowered.pending;
+	immutable aggType = doir.core.types.through(*store, given[0].type);
+	if (aggType == ecrs.registry.invalidEntity || doir.core.types.shapeOf(*store, aggType) != doir.core.types.Shape.aggregate || isCoreAttributeStruct(*store, aggType))
+		return Lowered.pending;
+	if (state.handles.stackAllocate == ecrs.registry.invalidEntity || state.handles.pointersStore == ecrs.registry.invalidEntity
+		|| state.handles.pointersStoreField == ecrs.registry.invalidEntity || state.handles.pointersLoad == ecrs.registry.invalidEntity)
+		return Lowered.pending;
+	immutable cell = emitStackCell(state, line, aggType);
+	if (cell == ecrs.registry.invalidEntity) return Lowered.failed;
+	immutable copied = initInsertFieldCell(state, line, cell, aggType, given[0]);
+	if (copied != Lowered.done) return copied;
+	immutable fieldArg = materializeOperand(state, line, given[1]);
+	immutable newVal = materializeValueForStore(state, line, given[2], "WF-ToRuntime: `std.insert_field` requires a runtime replacement value");
+	if (fieldArg == ecrs.registry.invalidEntity || newVal == ecrs.registry.invalidEntity) return Lowered.failed;
+	immutable fieldType = given[2].type;
+	ecrs.registry.EntityId[3] replaceArgs = [cell, fieldArg, newVal];
+	if (emitCallStatement(state, line, state.handles.pointersStoreField, fieldType, replaceArgs[]) == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	ecrs.registry.EntityId[1] loadArgs = [cell];
+	immutable loaded = emitCallStatement(state, line, state.handles.pointersLoad, aggType, loadArgs[]);
+	if (loaded == ecrs.registry.invalidEntity) return Lowered.failed;
+	propagateInsertFieldOrigin(state, line, loaded, cell, aggType, given, newVal, fieldType);
+	return pushBinding(state, Binding(line, loaded, aggType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
+}
+
+private Lowered lowerExtractElement(ref State state, ecrs.registry.EntityId line, const(Binding)[] given) {
+	auto store = state.evaluation.store;
+	if (given.length != 2 || (given[0].kind == BindingKind.comptime && given[1].kind == BindingKind.comptime))
+		return Lowered.pending;
+	immutable containerType = doir.core.types.through(*store, given[0].type);
+	const ptrInfo = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, containerType);
+	if (ptrInfo is null || (ptrInfo.kind != doir.core.components.types.PointerKind.array && ptrInfo.kind != doir.core.components.types.PointerKind.vector))
+		return Lowered.pending;
+	if (state.handles.stackAllocate == ecrs.registry.invalidEntity || state.handles.pointersStore == ecrs.registry.invalidEntity
+		|| state.handles.pointersLoad == ecrs.registry.invalidEntity || state.handles.pointersElementPointer == ecrs.registry.invalidEntity
+		|| state.handles.reinterpretBits == ecrs.registry.invalidEntity)
+		return Lowered.pending;
+	immutable elemType = doir.core.types.through(*store, ptrInfo.pointee);
+	immutable cell = ensureAggregateCell(state, line, given[0], containerType);
+	immutable idxEntity = materializeIndexOperand(state, line, given[1]);
+	if (cell == ecrs.registry.invalidEntity || idxEntity == ecrs.registry.invalidEntity) return Lowered.failed;
+	immutable ptrBits = state.evaluation.targetPointerBits != 0 ? state.evaluation.targetPointerBits : size_t.sizeof * 8;
+	immutable elemPtrType = doir.core.types.constructed(*state.evaluation, state.handles.stackAllocate, line, elemType, 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(ptrBits, ptrBits));
+	ecrs.registry.EntityId[1] castArgs = [cell];
+	immutable basePtr = emitCallStatement(state, line, state.handles.reinterpretBits, elemPtrType, castArgs[]);
+	ecrs.registry.EntityId[2] elemPtrArgs = [basePtr, idxEntity];
+	immutable slotPtr = emitCallStatement(state, line, state.handles.pointersElementPointer, elemPtrType, elemPtrArgs[]);
+	ecrs.registry.EntityId[1] loadArgs = [slotPtr];
+	immutable loaded = emitCallStatement(state, line, state.handles.pointersLoad, elemType, loadArgs[]);
+	if (basePtr == ecrs.registry.invalidEntity || slotPtr == ecrs.registry.invalidEntity || loaded == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	return pushBinding(state, Binding(line, loaded, elemType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
+}
+
+private Lowered lowerInsertElement(ref State state, ecrs.registry.EntityId line, const(Binding)[] given) {
+	auto store = state.evaluation.store;
+	if (given.length != 3 || (given[0].kind == BindingKind.comptime && given[1].kind == BindingKind.comptime && given[2].kind == BindingKind.comptime))
+		return Lowered.pending;
+	immutable containerType = doir.core.types.through(*store, given[0].type);
+	const ptrInfo = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, containerType);
+	if (ptrInfo is null || (ptrInfo.kind != doir.core.components.types.PointerKind.array && ptrInfo.kind != doir.core.components.types.PointerKind.vector))
+		return Lowered.pending;
+	if (state.handles.stackAllocate == ecrs.registry.invalidEntity || state.handles.pointersStore == ecrs.registry.invalidEntity
+		|| state.handles.pointersLoad == ecrs.registry.invalidEntity || state.handles.pointersElementPointer == ecrs.registry.invalidEntity
+		|| state.handles.reinterpretBits == ecrs.registry.invalidEntity)
+		return Lowered.pending;
+	immutable elemType = doir.core.types.through(*store, ptrInfo.pointee);
+	immutable cell = emitStackCell(state, line, containerType);
+	immutable aggVal = materializeOperand(state, line, given[0]);
+	immutable idxEntity = materializeIndexOperand(state, line, given[1]);
+	immutable newVal = materializeValueForStore(state, line, given[2], "WF-ToRuntime: `std.insert_element` requires a runtime replacement value");
+	if (cell == ecrs.registry.invalidEntity || aggVal == ecrs.registry.invalidEntity || idxEntity == ecrs.registry.invalidEntity || newVal == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	ecrs.registry.EntityId[2] initStore = [cell, aggVal];
+	if (emitCallStatement(state, line, state.handles.pointersStore, containerType, initStore[]) == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	immutable ptrBits = state.evaluation.targetPointerBits != 0 ? state.evaluation.targetPointerBits : size_t.sizeof * 8;
+	immutable elemPtrType = doir.core.types.constructed(*state.evaluation, state.handles.stackAllocate, line, elemType, 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(ptrBits, ptrBits));
+	ecrs.registry.EntityId[1] castArgs = [cell];
+	immutable basePtr = emitCallStatement(state, line, state.handles.reinterpretBits, elemPtrType, castArgs[]);
+	ecrs.registry.EntityId[2] elemPtrArgs = [basePtr, idxEntity];
+	immutable slotPtr = emitCallStatement(state, line, state.handles.pointersElementPointer, elemPtrType, elemPtrArgs[]);
+	ecrs.registry.EntityId[2] elemStore = [slotPtr, newVal];
+	if (basePtr == ecrs.registry.invalidEntity || slotPtr == ecrs.registry.invalidEntity
+		|| emitCallStatement(state, line, state.handles.pointersStore, elemType, elemStore[]) == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	ecrs.registry.EntityId[1] loadArgs = [cell];
+	immutable loaded = emitCallStatement(state, line, state.handles.pointersLoad, containerType, loadArgs[]);
+	if (loaded == ecrs.registry.invalidEntity) return Lowered.failed;
+	cast(void) recordAggregateOrigin(state, loaded, cell, containerType, false, null);
+	return pushBinding(state, Binding(line, loaded, containerType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
+}
+
 private Lowered lowerAggregateConstruct(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId aggType, const(Binding)[] given) {
 	if (state.handles.stackAllocate == ecrs.registry.invalidEntity || state.handles.pointersLoad == ecrs.registry.invalidEntity || state.handles.pointersStoreField == ecrs.registry.invalidEntity) {
 		doir.core.evaluation.pending(*state.evaluation, line, "aggregate construction requires `std.stack.allocate`, `std.pointers.store_field`, and `std.pointers.load`");
 		return Lowered.pending;
 	}
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
-	scope(exit) fp.dynarray.free(fields);
+	fp.dynarray.DynamicArray!Binding fieldBindings;
+	scope(exit) {
+		fp.dynarray.free(fields);
+		fp.dynarray.free(fieldBindings);
+	}
 	if (!doir.core.types.fieldsOf(*state.evaluation, aggType, fields)) return Lowered.failed;
 	const fieldSlice = fp.dynarray.slice(fields);
 	if (given.length > fieldSlice.length)
@@ -2576,24 +3875,20 @@ private Lowered lowerAggregateConstruct(ref State state, ecrs.registry.EntityId 
 	foreach (i, ref bound; given) {
 		immutable fieldEntity = fieldSlice[i];
 		immutable fieldType = resolvedLineType(state, fieldEntity);
-		ecrs.registry.EntityId valueEntity = ecrs.registry.invalidEntity;
-		if (bound.kind == BindingKind.comptime && state.mode == LowerMode.runtime) {
-			valueEntity = materializeRuntimeBound(state, line, bound);
-			if (valueEntity == ecrs.registry.invalidEntity)
-				return failLowering(*state.evaluation, line, "WF-ToRuntime: aggregate construction requires runtime field values", "convert constants with `std.comptime_to_runtime` first");
-		} else {
-			valueEntity = materializeOperand(state, line, bound);
-			if (valueEntity == ecrs.registry.invalidEntity) return Lowered.failed;
-		}
+		immutable valueEntity = materializeValueForStore(state, line, bound, "WF-ToRuntime: aggregate construction requires runtime field values");
+		if (valueEntity == ecrs.registry.invalidEntity) return Lowered.failed;
 		immutable fieldHolder = createComptimeHolder(state, line, state.handles.entityType, doir.core.components.semantics.Comptime([fieldEntity], 0, doir.core.components.semantics.ComptimeKind.entity));
 		if (fieldHolder == ecrs.registry.invalidEntity) return Lowered.failed;
 		ecrs.registry.EntityId[3] storeArgs = [cell, fieldHolder, valueEntity];
 		if (emitCallStatement(state, line, state.handles.pointersStoreField, fieldType, storeArgs[]) == ecrs.registry.invalidEntity)
 			return Lowered.failed;
+		cast(void) fp.dynarray.pushBack(fieldBindings, Binding(line, valueEntity, fieldType, doir.core.components.semantics.Comptime.init, BindingKind.runtime));
 	}
 	ecrs.registry.EntityId[1] loadArgs = [cell];
 	immutable loaded = emitCallStatement(state, line, state.handles.pointersLoad, aggType, loadArgs[]);
 	if (loaded == ecrs.registry.invalidEntity) return Lowered.failed;
+	immutable isUnion = (doir.core.types.flagsAt(*state.evaluation, aggType, doir.core.positions.end) & doir.core.components.ast.Flags.Union) != 0;
+	cast(void) recordAggregateOrigin(state, loaded, cell, aggType, !isUnion && fp.dynarray.size(fieldBindings) == fieldSlice.length, fp.dynarray.slice(fieldBindings));
 	return pushBinding(state, Binding(line, loaded, aggType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
 }
 
@@ -2670,11 +3965,14 @@ private Lowered emitDirectUserCall(ref State state, ecrs.registry.EntityId line,
 		Binding bound;
 		if (next < given.length) bound = given[next++];
 		else {
+			doir.core.types.demand(*state.evaluation, parameter);
 			const defaultVal = doir.core.folding.valueOf(*state.evaluation, parameter);
 			if (defaultVal.isNull) return failLowering(*state.evaluation, line, "L-Lower: call passes too few arguments", "pass one argument per parameter");
-			bound = Binding(parameter, ecrs.registry.invalidEntity, defaultVal.get.entity, defaultVal.get, BindingKind.comptime);
+			immutable defaultType = paramType != ecrs.registry.invalidEntity ? paramType : defaultVal.get.entity;
+			immutable fromDefault = !isComptimeParameterType(*state.evaluation, parameter, paramType);
+			bound = Binding(parameter, ecrs.registry.invalidEntity, defaultType, defaultVal.get, BindingKind.comptime, fromDefault);
 		}
-		immutable mustSpecialize = state.mode == LowerMode.runtime ? isComptimeParameterType(*state.evaluation, paramType) : isNonScalarComptimeParam(*state.evaluation, paramType);
+		immutable mustSpecialize = state.mode == LowerMode.runtime ? isComptimeParameterType(*state.evaluation, parameter, paramType) : isNonScalarComptimeParam(*state.evaluation, paramType);
 		if (mustSpecialize) {
 			if (bound.kind != BindingKind.comptime)
 				return failLowering(*state.evaluation, line, "C-Valid: a runtime value reaches a comptime parameter", "pass a comptime value to this parameter");
@@ -2749,7 +4047,7 @@ version(unittest) {
 		~ "\treturn : (T: deduced type, v: T) -> T\n\tblock_result : (T: deduced type, v: T) -> T\n\trun_block : (b: block) -> _\n"
 		~ "\tplace_label : () -> meta.entity\n\tjump_to : (l: meta.entity) -> void\n\tjump_to_if : (c: u1, l: meta.entity) -> void\n"
 		~ "\tif : (T: deduced type, c: u1, t: block, e: block) -> T\n\twhile : (c: block, b: block) -> void\n"
-		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: type, v: T) -> T\n"
+		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: deduced type, v: T) -> T\n"
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
 		~ "\tinteger : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t}\n"
 		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
@@ -2763,11 +4061,18 @@ version(unittest) {
 		ecrs.registry.EntityId program;
 	}
 
-	private void openFixture(ref Fixture fixture, const(char)[] source) {
+	private void openFixture(ref Fixture fixture, const(char)[] source, const(char)[] extraStd = null) {
 		fixture.store = ecrs.context.create();
 		fixture.evaluation = doir.core.evaluation.Evaluation(&fixture.store, &fixture.strings, &fixture.positions);
 		fixture.program = doir.core.parse.parse(fixture.store, fixture.strings, fixture.positions, source).get.root;
-		immutable stdRoot = doir.core.parse.parse(fixture.store, fixture.strings, fixture.positions, testStd).get.root;
+		fp.string.String stdSource;
+		scope(exit) fp.string.free(stdSource);
+		if (extraStd.length != 0) {
+			assert(fp.string.concatenate(stdSource, testStd[0 .. $ - 2]), "copies base std");
+			assert(fp.string.concatenate(stdSource, extraStd), "appends extra std");
+			assert(fp.string.concatenate(stdSource, "}\n"), "closes std namespace");
+		}
+		immutable stdRoot = doir.core.parse.parse(fixture.store, fixture.strings, fixture.positions, extraStd.length != 0 ? fp.string.slice(stdSource) : testStd).get.root;
 		immutable machineRoot = doir.core.parse.parse(fixture.store, fixture.strings, fixture.positions, doir.core.machine.source).get.root;
 		immutable builtinRoot = doir.core.parse.parse(fixture.store, fixture.strings, fixture.positions, testBuiltin).get.root;
 		assert(doir.core.evaluation.addLevel(fixture.evaluation, fixture.program), "adds program level");
@@ -2959,4 +4264,68 @@ version(unittest) {
 	}
 	assert(loweredLabel != ecrs.registry.invalidEntity, "lowered landing label exists");
 	assert(loweredTarget == loweredLabel, "ExtraSuccessor target remapped to detached lowered label");
+}
+
+@system unittest { // runtime F-Default materializes comptime_to_runtime and per-parameter comptime stage specializes only the comptime parameter
+	Fixture fixture;
+	openFixture(fixture,
+		"add_default : (x: std.u64, y: std.u64 = 7) -> std.u64 = {\n"
+		~ "\tsum : std.u64 = std.integer.add(x, y)\n\t_ : _ = std.return(sum)\n}\n"
+		~ "scale_ct : (n: comptime std.u64, x: std.u64) -> std.u64 = {\n"
+		~ "\tn_rt : std.u64 = std.comptime_to_runtime(n)\n"
+		~ "\tout : std.u64 = std.integer.add(x, n_rt)\n\t_ : _ = std.return(out)\n}\n"
+		~ "caller : (v: std.u64) -> std.u64 = {\n"
+		~ "\ta : std.u64 = add_default(v)\n"
+		~ "\tk : std.u64 = 3\n"
+		~ "\tb : std.u64 = scale_ct(k, a)\n"
+		~ "\t_ : _ = std.return(b)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	const progEntries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related);
+	immutable scaleCt = progEntries[1];
+	immutable caller = progEntries[2];
+	LoweredFunction loweredCaller;
+	scope(exit) free(fixture.store, loweredCaller);
+	assert(lowerFunction(fixture.evaluation, caller, null, loweredCaller) == Lowered.done, "caller with runtime F-Default and comptime parameter lowers cleanly");
+	assert(fp.dynarray.size(loweredCaller.callees) == 2, "caller emits both add_default and scale_ct calls");
+	assert(loweredCaller.callees[1].routine == scaleCt, "second call targets scale_ct");
+	assert(loweredCaller.callees[1].keyCount == 1, "scale_ct call records one specialization key for n");
+	const keySlice = fp.dynarray.slice(loweredCaller.calleeKeys)[loweredCaller.callees[1].keyStart .. loweredCaller.callees[1].keyStart + loweredCaller.callees[1].keyCount];
+	assert(keySlice[0].value.bits == 3, "specialization key binds n = 3");
+
+	LoweredFunction loweredScale;
+	scope(exit) free(fixture.store, loweredScale);
+	assert(lowerFunction(fixture.evaluation, scaleCt, keySlice, loweredScale) == Lowered.done, "scale_ct lowers with specialized comptime parameter n");
+	assert(fp.dynarray.size(loweredScale.parameters) == 1, "scale_ct keeps only runtime parameter x");
+}
+
+@system unittest { // recursive never_comptime helper inside std lowers as a direct call in comptime mode without infinite self-inlining
+	Fixture fixture;
+	openFixture(fixture, "ok : std.u64 = 1\n",
+		"\trec_t : type = (n: u64) -> u64\n"
+		~ "\t_ : type = compiler.never_comptime(rec_t)\n"
+		~ "\trec : rec_t = {\n"
+		~ "\t\tzero : u64 = 0\n"
+		~ "\t\tone : u64 = 1\n"
+		~ "\t\tmore : u1 = integer.is_less(zero, n)\n"
+		~ "\t\tdone_b : block = { _ : _ = block_result(zero) ; }\n"
+		~ "\t\tstep_b : block = {\n"
+		~ "\t\t\tprev : u64 = integer.add(n, one)\n"
+		~ "\t\t\tsub : u64 = rec(prev)\n"
+		~ "\t\t\t_ : _ = block_result(sub)\n"
+		~ "\t\t}\n"
+		~ "\t\tout : u64 = if(more, step_b, done_b)\n"
+		~ "\t\t_ : _ = return(out)\n"
+		~ "\t}\n");
+	scope(exit) closeFixture(fixture);
+
+	immutable stdLevel = fp.dynarray.slice(fixture.evaluation.levels)[1];
+	const stdTop = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, stdLevel).related);
+	const stdEntries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, stdTop[0]).related);
+	immutable recFn = stdEntries[$ - 1];
+	LoweredFunction loweredRec;
+	scope(exit) free(fixture.store, loweredRec);
+	assert(lowerFunction(fixture.evaluation, recFn, null, loweredRec, ecrs.registry.invalidEntity, null, LowerMode.comptime) == Lowered.done, "recursive std emitter helper lowers without infinite inlining");
+	assert(fp.dynarray.size(loweredRec.callees) == 1, "recursive call lowers as one direct call");
+	assert(loweredRec.callees[0].routine == recFn, "direct call targets rec itself");
 }

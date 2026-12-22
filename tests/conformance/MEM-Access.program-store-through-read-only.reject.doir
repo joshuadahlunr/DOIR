@@ -1,6 +1,6 @@
 // MEM-Access: storing through a pointer type carrying Immutable is a diagnostic.
 read_only : type = std.types.distinct_copy(std.byte_pointer)
-_ : type = std.pointers.read_only(read_only)
+_ : type = std.types.read_only(read_only)
 f : (p: read_only, v: std.u8) -> std.u8 = {
 	_ : std.u8 = std.pointers.store(p, v)
 	_ : _ = std.return(v)

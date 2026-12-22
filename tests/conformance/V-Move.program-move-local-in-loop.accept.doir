@@ -1,0 +1,29 @@
+// V-Move: moving a loop-local binding inside a loop body succeeds because each iteration binds it afresh.
+ok_loop : (limit: std.u8) -> std.u8 = {
+	u8_ptr : type = std.types.pointer(std.u8)
+	c0 : std.u8 = 0
+	c1 : std.u8 = 1
+	z : std.u8 = std.comptime_to_runtime(c0)
+	one : std.u8 = std.comptime_to_runtime(c1)
+	cell : u8_ptr = std.stack.allocate(std.u8)
+	_ : std.u8 = std.pointers.store(cell, z)
+	cond_b : block = {
+		cur : std.u8 = std.pointers.load(cell)
+		ok : std.u1 = std.integer.is_less(cur, limit)
+		_ : _ = std.block_result(ok)
+	}
+	body_b : block = {
+		local : std.u8 = std.pointers.load(cell)
+		moved : std.u8 = std.move(local)
+		nxt : std.u8 = std.integer.add(moved, one)
+		_ : std.u8 = std.pointers.store(cell, nxt)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond_b, body_b)
+	res : std.u8 = std.pointers.load(cell)
+	_ : _ = std.return(res)
+}
+c3 : std.u8 = 3
+lim : std.u8 = std.comptime_to_runtime(c3)
+r : std.u8 = ok_loop(lim)
+_ : _ = std.halt()

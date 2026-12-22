@@ -1,9 +1,27 @@
 // Portable C11 ABI layer (`T-Sig`, `REG-Phys`): delegates calling convention and stack layout to the C compiler.
 // Pair in a backends file with `architecture.c.doir`, `os.c.doir`, and `format.c.doir`.
 
+itanium_mangler_path : compiler.byte_pointer = "../manglers/mangle.itanium.doir"
+_ : compiler.pointer_sized = compiler.paste_file(itanium_mangler_path)
+
 // Minimal register-class closure merged into `machine` (`R-Merge`, `REG-Phys`).
 export machine : namespace = {
 	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(r0, r1)
+
+	// Target ISO C23 data model traits for portable C11 output (64-bit LP64 default).
+	export c_abi : namespace = {
+		export c_int_bits : compiler.u64 = 32
+		export c_long_bits : compiler.u64 = 64
+		export c_llong_bits : compiler.u64 = 64
+		export c_ptr_bits : compiler.u64 = 64
+		export c_ldouble_bits : compiler.u64 = 80
+		export c_ldouble_storage_bits : compiler.u64 = 128
+		export c_char_signed : compiler.u64 = 1
+		export c_wchar_bits : compiler.u64 = 32
+		export c_wchar_signed : compiler.u64 = 1
+		export c_max_align_bytes : compiler.u64 = 16
+	}
+
 	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
 }
 

@@ -10,6 +10,7 @@ static import doir.core.evaluation;
 static import doir.core.host;
 static import doir.core.limits;
 static import doir.core.positions;
+static import doir.core.primitives;
 static import doir.core.std.memory;
 static import doir.core.std.vector;
 static import doir.core.strings;
@@ -233,24 +234,26 @@ package(doir.core) extern(C) doir.core.host.HookResult heapFreeHook(void* host, 
 
 // --- comptime stack (`std.stack.*`) ------------------------------------------
 
-// wrapper: C-ABI table entry for `stack.allocate`
-/// Package-internal `HostServices` hook `stackAllocateHook`.
+/// Package-internal `HostServices` hook `stackAllocateHook` (`alignment = 0` uses natural alignment).
 package(doir.core) extern(C) doir.core.host.HookResult stackAllocateHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
-	return stackAllocateWithMinAlign(host, site, call, argumentsOf(arguments, count), 1, result);
-}
-
-/// Package-internal `HostServices` hook `stackAllocateAlignedHook`.
-package(doir.core) extern(C) doir.core.host.HookResult stackAllocateAlignedHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
-	if (given.length != 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity || given[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+	if (given.length == 0 || given.length > 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity)
 		return doir.core.host.HookResult.pending;
-	immutable reqAlign = given[1].bits;
-	if (reqAlign == 0 || (reqAlign & (reqAlign - 1)) != 0) {
-		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "MEM-Stack: stack allocation alignment must be a positive power of two", "pass a power-of-two byte alignment such as 16, 32, or 64");
-		return doir.core.host.HookResult.failed;
+	ulong minAlign = 1;
+	if (given.length == 2) {
+		if (given[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+			return doir.core.host.HookResult.pending;
+		immutable reqAlign = given[1].bits;
+		if (reqAlign != 0) {
+			if ((reqAlign & (reqAlign - 1)) != 0) {
+				cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "MEM-Stack: stack allocation alignment must be zero or a power of two", "pass 0 for natural alignment or a power-of-two byte alignment such as 16, 32, or 64");
+				return doir.core.host.HookResult.failed;
+			}
+			minAlign = reqAlign;
+		}
 	}
-	return stackAllocateWithMinAlign(host, site, call, given[0 .. 1], reqAlign, result);
+	return stackAllocateWithMinAlign(host, site, call, given[0 .. 1], minAlign, result);
 }
 
 private doir.core.host.HookResult stackAllocateWithMinAlign(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ulong minAlignBytes, doir.core.components.semantics.Comptime* result) @trusted {
@@ -285,17 +288,17 @@ package(doir.core) extern(C) doir.core.host.HookResult stackPushHook(void* host,
 	return answer(result, doir.core.components.semantics.Comptime([retType], cast(ulong) cast(size_t) slot, doir.core.components.semantics.ComptimeKind.pointer));
 }
 
-/// Package-internal `HostServices` hook `stackPopHook`.
-package(doir.core) extern(C) doir.core.host.HookResult stackPopHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+/// Package-internal `HostServices` hook `stackRestoreHook`.
+package(doir.core) extern(C) doir.core.host.HookResult stackRestoreHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
-	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
+	if (given.length != 1) return doir.core.host.HookResult.pending;
+	ubyte* pointer = null;
+	if (!resolveAddress(*evaluation, given[0], pointer)) return doir.core.host.HookResult.pending;
 	auto memory = &memoryOf(*evaluation);
 	doir.core.std.memory.resetFault(*memory);
-	ubyte* top = doir.core.std.memory.stackPop(*memory, cast(size_t) given[0].bits);
-	if (memory.lastFault != doir.core.std.memory.MemoryFault.none) return reportMemoryFault(*evaluation, site);
-	immutable retType = prototypeReturnType(*evaluation, prototype);
-	return answer(result, doir.core.components.semantics.Comptime([retType], cast(ulong) cast(size_t) top, doir.core.components.semantics.ComptimeKind.pointer));
+	if (!doir.core.std.memory.stackRestore(*memory, pointer)) return reportMemoryFault(*evaluation, site);
+	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.none));
 }
 
 /// Package-internal `HostServices` hook `stackTopHook`.
@@ -516,14 +519,32 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersDifferenceHook(vo
 	return answer(result, doir.core.components.semantics.Comptime([retType], cast(ulong) diff, doir.core.components.semantics.ComptimeKind.integer));
 }
 
+private doir.core.host.HookResult checkOptionalAccessAlignment(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, size_t alignIndex, const(ubyte)* address) @trusted {
+	if (given.length <= alignIndex) return doir.core.host.HookResult.done;
+	if (given[alignIndex].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
+	immutable reqAlign = given[alignIndex].bits;
+	if (reqAlign == 0) return doir.core.host.HookResult.done;
+	if ((reqAlign & (reqAlign - 1)) != 0) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Access: explicit access alignment must be zero or a power of two", "pass 0 for natural alignment, 1 for unaligned access, or a power-of-two byte alignment");
+		return doir.core.host.HookResult.failed;
+	}
+	if (reqAlign > 1 && (cast(size_t) address & cast(size_t) (reqAlign - 1)) != 0) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Access: pointer address does not satisfy explicit access alignment", "align the pointer or pass a smaller alignment such as 1");
+		return doir.core.host.HookResult.failed;
+	}
+	return doir.core.host.HookResult.done;
+}
+
 /// Package-internal `HostServices` hook `pointersLoadHook`.
 package(doir.core) extern(C) doir.core.host.HookResult pointersLoadHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
-	if (given.length != 1) return doir.core.host.HookResult.pending;
+	if (given.length == 0 || given.length > 2) return doir.core.host.HookResult.pending;
 	if (isExternStaticPointer(*evaluation, given[0])) return reportExternComptimeAccess(*evaluation, site);
 	ubyte* address = null;
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
+	immutable alignOk = checkOptionalAccessAlignment(*evaluation, site, given, 1, address);
+	if (alignOk != doir.core.host.HookResult.done) return alignOk;
 	immutable destType = destinationType(*evaluation, call);
 	auto memory = &memoryOf(*evaluation);
 	doir.core.std.vector.VectorDescriptor vecDesc;
@@ -742,10 +763,12 @@ private doir.core.host.HookResult storeComptimeAggregate(
 package(doir.core) extern(C) doir.core.host.HookResult pointersStoreHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
-	if (given.length != 2) return doir.core.host.HookResult.pending;
+	if (given.length < 2 || given.length > 3) return doir.core.host.HookResult.pending;
 	if (isExternStaticPointer(*evaluation, given[0])) return reportExternComptimeAccess(*evaluation, site);
 	ubyte* address = null;
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
+	immutable alignOk = checkOptionalAccessAlignment(*evaluation, site, given, 2, address);
+	if (alignOk != doir.core.host.HookResult.done) return alignOk;
 	auto memory = &memoryOf(*evaluation);
 	if (given[1].kind == doir.core.components.semantics.ComptimeKind.vector) {
 		doir.core.std.vector.VectorDescriptor vecDesc;
@@ -882,4 +905,137 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersStoreFieldHook(vo
 	immutable updated = (current & ~(mask << bitShift)) | ((storeBits & mask) << bitShift);
 	if (!doir.core.std.memory.checkedStoreScalar(*memory, base + byteStart, spanBytes, updated)) return reportMemoryFault(*evaluation, site);
 	return answer(result, given[2]);
+}
+
+private doir.core.primitives.Number integerNumberOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
+	if (typeEntity == ecrs.registry.invalidEntity) return doir.core.primitives.Number.init;
+	immutable layout = doir.core.types.layoutOf(evaluation, typeEntity);
+	if (layout.isNull || doir.core.types.shapeOf(*evaluation.store, typeEntity) != doir.core.types.Shape.base)
+		return doir.core.primitives.Number.init;
+	immutable flags = doir.core.types.flagsAt(evaluation, typeEntity, doir.core.positions.end);
+	return doir.core.primitives.Number(layout.get.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0);
+}
+
+/// Package-internal `HostServices` hook for `std.integer.add_with_carry` / `subtract_with_borrow`.
+package(doir.core) extern(C) doir.core.host.HookResult carryBorrowHook(bool isSub)(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = &evaluationOf(host);
+	const given = argumentsOf(arguments, count);
+	if (given.length != 4 || given[0].kind != doir.core.components.semantics.ComptimeKind.integer
+		|| given[1].kind != doir.core.components.semantics.ComptimeKind.integer
+		|| given[2].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	if (isExternStaticPointer(*evaluation, given[3])) return reportExternComptimeAccess(*evaluation, site);
+	ubyte* flagAddress = null;
+	if (!resolveAddress(*evaluation, given[3], flagAddress)) return doir.core.host.HookResult.pending;
+	immutable number = integerNumberOf(*evaluation, given[0].entity);
+	immutable carryIn = (given[2].bits & 1) != 0 ? doir.core.primitives.CarryFlag.set : doir.core.primitives.CarryFlag.clear;
+	immutable stepped = isSub
+		? doir.core.primitives.evaluateSubtractWithBorrow(number, given[0].bits, given[1].bits, carryIn)
+		: doir.core.primitives.evaluateAddWithCarry(number, given[0].bits, given[1].bits, carryIn);
+	if (stepped.answer.status != doir.core.primitives.Status.defined) return doir.core.host.HookResult.pending;
+	auto memory = &memoryOf(*evaluation);
+	doir.core.std.memory.resetFault(*memory);
+	if (!doir.core.std.memory.checkedStoreScalar(*memory, flagAddress, 1, stepped.carry ? 1UL : 0UL))
+		return reportMemoryFault(*evaluation, site);
+	return answer(result, doir.core.components.semantics.Comptime([given[0].entity], stepped.answer.bits, doir.core.components.semantics.ComptimeKind.integer));
+}
+
+/// Package-internal `HostServices` hook for `std.memory.copy` and `std.memory.move`.
+package(doir.core) extern(C) doir.core.host.HookResult memoryCopyMoveHook(bool allowOverlap)(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = &evaluationOf(host);
+	const given = argumentsOf(arguments, count);
+	if (given.length != 3 || given[2].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
+	immutable size_t length = cast(size_t) given[2].bits;
+	if (length == 0) return answer(result, given[0]);
+	if (isExternStaticPointer(*evaluation, given[0]) || isExternStaticPointer(*evaluation, given[1]))
+		return reportExternComptimeAccess(*evaluation, site);
+	ubyte* dstAddr = null;
+	ubyte* srcAddr = null;
+	if (!resolveAddress(*evaluation, given[0], dstAddr) || !resolveAddress(*evaluation, given[1], srcAddr))
+		return doir.core.host.HookResult.pending;
+	auto memory = &memoryOf(*evaluation);
+	doir.core.std.memory.resetFault(*memory);
+	fp.dynarray.DynamicArray!ubyte scratch;
+	scope(exit) fp.dynarray.free(scratch);
+	if (!fp.dynarray.resize(scratch, length)) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	if (!doir.core.std.memory.checkedLoad(*memory, srcAddr, scratch.ptr, length)
+		|| !doir.core.std.memory.checkedStore(*memory, dstAddr, scratch.ptr, length))
+		return reportMemoryFault(*evaluation, site);
+	return answer(result, given[0]);
+}
+
+/// Package-internal `HostServices` hook for `std.memory.set`.
+package(doir.core) extern(C) doir.core.host.HookResult memorySetHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = &evaluationOf(host);
+	const given = argumentsOf(arguments, count);
+	if (given.length != 3 || given[1].kind != doir.core.components.semantics.ComptimeKind.integer
+		|| given[2].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable size_t length = cast(size_t) given[2].bits;
+	if (length == 0) return answer(result, given[0]);
+	if (isExternStaticPointer(*evaluation, given[0])) return reportExternComptimeAccess(*evaluation, site);
+	ubyte* dstAddr = null;
+	if (!resolveAddress(*evaluation, given[0], dstAddr)) return doir.core.host.HookResult.pending;
+	auto memory = &memoryOf(*evaluation);
+	doir.core.std.memory.resetFault(*memory);
+	fp.dynarray.DynamicArray!ubyte fill;
+	scope(exit) fp.dynarray.free(fill);
+	if (!fp.dynarray.resize(fill, length)) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	immutable ubyte fillByte = cast(ubyte) (given[1].bits & 0xFF);
+	foreach (ref entry; fp.dynarray.slice(fill)) entry = fillByte;
+	if (!doir.core.std.memory.checkedStore(*memory, dstAddr, fill.ptr, length))
+		return reportMemoryFault(*evaluation, site);
+	return answer(result, given[0]);
+}
+
+/// Package-internal `HostServices` hook for `std.memory.compare`.
+package(doir.core) extern(C) doir.core.host.HookResult memoryCompareHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = &evaluationOf(host);
+	const given = argumentsOf(arguments, count);
+	if (given.length != 3 || given[2].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
+	immutable size_t length = cast(size_t) given[2].bits;
+	ecrs.registry.EntityId retType = ecrs.registry.invalidEntity;
+	if (const protoType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, prototype)) {
+		immutable fnType = doir.core.types.demandThrough(*evaluation, protoType.type);
+		if (const fnRet = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*evaluation.store, fnType))
+			retType = doir.core.types.demandThrough(*evaluation, fnRet.type);
+	}
+	if (length == 0)
+		return answer(result, doir.core.components.semantics.Comptime([retType], 0, doir.core.components.semantics.ComptimeKind.integer));
+	if (isExternStaticPointer(*evaluation, given[0]) || isExternStaticPointer(*evaluation, given[1]))
+		return reportExternComptimeAccess(*evaluation, site);
+	ubyte* leftAddr = null;
+	ubyte* rightAddr = null;
+	if (!resolveAddress(*evaluation, given[0], leftAddr) || !resolveAddress(*evaluation, given[1], rightAddr))
+		return doir.core.host.HookResult.pending;
+	auto memory = &memoryOf(*evaluation);
+	doir.core.std.memory.resetFault(*memory);
+	fp.dynarray.DynamicArray!ubyte leftBytes, rightBytes;
+	scope(exit) {
+		fp.dynarray.free(leftBytes);
+		fp.dynarray.free(rightBytes);
+	}
+	if (!fp.dynarray.resize(leftBytes, length) || !fp.dynarray.resize(rightBytes, length)) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	if (!doir.core.std.memory.checkedLoad(*memory, leftAddr, leftBytes.ptr, length)
+		|| !doir.core.std.memory.checkedLoad(*memory, rightAddr, rightBytes.ptr, length))
+		return reportMemoryFault(*evaluation, site);
+	long cmp = 0;
+	foreach (i; 0 .. length) {
+		if (leftBytes[i] != rightBytes[i]) {
+			cmp = leftBytes[i] < rightBytes[i] ? -1 : 1;
+			break;
+		}
+	}
+	immutable diffBits = pointerByteWidth(*evaluation) * 8;
+	immutable mask = diffBits == 64 ? ulong.max : (1UL << diffBits) - 1;
+	return answer(result, doir.core.components.semantics.Comptime([retType], cast(ulong) cmp & mask, doir.core.components.semantics.ComptimeKind.integer));
 }

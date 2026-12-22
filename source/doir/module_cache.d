@@ -9,6 +9,8 @@
 /// ---
 module doir.module_cache;
 
+static import bc.platform;
+static import core.atomic;
 static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
@@ -79,6 +81,7 @@ struct BackendSectionMeta {
 struct BackendProfileMeta {
 	fp.string.String targetName; /// Target namespace name inside the backends file (empty for file root); owned.
 	fp.dynarray.DynamicArray!(doir.core.regalloc.RegisterRange) ranges; /// Declared register ranges; owned.
+	fp.dynarray.DynamicArray!(doir.core.regalloc.RegisterAlias) aliases; /// Declared hardware register alias pairs; owned.
 	bool unifiedArgSlots = false; /// True when the ABI declared `compiler.assembler.unified_argument_slots()`.
 }
 
@@ -108,6 +111,7 @@ void free(ref BackendCacheMeta meta) {
 	foreach (ref profile; fp.dynarray.slice(meta.profiles)) {
 		fp.string.free(profile.targetName);
 		fp.dynarray.free(profile.ranges);
+		fp.dynarray.free(profile.aliases);
 	}
 	fp.dynarray.free(meta.profiles);
 	meta = BackendCacheMeta.init;
@@ -260,6 +264,27 @@ std.typecons.Nullable!(fp.string.String) standardCachePath(const(char)[] rootDir
 	return fp.string.joined(rootDir, "/_std/standard.bin.doir");
 }
 
+/// Returns `<rootDir>/_std/<hex16(targetFingerprint)>-standard.bin.doir` so distinct targets coexist in a shared cache without overwriting one another.
+///
+/// Params:
+///   rootDir = Configured cache directory.
+///   targetFingerprint = Deterministic target/defines fingerprint.
+///
+/// Returns: Owned cache path string, or empty `Nullable` on refusal.
+/// Examples:
+/// ---
+/// static import fp.string;
+/// auto path = standardCachePathFor(".cache", 1).get;
+/// scope(exit) fp.string.free(path);
+/// assert(fp.string.startsWith(fp.string.slice(path), ".cache/_std/"));
+/// assert(fp.string.endsWith(fp.string.slice(path), "-standard.bin.doir"));
+/// ---
+std.typecons.Nullable!(fp.string.String) standardCachePathFor(const(char)[] rootDir, ulong targetFingerprint) {
+	char[16] hexBuf;
+	formatHex64(targetFingerprint, hexBuf);
+	return fp.string.joined(rootDir, "/_std/", hexBuf[], "-standard.bin.doir");
+}
+
 /// Returns `<rootDir>/_backends/<hash>-<stem>.bin.doir` for caching a target backends file and its pasted machine/OS/format files.
 ///
 /// Params:
@@ -287,7 +312,9 @@ std.typecons.Nullable!(fp.string.String) backendCachePath(const(char)[] rootDir,
 	return fp.string.joined(rootDir, "/_backends/", hexBuf[], "-", stem, ".bin.doir");
 }
 
-/// Ensures parent directories of `path` exist and atomically writes `bytes` via `<path>.tmp` + rename.
+private __gshared ulong atomicWriteSequence = 0;
+
+/// Ensures parent directories of `path` exist and atomically writes `bytes` via `<path>.tmp.<pid>.<seq>` + rename.
 ///
 /// Params:
 ///   path = Destination file path.
@@ -302,7 +329,11 @@ std.typecons.Nullable!(fp.string.String) backendCachePath(const(char)[] rootDir,
 bool writeFileAtomic(const(char)[] path, const(ubyte)[] bytes) @trusted {
 	if (path.length == 0) return false;
 	if (!ensureParentDirectories(path)) return false;
-	const tmpOpt = fp.string.joined(path, ".tmp");
+	char[16] pidHex;
+	char[16] seqHex;
+	formatHex64(fp.os.processId(), pidHex);
+	formatHex64(core.atomic.atomicOp!"+="(bc.platform.asShared(atomicWriteSequence), 1UL), seqHex);
+	const tmpOpt = fp.string.joined(path, ".tmp.", pidHex[], ".", seqHex[]);
 	if (tmpOpt.isNull) return false;
 	auto tmpPath = cast(fp.string.String) tmpOpt.get;
 	scope(exit) fp.string.free(tmpPath);
@@ -363,7 +394,7 @@ std.typecons.Nullable!ulong interfaceHashOf(ref const ModuleCache cache, ecrs.re
 /// ---
 bool checkStandardCache(ref const ModuleCache cache, const(char)[] standardPath, const(char)[] standardText, doir.core.evaluation.ReadFile readFile, ref fp.dynarray.DynamicArray!ubyte outBytes) @trusted {
 	if (!isEnabled(cache) || cache.targetFingerprint == 0) return false;
-	const cachePathOpt = standardCachePath(fp.string.slice(cache.rootDir));
+	const cachePathOpt = standardCachePathFor(fp.string.slice(cache.rootDir), cache.targetFingerprint);
 	if (cachePathOpt.isNull) return false;
 	auto cachePath = cast(fp.string.String) cachePathOpt.get;
 	scope(exit) fp.string.free(cachePath);
@@ -408,7 +439,7 @@ bool checkStandardCache(ref const ModuleCache cache, const(char)[] standardPath,
 /// ---
 bool saveStandardCache(ref ModuleCache cache, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId standardRoot, const(char)[] standardPath, const(char)[] standardText) {
 	if (!isEnabled(cache) || cache.targetFingerprint == 0 || standardRoot == ecrs.registry.invalidEntity) return true;
-	const cachePathOpt = standardCachePath(fp.string.slice(cache.rootDir));
+	const cachePathOpt = standardCachePathFor(fp.string.slice(cache.rootDir), cache.targetFingerprint);
 	if (cachePathOpt.isNull) return false;
 	auto cachePath = cast(fp.string.String) cachePathOpt.get;
 	scope(exit) fp.string.free(cachePath);
@@ -987,14 +1018,18 @@ private bool evaluateIsolated(ref doir.core.evaluation.Evaluation evaluation, ec
 	savedStack = evaluation.stack;
 	fp.dynarray.DynamicArray!(doir.core.evaluation.State) savedStates;
 	savedStates = evaluation.states;
+	doir.core.evaluation.QueryStateFrame* savedQueryStates;
+	savedQueryStates = evaluation.activeQueryStates;
 	evaluation.stack = typeof(evaluation.stack).init;
 	evaluation.states = typeof(evaluation.states).init;
+	evaluation.activeQueryStates = null;
 	scope(exit) {
 		mergeStates(savedStates, evaluation.states, evaluation.refused);
 		fp.dynarray.free(evaluation.stack);
 		fp.dynarray.free(evaluation.states);
 		evaluation.stack = savedStack;
 		evaluation.states = savedStates;
+		evaluation.activeQueryStates = savedQueryStates;
 	}
 	return doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(evaluation, root);
 }
@@ -1298,7 +1333,7 @@ private bool ensureParentDirectories(const(char)[] path) {
 	return true;
 }
 
-private enum uint backendMetaVersion = 2;
+private enum uint backendMetaVersion = 3;
 
 private bool appendUint32(ref fp.dynarray.DynamicArray!ubyte output, uint value) {
 	ubyte[4] raw = [cast(ubyte) (value & 0xFF), cast(ubyte) ((value >> 8) & 0xFF), cast(ubyte) ((value >> 16) & 0xFF), cast(ubyte) ((value >> 24) & 0xFF)];
@@ -1394,8 +1429,10 @@ private bool encodeBackendMeta(ref const doir.core.evaluation.Evaluation evaluat
 	const profiles = fp.dynarray.slice(emitState.targets);
 	if (!appendUint32(output, cast(uint) profiles.length)) return false;
 	foreach (ref profile; profiles) {
-		const named = evaluation.store is null ? null : ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, profile.target);
-		const targetName = (named !is null && evaluation.strings !is null) ? doir.core.strings.text(*evaluation.strings, named.value) : null;
+		fp.string.String pathBuf;
+		scope(exit) fp.string.free(pathBuf);
+		if (!formatBackendProfilePath(evaluation, profile.target, pathBuf)) return false;
+		const targetName = fp.string.slice(pathBuf);
 		const ranges = fp.dynarray.slice(profile.ranges);
 		if (!appendUint32(output, cast(uint) targetName.length)
 			|| !fp.dynarray.concatenate(output, cast(const(ubyte)[]) targetName)
@@ -1408,6 +1445,34 @@ private bool encodeBackendMeta(ref const doir.core.evaluation.Evaluation evaluat
 				|| !appendUint32(output, range.last))
 				return false;
 		}
+		const aliases = fp.dynarray.slice(profile.aliases);
+		if (!appendUint32(output, cast(uint) aliases.length)) return false;
+		foreach (aliasPair; aliases) {
+			if (!appendUint32(output, aliasPair.first) || !appendUint32(output, aliasPair.second))
+				return false;
+		}
+	}
+	return true;
+}
+
+private bool formatBackendProfilePath(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ref fp.string.String outPath) {
+	if (evaluation.store is null || evaluation.strings is null || target == ecrs.registry.invalidEntity) return true;
+	const(char)[][16] parts;
+	size_t count = 0;
+	ecrs.registry.EntityId cursor = target;
+	foreach (_; 0 .. parts.length) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, cursor);
+		if (named !is null) {
+			const seg = doir.core.strings.text(*evaluation.strings, named.value);
+			if (seg.length > 0) parts[count++] = seg;
+		}
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*evaluation.store, cursor);
+		if (parent is null || parent.parent == ecrs.registry.invalidEntity || parent.parent == cursor) break;
+		cursor = parent.parent;
+	}
+	foreach_reverse (i; 0 .. count) {
+		if (i + 1 < count && !fp.string.concatenate(outPath, ".")) return false;
+		if (!fp.string.concatenate(outPath, parts[i])) return false;
 	}
 	return true;
 }
@@ -1454,53 +1519,60 @@ private bool decodeBackendSections(const(ubyte)[] data, ref size_t offset, ref B
 	return true;
 }
 
+private void freeProfileMeta(ref BackendProfileMeta entry) {
+	fp.string.free(entry.targetName);
+	fp.dynarray.free(entry.ranges);
+	fp.dynarray.free(entry.aliases);
+}
+
+private bool decodeBackendProfileEntry(const(ubyte)[] data, ref size_t offset, ref BackendProfileMeta entry) {
+	uint nameLength;
+	nameLength = 0;
+	if (!readUint32(data, offset, nameLength) || offset + nameLength > data.length) return false;
+	const nameSlice = cast(const(char)[]) data[offset .. offset + nameLength];
+	offset += nameLength;
+	if (nameSlice.length > 0) {
+		const cloned = fp.string.clone(nameSlice);
+		if (cloned.isNull) return false;
+		entry.targetName = cast(fp.string.String) cloned.get;
+	}
+	if (offset >= data.length) return false;
+	entry.unifiedArgSlots = data[offset++] != 0;
+	uint rangeCount;
+	rangeCount = 0;
+	if (!readUint32(data, offset, rangeCount)) return false;
+	foreach (rangeIndex; 0 .. rangeCount) {
+		if (offset >= data.length || data[offset] > doir.core.regalloc.RegisterRangeKind.max) return false;
+		immutable kind = cast(doir.core.regalloc.RegisterRangeKind) data[offset++];
+		uint first, last;
+		first = 0;
+		last = 0;
+		if (!readUint32(data, offset, first) || !readUint32(data, offset, last)
+			|| !fp.dynarray.pushBack(entry.ranges, doir.core.regalloc.RegisterRange(kind, first, last)))
+			return false;
+	}
+	uint aliasCount;
+	aliasCount = 0;
+	if (!readUint32(data, offset, aliasCount)) return false;
+	foreach (aliasIndex; 0 .. aliasCount) {
+		uint first, second;
+		first = 0;
+		second = 0;
+		if (!readUint32(data, offset, first) || !readUint32(data, offset, second)
+			|| !fp.dynarray.pushBack(entry.aliases, doir.core.regalloc.RegisterAlias(first, second)))
+			return false;
+	}
+	return true;
+}
+
 private bool decodeBackendProfiles(const(ubyte)[] data, ref size_t offset, ref BackendCacheMeta output) {
 	uint count;
 	count = 0;
 	if (!readUint32(data, offset, count)) return false;
 	foreach (_; 0 .. count) {
-		uint nameLength;
-		nameLength = 0;
-		if (!readUint32(data, offset, nameLength) || offset + nameLength > data.length) return false;
-		const nameSlice = cast(const(char)[]) data[offset .. offset + nameLength];
-		offset += nameLength;
 		BackendProfileMeta entry;
-		if (nameSlice.length > 0) {
-			const cloned = fp.string.clone(nameSlice);
-			if (cloned.isNull) return false;
-			entry.targetName = cast(fp.string.String) cloned.get;
-		}
-		if (offset >= data.length) {
-			fp.string.free(entry.targetName);
-			return false;
-		}
-		entry.unifiedArgSlots = data[offset++] != 0;
-		uint rangeCount;
-		rangeCount = 0;
-		if (!readUint32(data, offset, rangeCount)) {
-			fp.string.free(entry.targetName);
-			return false;
-		}
-		foreach (rangeIndex; 0 .. rangeCount) {
-			if (offset >= data.length || data[offset] > doir.core.regalloc.RegisterRangeKind.max) {
-				fp.string.free(entry.targetName);
-				fp.dynarray.free(entry.ranges);
-				return false;
-			}
-			immutable kind = cast(doir.core.regalloc.RegisterRangeKind) data[offset++];
-			uint first, last;
-			first = 0;
-			last = 0;
-			if (!readUint32(data, offset, first) || !readUint32(data, offset, last)
-				|| !fp.dynarray.pushBack(entry.ranges, doir.core.regalloc.RegisterRange(kind, first, last))) {
-				fp.string.free(entry.targetName);
-				fp.dynarray.free(entry.ranges);
-				return false;
-			}
-		}
-		if (!fp.dynarray.pushBack(output.profiles, entry)) {
-			fp.string.free(entry.targetName);
-			fp.dynarray.free(entry.ranges);
+		if (!decodeBackendProfileEntry(data, offset, entry) || !fp.dynarray.pushBack(output.profiles, entry)) {
+			freeProfileMeta(entry);
 			return false;
 		}
 	}

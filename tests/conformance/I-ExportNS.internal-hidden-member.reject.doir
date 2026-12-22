@@ -1,0 +1,4 @@
+// I-ExportNS: an `internal` declaration inside an `export` namespace is not visible to importers.
+path : std.null_terminated_string = "support/internal-in-exported-ns.doir"
+_ : std.pointer_sized = std.import(path)
+bad : std.u8 = std.copy(pkg.secret_val)

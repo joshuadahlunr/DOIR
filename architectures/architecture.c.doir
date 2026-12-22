@@ -115,7 +115,7 @@ export std : namespace = {
 				out : compiler.pointer_sized = compiler.field_of(info, fld)
 				_ : _ = compiler.return(out)
 			}
-			pointed_to_type : (e: compiler.entity) -> compiler.entity = {
+			element_type : (e: compiler.entity) -> compiler.entity = {
 				info : compiler.attributes.core.pointer_information = compiler.attributes.get(e, compiler.attributes.core.id_pointer_information)
 				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.pointee)
 				out : compiler.entity = compiler.field_of(info, fld)
@@ -135,7 +135,7 @@ export std : namespace = {
 					info : compiler.attributes.core.flags = compiler.attributes.get(e, compiler.attributes.core.id_flags)
 					fld : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
 					bits : compiler.u64 = compiler.field_of(info, fld)
-					masked : compiler.u64 = std.bitwise_and(bits, mask)
+					masked : compiler.u64 = std.integer.bitwise_and(bits, mask)
 					zero : compiler.u64 = 0
 					nz : machine.u1 = std.integer.is_not_equal(masked, zero)
 					_ : _ = compiler.block_result(nz)
@@ -178,7 +178,7 @@ export std : namespace = {
 	reinterpret_bits : (Tin: deduced type, in: Tin, Tout: deduced type) -> Tout = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
 	}
-	copy : (T: type, v: T) -> T = {
+	copy : (T: deduced type, v: T) -> T = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
 	}
 	comptime_to_runtime_t : type = (T: deduced type, v: T) -> T
@@ -207,24 +207,43 @@ export std : namespace = {
 	halt : halt_t = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
 	}
-	jump_relative_t : type = (instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
+	unreachable_t : type = () -> void
+	_ : type = compiler.never_comptime(unreachable_t)
+	_ : type = compiler.mark_terminator(unreachable_t)
+	unreachable : unreachable_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	assume_t : type = (condition: machine.u1) -> void
+	_ : type = compiler.never_comptime(assume_t)
+	assume : assume_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	expect : (T: deduced type, value: T, expected: T) -> T = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	prefetch_t : type = (Tptr: deduced type, pointer: Tptr, write: machine.u1 = 0, locality: machine.u8 = 3) -> void
+	_ : type = compiler.never_comptime(prefetch_t)
+	prefetch : prefetch_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	jump_relative_t : type = (instructions_to_jump: machine.pointer_sized) -> void
 	_ : type = compiler.never_comptime(jump_relative_t)
 	_ : type = compiler.mark_terminator(jump_relative_t)
 	jump_relative : jump_relative_t = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
 	}
-	jump_to_t : type = (destination: compiler.label) -> compiler.byte_pointer
+	jump_to_t : type = (destination: compiler.label) -> void
 	_ : type = compiler.never_comptime(jump_to_t)
 	_ : type = compiler.mark_terminator(jump_to_t)
 	jump_to : jump_to_t = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
 	}
-	jump_relative_if_t : type = (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
+	jump_relative_if_t : type = (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> void
 	_ : type = compiler.never_comptime(jump_relative_if_t)
 	jump_relative_if : jump_relative_if_t = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
 	}
-	jump_to_if_t : type = (condition: machine.u1, destination: compiler.label) -> compiler.byte_pointer
+	jump_to_if_t : type = (condition: machine.u1, destination: compiler.label) -> void
 	_ : type = compiler.never_comptime(jump_to_if_t)
 	jump_to_if : jump_to_if_t = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
@@ -238,16 +257,16 @@ export std : namespace = {
 
 	// Pointer, volatile MMIO, and packed bitfield memory operations (`MEM-Load`, `MEM-Volatile`, `MEM-Field`).
 	pointers : namespace = {
-		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue = {
+		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, alignment: machine.pointer_sized = 0) -> Tvalue = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
-		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue = {
+		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, alignment: machine.pointer_sized = 0) -> Tvalue = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
-		load_volatile : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue = {
+		load_volatile : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, alignment: machine.pointer_sized = 0) -> Tvalue = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
-		store_volatile : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue = {
+		store_volatile : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, alignment: machine.pointer_sized = 0) -> Tvalue = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
 		offset : (Tptr: deduced type, pointer: Tptr, byte_offset: machine.pointer_difference) -> Tptr = {
@@ -290,10 +309,10 @@ export std : namespace = {
 		push : (amount: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
-		pop : (amount: machine.pointer_sized) -> compiler.byte_pointer = {
+		restore : (pointer: compiler.byte_pointer) -> void = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
-		allocate : (T: type) -> _ = {
+		allocate : (T: type, alignment_bytes: machine.pointer_sized = 0) -> _ = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
 		top : () -> compiler.byte_pointer = {
@@ -346,7 +365,7 @@ export std : namespace = {
 		start : (Tptr: deduced type, ap: Tptr) -> void = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
-		arg : (Tptr: deduced type, ap: Tptr, T: type) -> T = {
+		arg : (T: deduced type, Tptr: deduced type, ap: Tptr) -> T = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
 		copy : (Tdst: deduced type, Tsrc: deduced type, destination: Tdst, source: Tsrc) -> void = {
@@ -395,16 +414,34 @@ export std : namespace = {
 		negate : (T: deduced type, v: T) -> T = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
-		max : (T: deduced type, a: T, b: T) -> T = {
+		maximum : (T: deduced type, a: T, b: T) -> T = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
-		min : (T: deduced type, a: T, b: T) -> T = {
+		minimum : (T: deduced type, a: T, b: T) -> T = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
 		is_negative : (T: deduced type, v: T) -> machine.u1 = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
 		is_positive : (T: deduced type, v: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		shift_left : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		shift_right : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		bitwise_xor : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		bitwise_or : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		bitwise_and : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		bitwise_not : (T: deduced type, v: T) -> T = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
 	}
@@ -447,10 +484,10 @@ export std : namespace = {
 		negate : (T: deduced type, v: T) -> T = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
-		max : (T: deduced type, a: T, b: T) -> T = {
+		maximum : (T: deduced type, a: T, b: T) -> T = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
-		min : (T: deduced type, a: T, b: T) -> T = {
+		minimum : (T: deduced type, a: T, b: T) -> T = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
 		is_negative : (T: deduced type, v: T) -> machine.u1 = {
@@ -471,25 +508,7 @@ export std : namespace = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
 	}
 
-	// Shift, bitwise, and boolean logic primitives.
-	shift_left : (T: deduced type, a: T, b: T) -> T = {
-		_ : compiler.pointer_sized = compiler.position(object.code)
-	}
-	shift_right : (T: deduced type, a: T, b: T) -> T = {
-		_ : compiler.pointer_sized = compiler.position(object.code)
-	}
-	bitwise_xor : (T: deduced type, a: T, b: T) -> T = {
-		_ : compiler.pointer_sized = compiler.position(object.code)
-	}
-	bitwise_or : (T: deduced type, a: T, b: T) -> T = {
-		_ : compiler.pointer_sized = compiler.position(object.code)
-	}
-	bitwise_and : (T: deduced type, a: T, b: T) -> T = {
-		_ : compiler.pointer_sized = compiler.position(object.code)
-	}
-	bitwise_not : (T: deduced type, v: T) -> T = {
-		_ : compiler.pointer_sized = compiler.position(object.code)
-	}
+	// Boolean logic primitives.
 	logical_not : (v: machine.u1) -> machine.u1 = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
 	}

@@ -4,7 +4,7 @@ f : (c: std.u1, v: std.u8) -> std.u8 = {
 		_ : _ = std.block_result(std.nothing)
 	}
 	broken : block = {
-		copy : std.u8 = std.copy(std.u8, nowhere)
+		copy : std.u8 = std.copy(nowhere)
 		_ : _ = std.block_result(std.nothing)
 	}
 	_ : void = std.if(c, taken, broken)

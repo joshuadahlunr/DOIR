@@ -62,7 +62,7 @@ enum RegisterClass : ubyte {
 /// Native x86-64 calling convention selector (`H-Target`).
 enum X64Abi : ubyte {
 	systemV, /// POSIX System V AMD64 ABI (Linux, macOS, BSD).
-	win64, /// Microsoft x64 calling convention (Windows).
+	preserveXmm, /// Alternate x86-64 calling convention preserving `rsi`, `rdi`, and `xmm6..xmm13` with 4 unified positional argument slots.
 }
 
 /// Register bank range kind declared by a machine backend via `compiler.assembler.*_registers` (`REG-Phys`).
@@ -94,6 +94,12 @@ struct RegisterRange {
 	uint last = 0; /// Last physical register id in the range (inclusive).
 }
 
+/// Physical hardware register alias pair (`first` and `second` overlap physically, e.g. `rax`/`eax` or `xmm0`/`ymm0`) (`REG-Phys`).
+struct RegisterAlias {
+	uint first = 0; /// First physical register id.
+	uint second = 0; /// Overlapping physical register id.
+}
+
 /// Target register file and calling-convention descriptor shared by x86-64, Mizu, and assembler backends.
 struct RegisterProfile {
 	const(uint)[] generalRegs; /// Allocatable general-purpose physical register ids in preference order.
@@ -105,6 +111,7 @@ struct RegisterProfile {
 	const(uint)[] generalScratchRegs; /// Reserved general-purpose scratch registers for spill materialization.
 	const(uint)[] floatScratchRegs; /// Reserved floating-point scratch registers for spill materialization.
 	const(uint)[] vectorScratchRegs; /// Reserved SIMD vector scratch registers for spill materialization.
+	const(RegisterAlias)[] aliases; /// Hardware register alias pairs whose physical storage overlaps (`REG-Phys`).
 	ulong[maskWordCount] calleeSavedMask; /// 320-bit mask of physical register ids preserved across calls.
 	size_t targetIndex = 0; /// Per-target component index passed to `setPerTarget`.
 	uint generalReturnReg = 0; /// ABI general-purpose return register id.
@@ -130,6 +137,7 @@ struct OwnedRegisterProfile {
 	fp.dynarray.DynamicArray!uint generalScratchRegs; /// Owned reserved general scratch registers.
 	fp.dynarray.DynamicArray!uint floatScratchRegs; /// Owned reserved float scratch registers.
 	fp.dynarray.DynamicArray!uint vectorScratchRegs; /// Owned reserved SIMD vector scratch registers.
+	fp.dynarray.DynamicArray!RegisterAlias aliases; /// Owned hardware register alias pairs.
 	ulong[maskWordCount] calleeSavedMask; /// 320-bit mask of callee-saved physical registers.
 	size_t targetIndex = 0; /// Per-target component index.
 	uint generalReturnReg = 0; /// ABI general-purpose return register id.
@@ -175,15 +183,9 @@ struct AllocationResult {
 	uint spillBytes = 0; /// Total byte size reserved for scalar spill slots.
 	uint stackFrameBytes = 0; /// Total aligned local frame bytes (spills plus `std.stack.allocate` slots).
 	uint stackFrameAlignment = 8; /// Maximum byte alignment required by any local spill, aggregate, or stack slot.
-	uint sretSlotOffset = uint.max; /// Frame byte offset storing the incoming hidden `sret` pointer (`uint.max` when unused).
-	uint vaRegSaveOffset = uint.max; /// Frame byte offset of the variadic register/state save area (`uint.max` when unused).
-	uint vaInitGpOffset = 0; /// Initial System V AMD64 `va_list.gp_offset` (`0..48`).
-	uint vaInitFpOffset = 48; /// Initial System V AMD64 `va_list.fp_offset` (`48..176`).
-	uint vaInitOverflowBytes = 0; /// Byte offset past `[rbp + 16]` where variadic stack arguments begin.
-	uint vaCallBufOffset = uint.max; /// Frame byte offset staging Mizu variadic call arguments (`uint.max` when unused).
-	uint vaCallBufBytes = 0; /// Maximum byte size needed for staged Mizu variadic call arguments.
-	bool hasSret = false; /// True when the function returns a System V `MEMORY`-class aggregate through hidden `rdi`.
-	bool hasVaRegSave = false; /// True when the function reserves a variadic save area (`Flags.RuntimeVariadic`).
+	bool hasDynamicStack = false; /// True when the function uses `std.stack.push` or `std.stack.restore` (`MEM-Stack`).
+	bool isNaked = false; /// True when the function carries `Flags.Naked` (`B-Naked`).
+	bool isNoRedZone = false; /// True when the function or an enclosing namespace carries `Flags.NoRedZone` (`REG-Phys`).
 	bool usedProvenanceRoles = false; /// True when `LoweredFrom.role` loop metadata was available.
 
 	/// Remaps every entity id held inside `stackAllocations` and `assignments` (`E-Remap`).
@@ -245,10 +247,71 @@ bool hasMaskBit(ref const ulong[maskWordCount] mask, uint reg) {
 	return (mask[reg / 64] & (1UL << (reg % 64))) != 0;
 }
 
+/// Expands `mask` in place to include every physical register transitively aliased with any bit set in `mask` (`REG-Phys`).
+///
+/// Params:
+///   profile = Register profile supplying hardware alias pairs.
+///   mask = Register bitmask expanded in place.
+///
+/// Examples:
+/// ---
+/// static immutable RegisterAlias[1] pairs = [RegisterAlias(16, 48)];
+/// RegisterProfile profile;
+/// profile.aliases = pairs[];
+/// ulong[maskWordCount] mask = 0;
+/// mask[0] = 1UL << 16;
+/// expandAliasMask(profile, mask);
+/// assert(hasMaskBit(mask, 48));
+/// ---
+void expandAliasMask(ref const RegisterProfile profile, ref ulong[maskWordCount] mask) {
+	if (profile.aliases.length == 0) return;
+	bool changed = true;
+	size_t pass = 0;
+	immutable limit = profile.aliases.length + 1;
+	while (changed && pass < limit) {
+		changed = false;
+		++pass;
+		foreach (pair; profile.aliases) {
+			immutable hasFirst = hasMaskBit(mask, pair.first);
+			immutable hasSecond = hasMaskBit(mask, pair.second);
+			if (hasFirst == hasSecond) continue;
+			pushMaskBit(mask, pair.first);
+			pushMaskBit(mask, pair.second);
+			changed = true;
+		}
+	}
+}
+
+/// Reports whether physical registers `first` and `second` are identical or transitively aliased in `profile` (`REG-Phys`).
+///
+/// Params:
+///   profile = Register profile supplying hardware alias pairs.
+///   first = First physical register id.
+///   second = Second physical register id.
+///
+/// Returns: `true` if `first` and `second` overlap physically.
+///
+/// Examples:
+/// ---
+/// static immutable RegisterAlias[2] pairs = [RegisterAlias(0, 32), RegisterAlias(32, 64)];
+/// RegisterProfile profile;
+/// profile.aliases = pairs[];
+/// assert(registersAlias(profile, 0, 64));
+/// assert(!registersAlias(profile, 0, 1));
+/// ---
+bool registersAlias(ref const RegisterProfile profile, uint first, uint second) {
+	if (first == second) return true;
+	if (profile.aliases.length == 0 || first >= maxPhysicalRegs || second >= maxPhysicalRegs) return false;
+	ulong[maskWordCount] mask = 0;
+	pushMaskBit(mask, first);
+	expandAliasMask(profile, mask);
+	return hasMaskBit(mask, second);
+}
+
 /// Builds the register profile for native x86-64 under `abi` (GPRs `0..15`, XMMs `16..31`; `RAX`, `R10`, `R11`, `RSP`, `RBP`, `XMM14`, `XMM15` reserved as encoder scratch/frame).
 ///
 /// Params:
-///   abi = Calling convention (`X64Abi.systemV` or `X64Abi.win64`).
+///   abi = Calling convention (`X64Abi.systemV` or `X64Abi.preserveXmm`).
 ///   targetIndex = Per-target component index (default `0`).
 ///
 /// Returns: Configured `RegisterProfile`.
@@ -256,18 +319,18 @@ bool hasMaskBit(ref const ulong[maskWordCount] mask, uint reg) {
 /// Examples:
 /// ---
 /// const sysv = x64RegisterProfile(X64Abi.systemV);
-/// const win = x64RegisterProfile(X64Abi.win64);
+/// const alt = x64RegisterProfile(X64Abi.preserveXmm);
 /// assert(sysv.generalArgRegs.length == 6);
-/// assert(win.generalArgRegs.length == 4);
+/// assert(alt.generalArgRegs.length == 4);
 /// ---
 RegisterProfile x64RegisterProfile(X64Abi abi = X64Abi.systemV, size_t targetIndex = 0) {
 	static immutable uint[11] sysvGeneral = [7, 6, 2, 1, 8, 9, 3, 12, 13, 14, 15];
-	static immutable uint[11] winGeneral = [1, 2, 8, 9, 3, 6, 7, 12, 13, 14, 15];
+	static immutable uint[11] altGeneral = [1, 2, 8, 9, 3, 6, 7, 12, 13, 14, 15];
 	static immutable uint[14] xmmAlloc = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
 	static immutable uint[6] sysvGenArgs = [7, 6, 2, 1, 8, 9];
-	static immutable uint[4] winGenArgs = [1, 2, 8, 9];
+	static immutable uint[4] altGenArgs = [1, 2, 8, 9];
 	static immutable uint[8] sysvFloatArgs = [16, 17, 18, 19, 20, 21, 22, 23];
-	static immutable uint[4] winFloatArgs = [16, 17, 18, 19];
+	static immutable uint[4] altFloatArgs = [16, 17, 18, 19];
 	static immutable uint[3] x64GenScratch = [10, 11, 0];
 	static immutable uint[2] x64FloatScratch = [30, 31];
 
@@ -287,11 +350,11 @@ RegisterProfile x64RegisterProfile(X64Abi abi = X64Abi.systemV, size_t targetInd
 	profile.vectorSpillAlignment = 16;
 	profile.callsClobberCallerSaved = true;
 	profile.vectorSharesFloatBank = true;
-	if (abi == X64Abi.win64) {
-		profile.generalRegs = winGeneral[];
-		profile.generalArgRegs = winGenArgs[];
-		profile.floatArgRegs = winFloatArgs[];
-		profile.vectorArgRegs = winFloatArgs[];
+	if (abi == X64Abi.preserveXmm) {
+		profile.generalRegs = altGeneral[];
+		profile.generalArgRegs = altGenArgs[];
+		profile.floatArgRegs = altFloatArgs[];
+		profile.vectorArgRegs = altFloatArgs[];
 		profile.unifiedArgSlots = true;
 		profile.calleeSavedMask[0] = (1UL << 3) | (1UL << 6) | (1UL << 7)
 			| (1UL << 12) | (1UL << 13) | (1UL << 14) | (1UL << 15)
@@ -306,23 +369,6 @@ RegisterProfile x64RegisterProfile(X64Abi abi = X64Abi.systemV, size_t targetInd
 		profile.calleeSavedMask[0] = (1UL << 3) | (1UL << 12) | (1UL << 13) | (1UL << 14) | (1UL << 15);
 	}
 	return profile;
-}
-
-/// Builds the register profile matching the current host platform's x86-64 ABI (`H-Target`).
-///
-/// Params:
-///   targetIndex = Per-target component index (default `0`).
-///
-/// Returns: `X64Abi.win64` on Windows, `X64Abi.systemV` otherwise.
-///
-/// Examples:
-/// ---
-/// const profile = hostX64RegisterProfile();
-/// assert(profile.generalReturnReg == 0);
-/// ---
-RegisterProfile hostX64RegisterProfile(size_t targetIndex = 0) {
-	version(Windows) return x64RegisterProfile(X64Abi.win64, targetIndex);
-	else return x64RegisterProfile(X64Abi.systemV, targetIndex);
 }
 
 /// Builds the unified register profile for the portable Mizu VM backend (`a0..a15` caller-saved arguments, `t0..t15` caller-saved temporaries, `a16..a63` callee-saved; `t16..t19` reserved as backend scratch).
@@ -408,6 +454,7 @@ void free(ref OwnedRegisterProfile owned) {
 	fp.dynarray.free(owned.generalScratchRegs);
 	fp.dynarray.free(owned.floatScratchRegs);
 	fp.dynarray.free(owned.vectorScratchRegs);
+	fp.dynarray.free(owned.aliases);
 	owned = OwnedRegisterProfile.init;
 }
 
@@ -438,6 +485,7 @@ RegisterProfile profileOf(ref const OwnedRegisterProfile owned) {
 	profile.generalScratchRegs = fp.dynarray.slice(owned.generalScratchRegs);
 	profile.floatScratchRegs = fp.dynarray.slice(owned.floatScratchRegs);
 	profile.vectorScratchRegs = fp.dynarray.slice(owned.vectorScratchRegs);
+	profile.aliases = fp.dynarray.slice(owned.aliases);
 	profile.calleeSavedMask = owned.calleeSavedMask;
 	profile.targetIndex = owned.targetIndex;
 	profile.generalReturnReg = owned.generalReturnReg;
@@ -462,8 +510,9 @@ RegisterProfile profileOf(ref const OwnedRegisterProfile owned) {
 ///   spillSlotBytes = Size of one scalar spill slot in bytes (default `8`).
 ///   spillAlignment = Alignment of scalar spill slots in bytes (default `8`).
 ///   clobber = Whether calls clobber caller-saved registers (default `CallClobber.callerSaved`).
+///   aliases = Optional physical register alias pairs declared via `compiler.assembler.alias_registers` (default empty).
 ///
-/// Returns: `true` on success, `false` if a range is out of bounds or allocation is refused.
+/// Returns: `true` on success, `false` if a range or alias is out of bounds or allocation is refused.
 ///
 /// Examples:
 /// ---
@@ -487,6 +536,7 @@ bool buildRegisterProfile(
 	uint spillSlotBytes = 8,
 	uint spillAlignment = 8,
 	CallClobber clobber = CallClobber.callerSaved,
+	const(RegisterAlias)[] aliases = null,
 ) {
 	free(owned);
 	bool hasFloatBank = false;
@@ -496,6 +546,8 @@ bool buildRegisterProfile(
 		if (isFloatRangeKind(range.kind)) hasFloatBank = true;
 		if (isVectorRangeKind(range.kind)) hasVectorBank = true;
 	}
+	foreach (pair; aliases)
+		if (pair.first >= maxPhysicalRegs || pair.second >= maxPhysicalRegs) return false;
 	owned.targetIndex = targetIndex;
 	owned.spillSlotBytes = spillSlotBytes;
 	owned.spillAlignment = spillAlignment;
@@ -508,67 +560,75 @@ bool buildRegisterProfile(
 		free(owned);
 		return false;
 	}
+	foreach (pair; aliases) {
+		if (pair.first == pair.second) continue;
+		if (!fp.dynarray.pushBack(owned.aliases, pair)) {
+			free(owned);
+			return false;
+		}
+	}
 	foreach (ref range; ranges)
 		if (range.kind == RegisterRangeKind.calleeSaved || range.kind == RegisterRangeKind.floatCalleeSaved || range.kind == RegisterRangeKind.vectorCalleeSaved)
 			foreach (uint reg; range.first .. range.last + 1) pushMaskBit(owned.calleeSavedMask, reg);
 	return true;
 }
 
-/// System V AMD64 psABI §3.2.3 eightbyte parameter and return classification.
-enum SysVClass : ubyte {
-	noClass = 0, /// Unpopulated padding or empty eightbyte.
-	sse = 1, /// Floating-point or vector eightbyte passed in XMM registers.
-	integer = 2, /// Integer, pointer, or mixed eightbyte passed in GPRs.
-	memory = 3, /// Passed on the stack and returned through hidden `sret` in `rdi`.
-	x87 = 4, /// Low 8 bytes of an 80-bit x87 extended float (`long double`).
-	x87Up = 5, /// High 8 bytes (exponent + padding) of an 80-bit x87 extended float.
-}
-
-/// System V AMD64 psABI §3.2.3 return register convention for aggregate and wide scalar types.
-enum SysVReturnKind : ubyte {
-	normal = 0, /// Returned in `rax`/`rdx`/`xmm0`/`xmm1` per `eightbytes`.
-	sret = 1, /// Returned through caller-provided hidden `sret` pointer in `rdi`.
-	x87 = 2, /// Returned on top of the x87 stack (`st(0)`).
-	complexX87 = 3, /// Returned on the x87 stack: real in `st(0)`, imaginary in `st(1)`.
-}
-
-/// System V AMD64 psABI §3.2.3 aggregate and wide-scalar passing and return plan.
-struct SysVAggregatePlan {
-	SysVClass[2] eightbytes = [SysVClass.noClass, SysVClass.noClass]; /// Classification of up to two 8-byte chunks.
+/// Target-agnostic storage size and alignment of a frame-backed value type (aggregate or wide scalar).
+struct FrameLayoutInfo {
 	uint byteSize = 0; /// Storage size in bytes (`storage(T) / 8`).
-	uint alignBytes = 1; /// Alignment in bytes (`storedAlignment(T) / 8`).
-	ubyte eightbyteCount = 0; /// Number of register eightbytes (`0`, `1`, or `2`).
-	SysVReturnKind returnKind = SysVReturnKind.normal; /// Return passing convention.
-	bool isAggregate = false; /// True when the type is a struct, union, or fixed-size array.
-	bool isWideScalar = false; /// True when the type is a `> 64`-bit scalar base type (`u128`, `i128`, `f80`).
-	bool isMemory = false; /// True when passed on the stack (not in GPR/XMM argument registers).
-
-	/// Whether values of this type occupy frame-backed slots rather than single scalar registers.
-	///
-	/// Returns: `true` for aggregates and wide (`> 64`-bit) scalars.
-	@property bool isFrameBacked() const @nogc nothrow { return isAggregate || isWideScalar; }
-
-	/// Whether System V returns values of this type through a hidden `sret` pointer in `rdi`.
-	///
-	/// Returns: `true` when returned through a caller-supplied hidden `sret` pointer.
-	@property bool usesSret() const @nogc nothrow { return (isAggregate || isWideScalar) && returnKind == SysVReturnKind.sret; }
+	uint alignBytes = 1; /// Alignment in bytes (`storedAlignment(T) / 8`, at least `1`).
+	bool isFrameBacked = false; /// True when values of this type occupy frame-backed stack slots rather than single registers.
 }
 
-/// Whether `profile` describes the 64-bit System V AMD64 calling convention (`rdi..r9`, `xmm0..xmm7`, separate banks).
+/// Returns the active lowered parameter slice of `lowered`, preferring `FunctionInputs` on `lowered.root` when present so ABI-lowering passes can rewrite parameter lists in place.
 ///
 /// Params:
-///   profile = Target register profile.
+///   store = Entity store holding lowered IR.
+///   lowered = Lowered function record.
 ///
-/// Returns: `true` for System V AMD64 profiles.
+/// Returns: Slice of runtime parameter entity ids in ABI order.
+///
 /// Examples:
 /// ---
-/// const sysv = x64RegisterProfile(X64Abi.systemV);
-/// const win = x64RegisterProfile(X64Abi.win64);
-/// assert(isSysV64Profile(sysv));
-/// assert(!isSysV64Profile(win));
+/// static import doir.core.lowering;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.lowering.LoweredFunction empty;
+/// assert(loweredParametersOf(store, empty).length == 0);
 /// ---
-bool isSysV64Profile(ref const RegisterProfile profile) {
-	return !profile.unifiedArgSlots && profile.generalArgRegs.length == 6 && profile.spillSlotBytes == 8;
+const(ecrs.registry.EntityId)[] loweredParametersOf(ref const ecrs.context.Context store, ref const doir.core.lowering.LoweredFunction lowered) {
+	if (lowered.root != ecrs.registry.invalidEntity && !ecrs.context.hasComponent!(doir.core.components.ast.Call)(store, lowered.root)) {
+		if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(store, lowered.root))
+			return fp.dynarray.slice(inputs.related);
+	}
+	return fp.dynarray.slice(lowered.parameters);
+}
+
+/// Returns the active lowered return type entity of `lowered`, preferring `FunctionReturn` on `lowered.root` when present.
+///
+/// Params:
+///   store = Entity store holding lowered IR.
+///   lowered = Lowered function record.
+///
+/// Returns: Active return type entity, or `invalidEntity` if none.
+///
+/// Examples:
+/// ---
+/// static import doir.core.lowering;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.lowering.LoweredFunction empty;
+/// assert(loweredReturnTypeOf(store, empty) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId loweredReturnTypeOf(ref const ecrs.context.Context store, ref const doir.core.lowering.LoweredFunction lowered) {
+	if (lowered.root != ecrs.registry.invalidEntity) {
+		if (const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(store, lowered.root))
+			return returned.type;
+	}
+	return lowered.returnType;
 }
 
 /// Whether `typeEntity` is a memory-backed aggregate value type (struct, union, or fixed-size array).
@@ -595,7 +655,7 @@ bool isAggregateValueType(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	if (resolved == ecrs.registry.invalidEntity) return false;
 	const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(*evaluation.store, resolved);
 	if (attrId !is null && attrId.value >= doir.core.components.types.CoreAttributeId.location
-		&& attrId.value <= doir.core.components.types.CoreAttributeId.unwindLsda)
+		&& attrId.value <= doir.core.components.types.CoreAttributeId.mangler)
 		return false;
 	if (doir.core.types.isErrorType(*evaluation.store, resolved)) return false;
 	if (resolved == doir.core.resolution.builtinNamed(evaluation, "void")
@@ -695,123 +755,14 @@ ecrs.registry.EntityId functionReturnTypeOf(ref doir.core.evaluation.Evaluation 
 	return returned is null ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, returned.type);
 }
 
-private SysVClass mergeSysVClass(SysVClass first, SysVClass second) {
-	if (first == second) return first;
-	if (first == SysVClass.noClass) return second;
-	if (second == SysVClass.noClass) return first;
-	if (first == SysVClass.memory || second == SysVClass.memory) return SysVClass.memory;
-	if (first == SysVClass.integer || second == SysVClass.integer) return SysVClass.integer;
-	if (first == SysVClass.x87 || first == SysVClass.x87Up || second == SysVClass.x87 || second == SysVClass.x87Up)
-		return SysVClass.memory;
-	return SysVClass.sse;
-}
-
-private void mergeSysVExtendedFloat(ulong baseBitOffset, doir.core.types.Layout layout, ref SysVAggregatePlan plan) {
-	immutable alignBits = layout.alignment;
-	if ((baseBitOffset % 8) != 0 || (alignBits >= 8 && (baseBitOffset % alignBits) != 0)) {
-		plan.isMemory = true;
-		return;
-	}
-	immutable startChunk = (baseBitOffset / 8) / 8;
-	if (startChunk != 0) {
-		plan.isMemory = true;
-		return;
-	}
-	plan.eightbytes[0] = mergeSysVClass(plan.eightbytes[0], SysVClass.x87);
-	plan.eightbytes[1] = mergeSysVClass(plan.eightbytes[1], SysVClass.x87Up);
-}
-
-private bool isComplexExtendedFloatAggregate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId resolved) {
-	if ((doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end) & doir.core.components.ast.Flags.Complex) == 0)
-		return false;
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
-	scope(exit) fp.dynarray.free(fields);
-	if (!doir.core.types.fieldsOf(evaluation, resolved, fields) || fp.dynarray.size(fields) != 2)
-		return false;
-	const firstDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, fields[0]);
-	if (firstDecl is null) return false;
-	immutable elemType = doir.core.types.demandThrough(evaluation, firstDecl.type);
-	return (doir.core.types.flagsAt(evaluation, elemType, doir.core.positions.end) & doir.core.components.ast.Flags.ExtendedFloat) != 0;
-}
-
-private void mergeSysVSpan(ulong baseBitOffset, doir.core.types.Layout layout, SysVClass leafClass, ref SysVAggregatePlan plan) {
-	immutable alignBits = layout.alignment;
-	if ((baseBitOffset % 8) != 0 || (alignBits >= 8 && (baseBitOffset % alignBits) != 0)) {
-		plan.isMemory = true;
-		return;
-	}
-	immutable byteStart = baseBitOffset / 8;
-	immutable byteSpan = doir.core.types.storage(layout) / 8;
-	immutable byteEnd = byteSpan == 0 ? byteStart : byteStart + byteSpan - 1;
-	foreach (chunk; byteStart / 8 .. byteEnd / 8 + 1)
-		if (chunk < 2) plan.eightbytes[cast(size_t) chunk] = mergeSysVClass(plan.eightbytes[cast(size_t) chunk], leafClass);
-}
-
-// bounded: max aggregate nesting depth 32
-private void classifySysVFields(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity, ulong baseBitOffset, ref SysVAggregatePlan plan, size_t depth) {
-	if (plan.isMemory || depth >= 32) {
-		plan.isMemory = true;
-		return;
-	}
-	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
-	immutable layout = doir.core.types.layoutOf(evaluation, resolved, doir.core.positions.end);
-	if (layout.isNull) { plan.isMemory = true; return; }
-	if (layout.get.size == 0) return;
-	immutable shape = doir.core.types.shapeOf(*evaluation.store, resolved);
-	if (shape == doir.core.types.Shape.base) {
-		immutable flags = doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end);
-		if ((flags & doir.core.components.ast.Flags.ExtendedFloat) != 0) {
-			mergeSysVExtendedFloat(baseBitOffset, layout.get, plan);
-			return;
-		}
-		immutable leafClass = ((flags & doir.core.components.ast.Flags.Float) != 0 && layout.get.size >= 32) ? SysVClass.sse : SysVClass.integer;
-		mergeSysVSpan(baseBitOffset, layout.get, leafClass, plan);
-		return;
-	}
-	if (shape == doir.core.types.Shape.pointer) {
-		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, resolved);
-		if (pointer is null) return;
-		if (pointer.kind == doir.core.components.types.PointerKind.array) {
-			immutable elemType = doir.core.types.demandThrough(evaluation, pointer.pointee);
-			immutable elemLayout = doir.core.types.layoutOf(evaluation, elemType, doir.core.positions.end);
-			if (elemLayout.isNull) { plan.isMemory = true; return; }
-			immutable elemStride = doir.core.types.stride(elemLayout.get);
-			foreach (index; 0 .. pointer.elementCount) {
-				classifySysVFields(evaluation, elemType, baseBitOffset + index * elemStride, plan, depth + 1);
-				if (plan.isMemory) return;
-			}
-			return;
-		}
-		immutable ptrClass = pointer.kind == doir.core.components.types.PointerKind.vector ? SysVClass.sse : SysVClass.integer;
-		mergeSysVSpan(baseBitOffset, layout.get, ptrClass, plan);
-		return;
-	}
-	if (shape != doir.core.types.Shape.aggregate) return;
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
-	fp.dynarray.DynamicArray!ulong offsets;
-	scope(exit) { fp.dynarray.free(fields); fp.dynarray.free(offsets); }
-	if (!doir.core.types.fieldsOf(evaluation, resolved, fields)
-		|| !fp.dynarray.resize(offsets, fp.dynarray.size(fields))
-		|| !doir.core.types.offsetsOf(evaluation, resolved, fp.dynarray.slice(offsets), doir.core.positions.end)) {
-		plan.isMemory = true;
-		return;
-	}
-	const offsetSlice = fp.dynarray.slice(offsets);
-	foreach (i, fieldEntity; fp.dynarray.slice(fields)) {
-		const fieldType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, fieldEntity);
-		if (fieldType is null || i >= offsetSlice.length) continue;
-		classifySysVFields(evaluation, fieldType.type, baseBitOffset + offsetSlice[i], plan, depth + 1);
-		if (plan.isMemory) return;
-	}
-}
-
-/// Classifies `typeEntity` according to System V AMD64 psABI §3.2.3 (`INTEGER`, `SSE`, or `MEMORY`).
+/// Returns the target-agnostic frame layout (byte size and alignment) for frame-backed type `typeEntity`.
 ///
 /// Params:
 ///   evaluation = Core evaluation owning the entity store.
-///   typeEntity = Type entity to classify.
+///   typeEntity = Type entity to inspect.
 ///
-/// Returns: Aggregate classification plan (`isAggregate == false` for non-aggregate types).
+/// Returns: `FrameLayoutInfo` with `isFrameBacked == false` for non-frame-backed types.
+///
 /// Examples:
 /// ---
 /// static import doir.core.evaluation;
@@ -821,61 +772,43 @@ private void classifySysVFields(ref doir.core.evaluation.Evaluation evaluation, 
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = doir.core.evaluation.Evaluation(&store);
 /// scope(exit) doir.core.evaluation.free(evaluation);
-/// assert(!classifySysV(evaluation, ecrs.registry.invalidEntity).isAggregate);
+/// assert(!frameBackedLayout(evaluation, ecrs.registry.invalidEntity).isFrameBacked);
 /// ---
-SysVAggregatePlan classifySysV(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
-	SysVAggregatePlan plan;
-	immutable isAgg = isAggregateValueType(evaluation, typeEntity);
-	immutable isWide = !isAgg && isWideScalarType(evaluation, typeEntity);
-	if (!isAgg && !isWide) return plan;
+FrameLayoutInfo frameBackedLayout(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
+	FrameLayoutInfo info;
+	if (!isFrameBackedValueType(evaluation, typeEntity)) return info;
 	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
 	immutable layout = doir.core.types.layoutOf(evaluation, resolved, doir.core.positions.end);
-	if (layout.isNull) return plan;
-	plan.isAggregate = isAgg;
-	plan.isWideScalar = isWide;
-	plan.byteSize = cast(uint) (doir.core.types.storage(layout.get) / 8);
-	plan.alignBytes = cast(uint) (doir.core.types.storedAlignment(layout.get) / 8);
-	if (plan.alignBytes == 0) plan.alignBytes = 1;
-	if (plan.byteSize == 0) return plan;
-	if (isAgg && plan.byteSize == 32 && isComplexExtendedFloatAggregate(evaluation, resolved)) {
-		plan.isMemory = true;
-		plan.eightbytes = [SysVClass.memory, SysVClass.memory];
-		plan.returnKind = SysVReturnKind.complexX87;
-		return plan;
-	}
-	if (plan.byteSize > 16) {
-		plan.isMemory = true;
-		plan.eightbytes = [SysVClass.memory, SysVClass.memory];
-		plan.returnKind = SysVReturnKind.sret;
-		return plan;
-	}
-	classifySysVFields(evaluation, resolved, 0, plan, 0);
-	if (plan.isMemory || plan.eightbytes[0] == SysVClass.memory || plan.eightbytes[1] == SysVClass.memory) {
-		plan.isMemory = true;
-		plan.eightbytes = [SysVClass.memory, SysVClass.memory];
-		plan.eightbyteCount = 0;
-		plan.returnKind = SysVReturnKind.sret;
-		return plan;
-	}
-	if (plan.eightbytes[0] == SysVClass.x87 && plan.eightbytes[1] == SysVClass.x87Up) {
-		plan.isMemory = true;
-		plan.eightbyteCount = 0;
-		plan.returnKind = SysVReturnKind.x87;
-		return plan;
-	}
-	if (plan.eightbytes[0] == SysVClass.x87 || plan.eightbytes[0] == SysVClass.x87Up
-		|| plan.eightbytes[1] == SysVClass.x87 || plan.eightbytes[1] == SysVClass.x87Up) {
-		plan.isMemory = true;
-		plan.eightbytes = [SysVClass.memory, SysVClass.memory];
-		plan.eightbyteCount = 0;
-		plan.returnKind = SysVReturnKind.sret;
-		return plan;
-	}
-	plan.returnKind = SysVReturnKind.normal;
-	plan.eightbyteCount = plan.byteSize <= 8 ? 1 : 2;
-	if (plan.eightbyteCount == 2 && plan.eightbytes[1] == SysVClass.noClass) plan.eightbyteCount = 1;
-	if (plan.eightbyteCount == 1 && plan.eightbytes[0] == SysVClass.noClass) plan.eightbyteCount = 0;
-	return plan;
+	if (layout.isNull) return info;
+	info.isFrameBacked = true;
+	info.byteSize = cast(uint) (doir.core.types.storage(layout.get) / 8);
+	info.alignBytes = cast(uint) (doir.core.types.storedAlignment(layout.get) / 8);
+	if (info.alignBytes == 0) info.alignBytes = 1;
+	return info;
+}
+
+// wrapper: returns the byte size of a frame-backed value type without allocating a caller local
+/// Returns the storage size in bytes of frame-backed type `typeEntity`, or `0` if not frame-backed.
+///
+/// Params:
+///   evaluation = Core evaluation owning the entity store.
+///   typeEntity = Type entity to inspect.
+///
+/// Returns: Storage size in bytes, or `0`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(frameBackedByteSize(evaluation, ecrs.registry.invalidEntity) == 0);
+/// ---
+uint frameBackedByteSize(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
+	return frameBackedLayout(evaluation, typeEntity).byteSize;
 }
 
 /// Classifies resolved type `type` into its target register bank (`general`, `floating`, or `vector`).
@@ -1059,8 +992,8 @@ std.typecons.Nullable!(doir.core.primitives.Operation) operationOf(const(char)[]
 		Entry("divide", doir.core.primitives.Operation.divide),
 		Entry("remainder", doir.core.primitives.Operation.remainder),
 		Entry("negate", doir.core.primitives.Operation.negate),
-		Entry("max", doir.core.primitives.Operation.max),
-		Entry("min", doir.core.primitives.Operation.min),
+		Entry("maximum", doir.core.primitives.Operation.max),
+		Entry("minimum", doir.core.primitives.Operation.min),
 		Entry("is_equal", doir.core.primitives.Operation.isEqual),
 		Entry("is_not_equal", doir.core.primitives.Operation.isNotEqual),
 		Entry("is_less", doir.core.primitives.Operation.isLess),
@@ -1158,7 +1091,52 @@ doir.core.components.lowering.FrameLayout frameLayoutOf(ref const AllocationResu
 		++count;
 	}
 	layout.calleeSavedCount = count;
+	layout.hasDynamicStack = allocation.hasDynamicStack;
 	return layout;
+}
+
+/// Optional callback resolving the callee `RegisterProfile` for a lowered call `statement` (`ABI-Override`).
+/// Return `true` and populate `calleeProfile` when `statement` targets a callee whose ABI differs from the caller's profile.
+alias CalleeProfileResolver = bool function(
+	void* context,
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId statement,
+	ref RegisterProfile calleeProfile,
+) @nogc nothrow;
+
+/// Optional callback resolving fixed physical register clobbers declared by a lowered statement's machine emitter (`REG-Phys`).
+/// Return `true` after setting bits in `outMask` when `statement` clobbers fixed registers beyond normal call clobbers.
+alias StatementClobberResolver = bool function(
+	void* context,
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId statement,
+	ref ulong[maskWordCount] outMask,
+) @nogc nothrow;
+
+// wrapper: pins initial recursion depth to zero for public callers
+/// Scans machine emitter body `bodyEntity` for `compiler.assembler.clobber_registers(...)` declarations and sets every declared physical register bit in `outMask` (`REG-Phys`).
+///
+/// Params:
+///   evaluation = Core evaluation holding the entity store.
+///   bodyEntity = Machine emitter function entity whose AST body is inspected.
+///   outMask = Output register bitmask updated with any declared clobbers.
+///
+/// Returns: `true` if at least one register clobber bit was collected.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// ulong[maskWordCount] mask = 0;
+/// assert(!collectBodyClobbers(evaluation, ecrs.registry.invalidEntity, mask));
+/// ---
+bool collectBodyClobbers(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId bodyEntity, ref ulong[maskWordCount] outMask) {
+	return collectBodyClobbersDepth(evaluation, bodyEntity, outMask, 0);
 }
 
 /// Allocates virtual registers (`REG-Virt`), merges `REG-Share` equivalence classes, computes loop-extended live intervals, and writes per-target `VirtualReg`, `PhysicalReg`, `FrameLayout`, and `StackOffset` components onto `lowered`'s entities in `evaluation.store`.
@@ -1170,6 +1148,10 @@ doir.core.components.lowering.FrameLayout frameLayoutOf(ref const AllocationResu
 ///   profile = Target register file and ABI profile.
 ///   result = Output allocation summary populated on success.
 ///   writeMode = Whether to write `VirtualReg`/`PhysicalReg` directly into the store or only populate `result.assignments`.
+///   calleeProfileResolver = Optional callback resolving per-call-site callee ABI profiles for exact cross-ABI clobber masks (`ABI-Override`).
+///   calleeProfileContext = Opaque context forwarded to `calleeProfileResolver`.
+///   statementClobberResolver = Optional callback resolving fixed physical register clobbers declared on target machine emitters (`REG-Phys`).
+///   statementClobberContext = Opaque context forwarded to `statementClobberResolver`.
 ///
 /// Returns: `true` on success, `false` on error or refusal.
 ///
@@ -1187,7 +1169,17 @@ doir.core.components.lowering.FrameLayout frameLayoutOf(ref const AllocationResu
 /// const profile = x64RegisterProfile();
 /// assert(!allocate(evaluation, empty, profile, result));
 /// ---
-bool allocate(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, ref const RegisterProfile profile, ref AllocationResult result, ComponentWrite writeMode = ComponentWrite.writeStore) {
+bool allocate(
+	ref doir.core.evaluation.Evaluation evaluation,
+	ref const doir.core.lowering.LoweredFunction lowered,
+	ref const RegisterProfile profile,
+	ref AllocationResult result,
+	ComponentWrite writeMode = ComponentWrite.writeStore,
+	CalleeProfileResolver calleeProfileResolver = null,
+	void* calleeProfileContext = null,
+	StatementClobberResolver statementClobberResolver = null,
+	void* statementClobberContext = null,
+) {
 	assert(evaluation.store !is null, "evaluation must have a store");
 
 	free(result);
@@ -1200,6 +1192,10 @@ bool allocate(ref doir.core.evaluation.Evaluation evaluation, ref const doir.cor
 	state.lowered = &lowered;
 	state.profile = &profile;
 	state.result = &result;
+	state.calleeProfileResolver = calleeProfileResolver;
+	state.calleeProfileContext = calleeProfileContext;
+	state.statementClobberResolver = statementClobberResolver;
+	state.statementClobberContext = statementClobberContext;
 	scope(exit) freeAllocator(state);
 
 	if (!discoverValues(state)) return abortAllocation(result);
@@ -1215,78 +1211,6 @@ bool allocate(ref doir.core.evaluation.Evaluation evaluation, ref const doir.cor
 	if (writeMode == ComponentWrite.writeStore)
 		validateInvariants(*evaluation.store, lowered, profile, result);
 	return true;
-}
-
-/// Variadic call metadata resolved from a lowered call statement (`F-Pack`).
-struct VariadicCallInfo {
-	bool isVariadic = false; /// True when the call targets a `Flags.RuntimeVariadic` function or function pointer.
-	size_t fixedCount = 0; /// Number of fixed runtime arguments preceding the variadic tail.
-}
-
-/// Resolves whether lowered call `statement` targets a `Flags.RuntimeVariadic` callee and how many fixed arguments precede its variadic tail (`F-Pack`).
-///
-/// Params:
-///   evaluation = Core evaluation holding the store.
-///   lowered = Enclosing lowered function.
-///   statement = Lowered call statement entity.
-///
-/// Returns: Populated `VariadicCallInfo`.
-///
-/// Examples:
-/// ---
-/// static import doir.core.evaluation;
-/// static import doir.core.lowering;
-/// static import ecrs.context;
-/// auto store = ecrs.context.create();
-/// scope(exit) ecrs.context.free(store);
-/// auto evaluation = doir.core.evaluation.Evaluation(&store);
-/// scope(exit) doir.core.evaluation.free(evaluation);
-/// doir.core.lowering.LoweredFunction lowered;
-/// assert(!variadicCallInfoOf(evaluation, lowered, ecrs.context.addEntity(store)).isVariadic);
-/// ---
-VariadicCallInfo variadicCallInfoOf(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, ecrs.registry.EntityId statement) {
-	auto store = evaluation.store;
-	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
-	if (call is null) return VariadicCallInfo.init;
-	immutable callee = doir.core.types.through(*store, call.callee);
-	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, callee);
-	if (declared is null) return VariadicCallInfo.init;
-	ecrs.registry.EntityId functionType = doir.core.types.demandThrough(evaluation, declared.type);
-	if (doir.core.lowering.isIndirectCall(lowered, statement)) {
-		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, functionType);
-		if (pointer is null || pointer.kind != doir.core.components.types.PointerKind.functionPointer)
-			return VariadicCallInfo.init;
-		functionType = doir.core.types.demandThrough(evaluation, pointer.pointee);
-	}
-	if (!doir.core.types.isRuntimeVariadicFunctionType(evaluation, functionType))
-		return VariadicCallInfo.init;
-	return VariadicCallInfo(true, doir.core.types.runtimeVariadicFixedCount(evaluation, functionType));
-}
-
-/// Computes the byte stride of one variadic argument of `type` in Mizu's contiguous variadic argument buffer (`F-Pack`).
-///
-/// Params:
-///   evaluation = Core evaluation holding type layouts.
-///   type = Argument type entity.
-///
-/// Returns: Slot stride in bytes (8 for scalars, 16 for vectors, `alignUp(size, 8)` for aggregates).
-///
-/// Examples:
-/// ---
-/// static import doir.core.evaluation;
-/// static import ecrs.context;
-/// auto store = ecrs.context.create();
-/// scope(exit) ecrs.context.free(store);
-/// auto evaluation = doir.core.evaluation.Evaluation(&store);
-/// scope(exit) doir.core.evaluation.free(evaluation);
-/// assert(mizuVariadicArgBytes(evaluation, ecrs.context.addEntity(store)) == 8);
-/// ---
-uint mizuVariadicArgBytes(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
-	if (isFrameBackedValueType(evaluation, type)) {
-		immutable plan = classifySysV(evaluation, type);
-		return plan.byteSize == 0 ? 8 : cast(uint) fp.algorithms.alignUp(plan.byteSize, 8);
-	}
-	return registerClassOf(evaluation, type) == RegisterClass.vector ? 16 : 8;
 }
 
 /// Finds the frame byte offset assigned to `std.stack.allocate` statement `statement`, or `uint.max` if absent.
@@ -1331,7 +1255,7 @@ void validateInvariants(ref const ecrs.context.Context store, ref const doir.cor
 	if (lowered.root == ecrs.registry.invalidEntity) return;
 	assert(result.stackFrameBytes >= result.spillBytes, "frame size covers all spill bytes");
 	assert(result.stackFrameBytes % 16 == 0, "stack frame size is 16-byte aligned");
-	foreach (parameter; fp.dynarray.slice(lowered.parameters)) {
+	foreach (parameter; loweredParametersOf(store, lowered)) {
 		const vreg = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.VirtualReg)(store, parameter, profile.targetIndex);
 		const preg = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(store, parameter, profile.targetIndex);
 		if (vreg !is null) assert(preg !is null, "parameter with VirtualReg also has PhysicalReg");
@@ -1372,6 +1296,17 @@ private struct LoopRange {
 	uint end = 0;
 }
 
+private struct CallSiteInfo {
+	uint pos = 0;
+	ecrs.registry.EntityId statement = ecrs.registry.invalidEntity;
+}
+
+private struct ClobberSite {
+	uint pos = 0;
+	ecrs.registry.EntityId statement = ecrs.registry.invalidEntity;
+	ulong[maskWordCount] mask;
+}
+
 private struct Interval {
 	uint rootIndex = 0;
 	uint canonicalId = 0;
@@ -1383,6 +1318,7 @@ private struct Interval {
 	uint aggregateAlign = 1;
 	ecrs.registry.EntityId pinSite = ecrs.registry.invalidEntity;
 	doir.core.components.lowering.PhysicalReg assigned;
+	ulong[maskWordCount] clobberedMask;
 	RegisterClass regClass = RegisterClass.general;
 	bool crossesCall = false;
 	bool isAssigned = false;
@@ -1393,25 +1329,34 @@ private struct Allocator {
 	const(doir.core.lowering.LoweredFunction)* lowered = null;
 	const(RegisterProfile)* profile = null;
 	AllocationResult* result = null;
+	CalleeProfileResolver calleeProfileResolver = null;
+	void* calleeProfileContext = null;
+	StatementClobberResolver statementClobberResolver = null;
+	void* statementClobberContext = null;
 	fp.dynarray.DynamicArray!ValueEntry values;
 	fp.dynarray.DynamicArray!LabelPos labels;
 	fp.dynarray.DynamicArray!LoopRange loops;
-	fp.dynarray.DynamicArray!uint callPositions;
+	fp.dynarray.DynamicArray!CallSiteInfo callSites;
+	fp.dynarray.DynamicArray!ClobberSite clobberSites;
 	fp.dynarray.DynamicArray!Interval intervals;
 	fp.dynarray.DynamicArray!size_t rootToInterval;
 	fp.dynarray.DynamicArray!size_t order;
 	fp.dynarray.DynamicArray!size_t active;
+	fp.dynarray.DynamicArray!size_t pinned;
+	ulong[maskWordCount] pinnedRegMask = 0;
 }
 
 private void freeAllocator(ref Allocator state) {
 	fp.dynarray.free(state.values);
 	fp.dynarray.free(state.labels);
 	fp.dynarray.free(state.loops);
-	fp.dynarray.free(state.callPositions);
+	fp.dynarray.free(state.callSites);
+	fp.dynarray.free(state.clobberSites);
 	fp.dynarray.free(state.intervals);
 	fp.dynarray.free(state.rootToInterval);
 	fp.dynarray.free(state.order);
 	fp.dynarray.free(state.active);
+	fp.dynarray.free(state.pinned);
 }
 
 private bool abortAllocation(ref AllocationResult result) {
@@ -1576,7 +1521,7 @@ private bool intervalsOverlap(ref const Interval left, ref const Interval right)
 // --- pass 1: value discovery and virtual register assignment -----------------
 
 private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] path, const(char)[] builtin) {
-	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "jump_table" || path == "return" || path == "halt" || builtin == "return" || builtin == "assembler.share_register" || builtin == "assembler.pin_register")
+	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "jump_table" || path == "return" || path == "halt" || path == "unreachable" || path == "assume" || path == "prefetch" || path == "unwind.resume" || builtin == "return" || builtin == "assembler.share_register" || builtin == "assembler.pin_register" || builtin == "assembler.clobber_registers")
 		return false;
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, entity);
 	if (declared is null) return false;
@@ -1594,8 +1539,8 @@ private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.
 	if (doir.core.lowering.isIndirectCall(*state.lowered, statement)) return true;
 	if (path != "jump_table" && ecrs.context.hasComponent!(doir.core.components.lowering.ExtraSuccessor)(*state.evaluation.store, statement)) return true;
 	if (ecrs.context.hasComponent!(doir.core.components.types.BoundQuery)(*state.evaluation.store, callee)) return true;
-	if (path == "float.remainder" || fp.string.startsWith(path, "os.")) return true;
-	if (builtin.length != 0 && builtin != "assembler.share_register" && builtin != "assembler.pin_register") return true;
+	if (path == "float.remainder" || path == "unwind.resume" || fp.string.startsWith(path, "os.")) return true;
+	if (builtin.length != 0 && builtin != "assembler.share_register" && builtin != "assembler.pin_register" && builtin != "assembler.clobber_registers") return true;
 	if (state.lowered.isComptime && (fp.string.startsWith(path, "stack.") || path == "pointers.load" || path == "pointers.store" || path == "pointers.load_field" || path == "pointers.store_field" || path == "pointers.difference"))
 		return true;
 	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*state.evaluation.store, callee)) return true;
@@ -1606,102 +1551,62 @@ private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.
 	return path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null;
 }
 
-private void advanceSysVAggregateCounters(ref const SysVAggregatePlan plan, ref size_t genArg, ref size_t floatArg, ref size_t overflowBytes) {
-	if (plan.byteSize == 0) return;
-	size_t needGpr = 0, needXmm = 0;
-	if (!plan.isMemory && plan.eightbyteCount > 0) {
-		foreach (i; 0 .. plan.eightbyteCount) {
-			if (plan.eightbytes[i] == SysVClass.sse) ++needXmm;
-			else if (plan.eightbytes[i] == SysVClass.integer) ++needGpr;
-		}
-		if (genArg + needGpr <= 6 && floatArg + needXmm <= 8) {
-			genArg += needGpr;
-			floatArg += needXmm;
-			return;
-		}
+private bool discoverScalarParameter(ref Allocator state, ecrs.registry.EntityId parameter, ecrs.registry.EntityId paramType, ref size_t genArg, ref size_t floatArg, ref size_t vectorArg, ref size_t unifiedArg) {
+	auto evaluation = state.evaluation;
+	auto store = evaluation.store;
+	immutable regClass = registerClassOf(*evaluation, paramType);
+	uint hint = noRegisterHint;
+	if (regClass == RegisterClass.vector && !state.profile.vectorSharesFloatBank) {
+		const regs = argBankForClass(*state.profile, RegisterClass.vector);
+		if (vectorArg < regs.length) hint = regs[vectorArg];
+		++vectorArg;
+	} else if (state.profile.unifiedArgSlots) {
+		const regs = argBankForClass(*state.profile, regClass);
+		if (unifiedArg < regs.length) hint = regs[unifiedArg];
+		++unifiedArg;
+	} else if (regClass == RegisterClass.floating || regClass == RegisterClass.vector) {
+		const regs = argBankForClass(*state.profile, regClass);
+		if (floatArg < regs.length) hint = regs[floatArg];
+		++floatArg;
+	} else {
+		if (genArg < state.profile.generalArgRegs.length) hint = state.profile.generalArgRegs[genArg];
+		++genArg;
 	}
-	immutable slotAlign = plan.alignBytes > 8 ? plan.alignBytes : 8;
-	overflowBytes = cast(size_t) (fp.algorithms.alignUp(overflowBytes, slotAlign) + fp.algorithms.alignUp(plan.byteSize, 8));
+	uint pinned = noRegisterHint;
+	ecrs.registry.EntityId pinSite = ecrs.registry.invalidEntity;
+	if (state.result.isNaked) {
+		if (hint == noRegisterHint) {
+			cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, parameter), diagnose.Kind.error, "B-Naked: naked function parameter does not fit in an ABI argument register", "reduce parameters to fit in ABI registers or remove `std.functions.mark_naked`");
+			return false;
+		}
+		pinned = hint;
+		pinSite = parameter;
+	}
+	immutable index = cast(uint) fp.dynarray.size(state.values);
+	return fp.dynarray.pushBack(state.values, ValueEntry(parameter, pinSite, 0, index, hint, pinned, 0, 1, regClass)) ? true : refuse(state);
 }
 
 private bool discoverValues(ref Allocator state) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
-	size_t genArg = 0, floatArg = 0, vectorArg = 0, unifiedArg = 0, overflowBytes = 0;
-	immutable sysv64 = isSysV64Profile(*state.profile);
-	if (state.lowered.source != evaluation.program) {
-		immutable retPlan = classifySysV(*evaluation, functionReturnTypeOf(*evaluation, state.lowered.source));
-		immutable needSret = sysv64 ? retPlan.usesSret : (retPlan.isFrameBacked && retPlan.byteSize > 0);
-		if (needSret) {
-			state.result.hasSret = true;
-			state.result.sretSlotOffset = allocateSpillSlot(state, RegisterClass.general);
-			if (sysv64) genArg = 1;
-			else unifiedArg = 1;
-		}
-	}
-	foreach (parameter; fp.dynarray.slice(state.lowered.parameters)) {
+	state.result.isNaked = doir.core.lowering.hasRoutineFlag(*evaluation, state.lowered.source, doir.core.components.ast.Flags.Naked);
+	state.result.isNoRedZone = doir.core.lowering.hasRoutineFlag(*evaluation, state.lowered.source, doir.core.components.ast.Flags.NoRedZone, doir.core.lowering.FlagScope.inheritNamespaces);
+	size_t genArg = 0, floatArg = 0, vectorArg = 0, unifiedArg = 0;
+	foreach (parameter; loweredParametersOf(*store, *state.lowered)) {
 		if (!producesRuntimeValue(*evaluation, parameter, null, null)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
-		immutable aggPlan = classifySysV(*evaluation, declared.type);
-		if (aggPlan.isFrameBacked) {
-			if (aggPlan.byteSize == 0) continue;
-			if (sysv64) advanceSysVAggregateCounters(aggPlan, genArg, floatArg, overflowBytes);
-			else ++unifiedArg;
+		immutable frameInfo = frameBackedLayout(*evaluation, declared.type);
+		if (frameInfo.isFrameBacked) {
+			if (frameInfo.byteSize == 0) continue;
 			immutable aggIdx = cast(uint) fp.dynarray.size(state.values);
-			if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, ecrs.registry.invalidEntity, 0, aggIdx, noRegisterHint, noRegisterHint, aggPlan.byteSize, aggPlan.alignBytes, RegisterClass.general)))
+			if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, ecrs.registry.invalidEntity, 0, aggIdx, noRegisterHint, noRegisterHint, frameInfo.byteSize, frameInfo.alignBytes, RegisterClass.general)))
 				return refuse(state);
 			continue;
 		}
-		immutable regClass = registerClassOf(*evaluation, declared.type);
-		uint hint = noRegisterHint;
-		if (regClass == RegisterClass.vector && !state.profile.vectorSharesFloatBank) {
-			const regs = argBankForClass(*state.profile, RegisterClass.vector);
-			if (vectorArg < regs.length) hint = regs[vectorArg];
-			++vectorArg;
-		} else if (state.profile.unifiedArgSlots) {
-			const regs = argBankForClass(*state.profile, regClass);
-			if (unifiedArg < regs.length) hint = regs[unifiedArg];
-			++unifiedArg;
-		} else if (regClass == RegisterClass.floating || regClass == RegisterClass.vector) {
-			const regs = argBankForClass(*state.profile, regClass);
-			if (floatArg < regs.length) hint = regs[floatArg];
-			else if (sysv64) overflowBytes = cast(size_t) (regClass == RegisterClass.vector ? fp.algorithms.alignUp(overflowBytes, 16) + 16 : overflowBytes + 8);
-			++floatArg;
-		} else {
-			if (genArg < state.profile.generalArgRegs.length) hint = state.profile.generalArgRegs[genArg];
-			else if (sysv64) overflowBytes += 8;
-			++genArg;
-		}
-		immutable index = cast(uint) fp.dynarray.size(state.values);
-		if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, ecrs.registry.invalidEntity, 0, index, hint, noRegisterHint, 0, 1, regClass))) return refuse(state);
-	}
-	if (state.lowered.isRuntimeVariadic) {
-		state.result.hasVaRegSave = true;
-		if (sysv64) {
-			state.result.vaRegSaveOffset = allocateAggregateSlot(state, 176, 16);
-			state.result.vaInitGpOffset = cast(uint) ((genArg < 6 ? genArg : 6) * 8);
-			state.result.vaInitFpOffset = cast(uint) (48 + (floatArg < 8 ? floatArg : 8) * 16);
-			state.result.vaInitOverflowBytes = cast(uint) overflowBytes;
-		} else {
-			state.result.vaRegSaveOffset = allocateAggregateSlot(state, 16, 8);
-		}
+		if (!discoverScalarParameter(state, parameter, declared.type, genArg, floatArg, vectorArg, unifiedArg))
+			return false;
 	}
 	return discoverStatements(state);
-}
-
-private void accountMizuVariadicCall(ref Allocator state, ecrs.registry.EntityId statement) {
-	if (isSysV64Profile(*state.profile)) return;
-	immutable info = variadicCallInfoOf(*state.evaluation, *state.lowered, statement);
-	if (!info.isVariadic) return;
-	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*state.evaluation.store, statement);
-	if (inputs is null || fp.dynarray.size(inputs.related) <= info.fixedCount) return;
-	uint totalBytes = 0;
-	foreach (operand; fp.dynarray.slice(inputs.related)[info.fixedCount .. $]) {
-		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*state.evaluation.store, operand);
-		immutable opType = declared is null ? ecrs.registry.invalidEntity : declared.type;
-		totalBytes += mizuVariadicArgBytes(*state.evaluation, opType);
-	}
-	if (totalBytes > state.result.vaCallBufBytes) state.result.vaCallBufBytes = totalBytes;
 }
 
 private bool discoverStatements(ref Allocator state) {
@@ -1710,7 +1615,9 @@ private bool discoverStatements(ref Allocator state) {
 	const statements = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, state.lowered.root).related);
 	foreach (i, statement; statements) {
 		immutable pos = cast(uint) (i + 1);
-		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
+		const callComp = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+		if (callComp is null) continue;
+		immutable callee = doir.core.types.through(*store, callComp.callee);
 		char[256] buffer;
 		char[128] builtinBuf;
 		const path = doir.core.folding.stdPath(*evaluation, callee, buffer);
@@ -1719,21 +1626,27 @@ private bool discoverStatements(ref Allocator state) {
 			if (!fp.dynarray.pushBack(state.labels, LabelPos(statement, pos))) return refuse(state);
 			continue;
 		}
-		accountMizuVariadicCall(state, statement);
+		if (builtin == "assembler.clobber_registers") {
+			if (!recordClobberDirective(state, statement, pos)) return false;
+			continue;
+		}
 		if (isCallClobberingStatement(state, statement, callee, path, builtin))
-			if (!fp.dynarray.pushBack(state.callPositions, pos)) return refuse(state);
-		if (path == "stack.allocate" || path == "stack.allocate_aligned")
+			if (!fp.dynarray.pushBack(state.callSites, CallSiteInfo(pos, statement))) return refuse(state);
+		if (state.statementClobberResolver !is null) {
+			if (!recordEmitterClobberSite(state, statement, pos)) return false;
+		}
+		if (path == "stack.allocate")
 			if (!recordStackAllocation(state, statement)) return false;
+		if (path == "stack.push" || path == "stack.restore")
+			state.result.hasDynamicStack = true;
 		if (!producesRuntimeValue(*evaluation, statement, path, builtin)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
-		immutable aggPlan = classifySysV(*evaluation, declared.type);
-		if (aggPlan.isFrameBacked && aggPlan.byteSize == 0) continue;
-		immutable regClass = aggPlan.isFrameBacked ? RegisterClass.general : registerClassOf(*evaluation, declared.type);
+		immutable frameInfo = frameBackedLayout(*evaluation, declared.type);
+		if (frameInfo.isFrameBacked && frameInfo.byteSize == 0) continue;
+		immutable regClass = frameInfo.isFrameBacked ? RegisterClass.general : registerClassOf(*evaluation, declared.type);
 		immutable index = cast(uint) fp.dynarray.size(state.values);
-		if (!fp.dynarray.pushBack(state.values, ValueEntry(statement, ecrs.registry.invalidEntity, pos, index, noRegisterHint, noRegisterHint, aggPlan.isFrameBacked ? aggPlan.byteSize : 0, aggPlan.isFrameBacked ? aggPlan.alignBytes : 1, regClass))) return refuse(state);
+		if (!fp.dynarray.pushBack(state.values, ValueEntry(statement, ecrs.registry.invalidEntity, pos, index, noRegisterHint, noRegisterHint, frameInfo.isFrameBacked ? frameInfo.byteSize : 0, frameInfo.isFrameBacked ? frameInfo.alignBytes : 1, regClass))) return refuse(state);
 	}
-	if (state.result.vaCallBufBytes > 0)
-		state.result.vaCallBufOffset = allocateAggregateSlot(state, state.result.vaCallBufBytes, 8);
 	return true;
 }
 
@@ -1764,6 +1677,129 @@ private bool recordStackAllocation(ref Allocator state, ecrs.registry.EntityId s
 	return true;
 }
 
+private void markCalleeSavedMaskBits(ref Allocator state, ref const ulong[maskWordCount] mask) {
+	foreach (word; 0 .. maskWordCount)
+		state.result.usedCalleeSavedMask[word] |= (mask[word] & state.profile.calleeSavedMask[word]);
+}
+
+private void markCalleeSavedForReg(ref Allocator state, uint reg) {
+	ulong[maskWordCount] mask = 0;
+	pushMaskBit(mask, reg);
+	expandAliasMask(*state.profile, mask);
+	markCalleeSavedMaskBits(state, mask);
+}
+
+private bool recordClobberDirective(ref Allocator state, ecrs.registry.EntityId statement, uint pos) {
+	auto evaluation = state.evaluation;
+	auto store = evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	if (inputs is null || fp.dynarray.size(inputs.related) == 0) return true;
+	ClobberSite site;
+	site.pos = pos;
+	site.statement = statement;
+	foreach (operand; fp.dynarray.slice(inputs.related)) {
+		const regConstant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand);
+		if (regConstant is null || regConstant.kind != doir.core.components.semantics.ComptimeKind.integer || regConstant.bits >= maxPhysicalRegs) {
+			cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, statement), diagnose.Kind.error, "REG-Phys: `compiler.assembler.clobber_registers` target register is out of range", "pass valid physical register ids below 320");
+			return false;
+		}
+		pushMaskBit(site.mask, cast(uint) regConstant.bits);
+	}
+	expandAliasMask(*state.profile, site.mask);
+	markCalleeSavedMaskBits(state, site.mask);
+	return fp.dynarray.pushBack(state.clobberSites, site) ? true : refuse(state);
+}
+
+private bool recordEmitterClobberSite(ref Allocator state, ecrs.registry.EntityId statement, uint pos) {
+	ClobberSite site;
+	site.pos = pos;
+	site.statement = statement;
+	if (!state.statementClobberResolver(state.statementClobberContext, *state.evaluation, statement, site.mask))
+		return true;
+	expandAliasMask(*state.profile, site.mask);
+	markCalleeSavedMaskBits(state, site.mask);
+	return fp.dynarray.pushBack(state.clobberSites, site) ? true : refuse(state);
+}
+
+private bool resolveClobberRegisterArg(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId operand, ref uint outReg) {
+	const direct = doir.core.folding.valueOf(evaluation, operand);
+	if (!direct.isNull && direct.get.kind == doir.core.components.semantics.ComptimeKind.integer && direct.get.bits < maxPhysicalRegs) {
+		outReg = cast(uint) direct.get.bits;
+		return true;
+	}
+	if (const refVal = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*evaluation.store, operand)) {
+		immutable found = doir.core.resolution.lookup(evaluation, operand, refVal.name, null);
+		if (found.outcome == doir.core.resolution.Outcome.found) {
+			const resolvedValue = doir.core.folding.valueOf(evaluation, found.entity);
+			if (!resolvedValue.isNull && resolvedValue.get.kind == doir.core.components.semantics.ComptimeKind.integer && resolvedValue.get.bits < maxPhysicalRegs) {
+				outReg = cast(uint) resolvedValue.get.bits;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+private ecrs.registry.EntityId resolveCallCalleeReadOnly(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entry) {
+	if (const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, entry))
+		return doir.core.types.through(*evaluation.store, call.callee);
+	if (const lookupCall = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*evaluation.store, entry)) {
+		immutable found = doir.core.resolution.lookup(evaluation, entry, lookupCall.name, null);
+		if (found.outcome == doir.core.resolution.Outcome.found)
+			return doir.core.types.through(*evaluation.store, found.entity);
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private bool collectClobberOperands(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entry, ref ulong[maskWordCount] outMask) {
+	bool foundAny = false;
+	if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, entry)) {
+		foreach (operand; fp.dynarray.slice(inputs.related)) {
+			uint reg = 0;
+			if (resolveClobberRegisterArg(evaluation, operand, reg)) {
+				pushMaskBit(outMask, reg);
+				foundAny = true;
+			}
+		}
+		return foundAny;
+	}
+	if (const lookupInputs = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(*evaluation.store, entry)) {
+		foreach (nameId; fp.dynarray.slice(lookupInputs.names)) {
+			immutable found = doir.core.resolution.lookup(evaluation, entry, nameId, null);
+			if (found.outcome != doir.core.resolution.Outcome.found) continue;
+			const resolvedValue = doir.core.folding.valueOf(evaluation, doir.core.types.demandThrough(evaluation, found.entity));
+			if (!resolvedValue.isNull && resolvedValue.get.kind == doir.core.components.semantics.ComptimeKind.integer && resolvedValue.get.bits < maxPhysicalRegs) {
+				pushMaskBit(outMask, cast(uint) resolvedValue.get.bits);
+				foundAny = true;
+			}
+		}
+	}
+	return foundAny;
+}
+
+// bounded: `depth <= 4`
+private bool collectBodyClobbersDepth(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId blockEntity, ref ulong[maskWordCount] outMask, size_t depth) {
+	if (depth > 4 || blockEntity == ecrs.registry.invalidEntity || evaluation.store is null) return false;
+	if (!doir.core.evaluation.ensureBodyHydrated(evaluation, blockEntity)) return false;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, blockEntity);
+	if (block is null) return false;
+	bool foundAny = false;
+	immutable count = fp.dynarray.size(block.related);
+	foreach (i; 0 .. count) {
+		immutable entry = ecrs.context.getComponent!(doir.core.components.ast.Block)(*evaluation.store, blockEntity).related[i];
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entry)) {
+			if (collectBodyClobbersDepth(evaluation, entry, outMask, depth + 1)) foundAny = true;
+			continue;
+		}
+		immutable called = resolveCallCalleeReadOnly(evaluation, entry);
+		if (called == ecrs.registry.invalidEntity) continue;
+		char[128] builtinBuf;
+		if (doir.core.profile.builtinPath(evaluation, called, builtinBuf) != "assembler.clobber_registers") continue;
+		if (collectClobberOperands(evaluation, entry, outMask)) foundAny = true;
+	}
+	return foundAny;
+}
+
 
 // --- pass 2: REG-Share union-find equivalence classes ------------------------
 
@@ -1790,7 +1826,9 @@ private bool mergeShareClasses(ref Allocator state) {
 	auto store = evaluation.store;
 	const statements = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, state.lowered.root).related);
 	foreach (statement; statements) {
-		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
+		const callComp = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+		if (callComp is null) continue;
+		immutable callee = doir.core.types.through(*store, callComp.callee);
 		char[128] builtinBuf;
 		if (doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) != "assembler.share_register") continue;
 		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
@@ -1840,7 +1878,9 @@ private bool collectPins(ref Allocator state) {
 	auto store = evaluation.store;
 	const statements = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, state.lowered.root).related);
 	foreach (statement; statements) {
-		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
+		const callComp = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+		if (callComp is null) continue;
+		immutable callee = doir.core.types.through(*store, callComp.callee);
 		char[128] builtinBuf;
 		if (doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) != "assembler.pin_register") continue;
 		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
@@ -1891,7 +1931,9 @@ private bool collectLoops(ref Allocator state) {
 					if (!fp.dynarray.pushBack(state.loops, LoopRange(extraPos, pos))) return refuse(state);
 			}
 		}
-		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
+		const callComp = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+		if (callComp is null) continue;
+		immutable callee = doir.core.types.through(*store, callComp.callee);
 		char[256] buffer;
 		const path = doir.core.folding.stdPath(*evaluation, callee, buffer);
 		if (path != "jump_to" && path != "jump_to_if") continue;
@@ -1954,10 +1996,12 @@ private void extendUsesAndLoops(ref Allocator state) {
 	const statements = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, state.lowered.root).related);
 	foreach (i, statement; statements) {
 		immutable pos = cast(uint) (i + 1);
-		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
+		const callComp = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+		if (callComp is null) continue;
+		immutable callee = doir.core.types.through(*store, callComp.callee);
 		char[128] builtinBuf;
 		const builtin = doir.core.profile.builtinPath(*state.evaluation, callee, builtinBuf);
-		if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") continue;
+		if (builtin == "assembler.share_register" || builtin == "assembler.pin_register" || builtin == "assembler.clobber_registers") continue;
 		if (doir.core.lowering.isIndirectCall(*state.lowered, statement)) {
 			immutable calleeIndex = findValueIndex(state, callee);
 			if (calleeIndex != fp.pointer.notFound) {
@@ -1991,10 +2035,32 @@ private void extendUsesAndLoops(ref Allocator state) {
 			}
 		}
 	}
-	if (!state.profile.callsClobberCallerSaved) return;
-	foreach (callPos; fp.dynarray.slice(state.callPositions))
-		foreach (ref iv; fp.dynarray.slice(state.intervals))
-			if (iv.start < callPos && iv.end > callPos) iv.crossesCall = true;
+	applyCallClobberMasks(state);
+}
+
+private void applyCallClobberMasks(ref Allocator state) {
+	foreach (callSite; fp.dynarray.slice(state.callSites)) {
+		RegisterProfile resolvedCallee;
+		const(RegisterProfile)* calleeProf = state.profile;
+		if (state.calleeProfileResolver !is null
+			&& state.calleeProfileResolver(state.calleeProfileContext, *state.evaluation, callSite.statement, resolvedCallee))
+			calleeProf = &resolvedCallee;
+		if (!calleeProf.callsClobberCallerSaved) continue;
+		ulong[maskWordCount] callClobber;
+		foreach (word; 0 .. maskWordCount) callClobber[word] = ~calleeProf.calleeSavedMask[word];
+		foreach (ref iv; fp.dynarray.slice(state.intervals)) {
+			if (iv.start < callSite.pos && iv.end > callSite.pos) {
+				iv.crossesCall = true;
+				foreach (word; 0 .. maskWordCount) iv.clobberedMask[word] |= callClobber[word];
+			}
+		}
+	}
+	foreach (ref site; fp.dynarray.slice(state.clobberSites)) {
+		foreach (ref iv; fp.dynarray.slice(state.intervals)) {
+			if (iv.start < site.pos && iv.end > site.pos)
+				foreach (word; 0 .. maskWordCount) iv.clobberedMask[word] |= site.mask[word];
+		}
+	}
 }
 
 
@@ -2009,31 +2075,82 @@ private bool validatePinConflicts(ref Allocator state) {
 		if (left.pinnedReg == noRegisterHint) continue;
 		foreach (j; i + 1 .. intervals.length) {
 			const right = &intervals[j];
-			if (right.pinnedReg != left.pinnedReg || !intervalsOverlap(*left, *right)) continue;
+			if (right.pinnedReg == noRegisterHint || !registersAlias(*state.profile, left.pinnedReg, right.pinnedReg) || !intervalsOverlap(*left, *right))
+				continue;
 			immutable doir.core.diagnostics.Related[1] related = [
-				doir.core.diagnostics.Related([sourceOf(*store, left.pinSite)], "other live value pinned to the same register here"),
+				doir.core.diagnostics.Related([sourceOf(*store, left.pinSite)], "other live value pinned to the same or aliased register here"),
 			];
-			cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, right.pinSite), diagnose.Kind.error, "REG-Phys: two simultaneously live values are pinned to the same physical register", "pin overlapping values to distinct registers or shorten one live range", related[]);
+			cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, right.pinSite), diagnose.Kind.error, "REG-Phys: two simultaneously live values are pinned to the same or aliased physical register", "pin overlapping values to distinct non-aliasing registers or shorten one live range", related[]);
 			return false;
+		}
+		foreach (ref site; fp.dynarray.slice(state.clobberSites)) {
+			if (left.start < site.pos && left.end > site.pos && hasMaskBit(site.mask, left.pinnedReg)) {
+				immutable doir.core.diagnostics.Related[1] related = [
+					doir.core.diagnostics.Related([sourceOf(*store, site.statement)], "register clobbered while value is live here"),
+				];
+				cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, left.pinSite), diagnose.Kind.error, "REG-Phys: value pinned to a register clobbered while it is live", "pin to a register preserved across the clobbering operation or move the value first", related[]);
+				return false;
+			}
 		}
 	}
 	return true;
 }
 
+private void markRegInUse(ref const RegisterProfile profile, ref ushort[maxPhysicalRegs] inUse, uint reg) {
+	if (reg >= maxPhysicalRegs) return;
+	if (profile.aliases.length == 0) {
+		++inUse[reg];
+		return;
+	}
+	ulong[maskWordCount] mask = 0;
+	pushMaskBit(mask, reg);
+	expandAliasMask(profile, mask);
+	foreach (uint candidate; 0 .. maxPhysicalRegs)
+		if (hasMaskBit(mask, candidate)) ++inUse[candidate];
+}
+
+private void unmarkRegInUse(ref const RegisterProfile profile, ref ushort[maxPhysicalRegs] inUse, uint reg) {
+	if (reg >= maxPhysicalRegs) return;
+	if (profile.aliases.length == 0) {
+		assert(inUse[reg] > 0, "register usage count underflow");
+		--inUse[reg];
+		return;
+	}
+	ulong[maskWordCount] mask = 0;
+	pushMaskBit(mask, reg);
+	expandAliasMask(profile, mask);
+	foreach (uint candidate; 0 .. maxPhysicalRegs)
+		if (hasMaskBit(mask, candidate)) {
+			assert(inUse[candidate] > 0, "aliased register usage count underflow");
+			--inUse[candidate];
+		}
+}
+
 private bool overlapsPinned(ref const Allocator state, ref const Interval iv, uint reg) {
-	foreach (ref other; fp.dynarray.slice(state.intervals))
-		if (other.pinnedReg == reg && other.canonicalId != iv.canonicalId && intervalsOverlap(iv, other))
+	if (!hasMaskBit(state.pinnedRegMask, reg)) return false;
+	foreach (pinnedIndex; fp.dynarray.slice(state.pinned)) {
+		const other = &state.intervals[pinnedIndex];
+		if (registersAlias(*state.profile, other.pinnedReg, reg) && other.canonicalId != iv.canonicalId && intervalsOverlap(iv, *other))
 			return true;
+	}
 	return false;
 }
 
 private bool runLinearScan(ref Allocator state) {
 	immutable count = fp.dynarray.size(state.intervals);
 	if (!fp.dynarray.resize(state.order, count)) return refuse(state);
-	foreach (i; 0 .. count) state.order[i] = i;
+	foreach (i; 0 .. count) {
+		state.order[i] = i;
+		immutable pinnedReg = state.intervals[i].pinnedReg;
+		if (pinnedReg != noRegisterHint) {
+			pushMaskBit(state.pinnedRegMask, pinnedReg);
+			if (!fp.dynarray.pushBack(state.pinned, i)) return refuse(state);
+		}
+	}
+	expandAliasMask(*state.profile, state.pinnedRegMask);
 	sortIntervalsByStart(state);
 
-	bool[maxPhysicalRegs] inUse = false;
+	ushort[maxPhysicalRegs] inUse = 0;
 	foreach (index; fp.dynarray.slice(state.order)) {
 		auto iv = &state.intervals[index];
 		expireOldIntervals(state, iv.start, inUse);
@@ -2044,11 +2161,11 @@ private bool runLinearScan(ref Allocator state) {
 			continue;
 		}
 		if (iv.pinnedReg != noRegisterHint) {
-			assert(!inUse[iv.pinnedReg], "pinned register must be free after conflict validation and lookahead");
+			assert(inUse[iv.pinnedReg] == 0, "pinned register must be free after conflict validation and lookahead");
 			iv.assigned = doir.core.components.lowering.PhysicalReg(iv.pinnedReg, doir.core.components.lowering.PhysicalReg.Kind.register);
 			iv.isAssigned = true;
-			inUse[iv.pinnedReg] = true;
-			if (isCalleeSaved(*state.profile, iv.pinnedReg)) pushMaskBit(state.result.usedCalleeSavedMask, iv.pinnedReg);
+			markRegInUse(*state.profile, inUse, iv.pinnedReg);
+			markCalleeSavedForReg(state, iv.pinnedReg);
 			if (!insertActive(state, index)) return refuse(state);
 			continue;
 		}
@@ -2056,8 +2173,8 @@ private bool runLinearScan(ref Allocator state) {
 		if (chosen != noRegisterHint) {
 			iv.assigned = doir.core.components.lowering.PhysicalReg(chosen, doir.core.components.lowering.PhysicalReg.Kind.register);
 			iv.isAssigned = true;
-			inUse[chosen] = true;
-			if (isCalleeSaved(*state.profile, chosen)) pushMaskBit(state.result.usedCalleeSavedMask, chosen);
+			markRegInUse(*state.profile, inUse, chosen);
+			markCalleeSavedForReg(state, chosen);
 			if (!insertActive(state, index)) return refuse(state);
 			continue;
 		}
@@ -2088,13 +2205,13 @@ private bool intervalPrecedes(ref const Interval left, ref const Interval right)
 	return left.canonicalId < right.canonicalId;
 }
 
-private void expireOldIntervals(ref Allocator state, uint currentStart, ref bool[maxPhysicalRegs] inUse) {
+private void expireOldIntervals(ref Allocator state, uint currentStart, ref ushort[maxPhysicalRegs] inUse) {
 	size_t write = 0;
 	auto active = fp.dynarray.slice(state.active);
 	foreach (index; active) {
 		// Strict `<` ensures a destination never aliases a source operand dying at the same statement.
 		if (state.intervals[index].end < currentStart) {
-			inUse[state.intervals[index].assigned.value] = false;
+			unmarkRegInUse(*state.profile, inUse, state.intervals[index].assigned.value);
 			continue;
 		}
 		active[write++] = index;
@@ -2102,20 +2219,17 @@ private void expireOldIntervals(ref Allocator state, uint currentStart, ref bool
 	cast(void) fp.dynarray.resize(state.active, write);
 }
 
-private uint pickFreeRegister(ref const Allocator state, ref const Interval iv, ref const bool[maxPhysicalRegs] inUse) {
+private uint pickFreeRegister(ref const Allocator state, ref const Interval iv, ref const ushort[maxPhysicalRegs] inUse) {
 	const pool = poolForClass(*state.profile, iv.regClass);
-	if (iv.hintReg != noRegisterHint && iv.hintReg < maxPhysicalRegs && !inUse[iv.hintReg] && !overlapsPinned(state, iv, iv.hintReg)) {
-		if (!iv.crossesCall || isCalleeSaved(*state.profile, iv.hintReg))
+	if (iv.hintReg != noRegisterHint && iv.hintReg < maxPhysicalRegs && inUse[iv.hintReg] == 0 && !overlapsPinned(state, iv, iv.hintReg)) {
+		if (!hasMaskBit(iv.clobberedMask, iv.hintReg))
 			foreach (reg; pool)
 				if (reg == iv.hintReg) return reg;
 	}
-	if (!iv.crossesCall) {
-		foreach (reg; pool)
-			if (reg < maxPhysicalRegs && !inUse[reg] && !isCalleeSaved(*state.profile, reg) && !overlapsPinned(state, iv, reg)) return reg;
-	}
+	foreach (reg; pool)
+		if (reg < maxPhysicalRegs && inUse[reg] == 0 && !isCalleeSaved(*state.profile, reg) && !hasMaskBit(iv.clobberedMask, reg) && !overlapsPinned(state, iv, reg)) return reg;
 	foreach (reg; pool) {
-		if (reg >= maxPhysicalRegs || inUse[reg] || overlapsPinned(state, iv, reg)) continue;
-		if (iv.crossesCall && !isCalleeSaved(*state.profile, reg)) continue;
+		if (reg >= maxPhysicalRegs || inUse[reg] != 0 || overlapsPinned(state, iv, reg) || hasMaskBit(iv.clobberedMask, reg)) continue;
 		return reg;
 	}
 	return noRegisterHint;
@@ -2134,7 +2248,7 @@ private bool insertActive(ref Allocator state, size_t intervalIndex) {
 	return true;
 }
 
-private bool spillInterval(ref Allocator state, size_t intervalIndex, ref bool[maxPhysicalRegs] inUse) {
+private bool spillInterval(ref Allocator state, size_t intervalIndex, ref ushort[maxPhysicalRegs] inUse) {
 	auto iv = &state.intervals[intervalIndex];
 	size_t victimPos = fp.pointer.notFound;
 	auto active = fp.dynarray.slice(state.active);
@@ -2142,7 +2256,7 @@ private bool spillInterval(ref Allocator state, size_t intervalIndex, ref bool[m
 	foreach_reverse (i, activeIndex; active) {
 		const cand = &state.intervals[activeIndex];
 		if (cand.regClass != iv.regClass || cand.pinnedReg != noRegisterHint) continue;
-		if (iv.crossesCall && !isCalleeSaved(*state.profile, cand.assigned.value)) continue;
+		if (hasMaskBit(iv.clobberedMask, cand.assigned.value)) continue;
 		if (overlapsPinned(state, *iv, cand.assigned.value)) continue;
 		if (cand.end > iv.end) {
 			victimPos = i;
@@ -2158,8 +2272,7 @@ private bool spillInterval(ref Allocator state, size_t intervalIndex, ref bool[m
 		cast(void) fp.dynarray.resize(state.active, activeCount - 1);
 		iv.assigned = doir.core.components.lowering.PhysicalReg(stolenReg, doir.core.components.lowering.PhysicalReg.Kind.register);
 		iv.isAssigned = true;
-		inUse[stolenReg] = true;
-		if (isCalleeSaved(*state.profile, stolenReg)) pushMaskBit(state.result.usedCalleeSavedMask, stolenReg);
+		markCalleeSavedForReg(state, stolenReg);
 		return insertActive(state, intervalIndex);
 	}
 	iv.assigned = doir.core.components.lowering.PhysicalReg(slotOffset, doir.core.components.lowering.PhysicalReg.Kind.spill);
@@ -2207,6 +2320,21 @@ private bool layoutStackFrame(ref Allocator state) {
 	}
 	immutable frameAlign = state.result.stackFrameAlignment > 16 ? state.result.stackFrameAlignment : 16;
 	state.result.stackFrameBytes = cast(uint) fp.algorithms.alignUp(cursor, frameAlign);
+	if (state.result.isNaked) {
+		immutable hasFrameRet = state.lowered.source != state.evaluation.program
+			&& isFrameBackedValueType(*state.evaluation, loweredReturnTypeOf(*state.evaluation.store, *state.lowered));
+		if (hasFrameRet || state.lowered.isRuntimeVariadic) {
+			cast(void) doir.core.evaluation.report(*state.evaluation, state.lowered.source, diagnose.Kind.error, "B-Naked: naked function cannot use compiler-managed frame-backed returns or variadic save areas", "remove `std.functions.mark_naked` or return a scalar/void without variadics");
+			return false;
+		}
+		bool usedCalleeSaved = false;
+		foreach (word; state.result.usedCalleeSavedMask)
+			if (word != 0) usedCalleeSaved = true;
+		if (state.result.stackFrameBytes > 0 || state.result.hasDynamicStack || fp.dynarray.size(state.result.stackAllocations) > 0 || usedCalleeSaved) {
+			cast(void) doir.core.evaluation.report(*state.evaluation, state.lowered.source, diagnose.Kind.error, "B-Naked: naked function requires a compiler-managed stack frame or callee-saved register save", "avoid local stack allocations, spills, and callee-saved register clobbers inside a `naked` function");
+			return false;
+		}
+	}
 	return true;
 }
 
@@ -2249,8 +2377,8 @@ private void validateAllocation(ref const Allocator state, ComponentWrite writeM
 		if (left.assigned.kind != doir.core.components.lowering.PhysicalReg.Kind.register) continue;
 		foreach (j; i + 1 .. intervals.length) {
 			const right = &intervals[j];
-			if (right.assigned.kind == doir.core.components.lowering.PhysicalReg.Kind.register && right.assigned.value == left.assigned.value)
-				assert(!intervalsOverlap(*left, *right), "overlapping intervals must not share a physical register");
+			if (right.assigned.kind == doir.core.components.lowering.PhysicalReg.Kind.register && registersAlias(*state.profile, left.assigned.value, right.assigned.value))
+				assert(!intervalsOverlap(*left, *right), "overlapping intervals must not share a physical or aliased register");
 		}
 	}
 	if (writeMode != ComponentWrite.writeStore) return;
@@ -2284,7 +2412,7 @@ version(unittest) {
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
 		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\tdisable_lowering_provenance : () -> void\n"
-		~ "\tassembler : namespace = {\n\t\tregister : type = comptime_base_type(%64, %64)\n\t\tpin_register : (T: type, value: T, reg: register) -> register\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
+		~ "\tassembler : namespace = {\n\t\tregister : type = comptime_base_type(%64, %64)\n\t\tpin_register : (T: type, value: T, reg: register) -> register\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t\tclobber_registers : (registers: pack) -> void\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
 		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu32 : alias = machine.u32\n\tu64 : alias = machine.u64\n\tf64 : alias = machine.f64\n\tpointer_sized : alias = machine.pointer_sized\n"
@@ -2293,11 +2421,11 @@ version(unittest) {
 		~ "\treturn : (T: deduced type, v: T) -> T\n\tblock_result : (T: deduced type, v: T) -> T\n"
 		~ "\tplace_label : () -> meta.entity\n\tjump_to : (l: meta.entity) -> void\n\tjump_to_if : (c: u1, l: meta.entity) -> void\n"
 		~ "\tif : (T: deduced type, c: u1, t: block, e: block) -> T\n\twhile : (c: block, b: block) -> void\n"
-		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: type, v: T) -> T\n"
+		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: deduced type, v: T) -> T\n"
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
 		~ "\tinteger : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t}\n"
 		~ "\tfloat : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t}\n"
-		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t\tallocate_aligned : (T: type, a: pointer_sized) -> _\n\t}\n"
+		~ "\tstack : namespace = {\n\t\tallocate : (T: type, a: pointer_sized = 0) -> _\n\t}\n"
 		~ "\tpointers : namespace = {\n\t\tload : (T: deduced type, p: T) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n\t}\n}\n";
 
 	private struct Fixture {
@@ -2405,7 +2533,7 @@ version(unittest) {
 	assert(hasMaskBit(result.usedCalleeSavedMask, 3), "callee-saved register bit tracked");
 
 	// Every parameter live across the call inside the loop must be either callee-saved or spilled.
-	foreach (parameter; fp.dynarray.slice(lowered.parameters)) {
+	foreach (parameter; loweredParametersOf(fixture.store, lowered)) {
 		const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(fixture.store, parameter, 0);
 		assert(phys !is null, "parameter has PhysicalReg");
 		if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register)
@@ -2703,157 +2831,49 @@ version(unittest) {
 	assert(pregB.kind == doir.core.components.lowering.PhysicalReg.Kind.spill || isCalleeSaved(profile, pregB.value), "live value crossing ExtraSuccessor avoids caller-saved registers");
 }
 
-@system unittest { // System V AMD64 psABI §3.2.3 aggregate classifier covers int/float/mixed/large/array/unaligned-packed layouts
+@system unittest { // Target-agnostic frameBackedLayout reports byte size and alignment for aggregates, fixed arrays, and wide scalars
 	Fixture fixture;
-	openFixture(fixture, "Int8 : type = { a : machine.i32 ; b : machine.i32 ; }\n"
-		~ "Int12 : type = { a : machine.i32 ; b : machine.i32 ; c : machine.i32 ; }\n"
-		~ "Flt16 : type = { x : machine.f64 ; y : machine.f64 ; }\n"
-		~ "MixIF : type = { k : machine.i64 ; v : machine.f64 ; }\n"
-		~ "MixFI : type = { v : machine.f64 ; k : machine.i64 ; }\n"
-		~ "MixSub : type = { a : machine.i32 ; b : machine.f32 ; c : machine.f64 ; }\n"
+	openFixture(fixture,
+		"Int12 : type = { a : machine.i32 ; b : machine.i32 ; c : machine.i32 ; }\n"
 		~ "Big24 : type = { a : machine.i64 ; b : machine.i64 ; c : machine.i64 ; }\n"
-		~ "Unaligned : type = { pad : machine.u8 ; wide : machine.u64 ; }\n"
+		~ "WideFields : type = { u : machine.u128 ; i : machine.i128 ; f : machine.f80 ; }\n"
 		~ "ArrF64 : type = compiler.pointer(machine.f64)\n");
 	scope(exit) closeFixture(fixture);
 
 	const decls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related);
-	immutable pInt8 = classifySysV(fixture.evaluation, decls[0]);
-	assert(pInt8.isAggregate, "Int8 is an aggregate");
-	assert(!pInt8.isMemory, "Int8 fits in registers");
-	assert(pInt8.byteSize == 8, "Int8 is 8 bytes");
-	assert(pInt8.eightbyteCount == 1, "Int8 uses one eightbyte");
-	assert(pInt8.eightbytes[0] == SysVClass.integer, "Int8 classifies as INTEGER");
+	immutable int12Layout = frameBackedLayout(fixture.evaluation, decls[0]);
+	assert(int12Layout.isFrameBacked, "Int12 is frame-backed");
+	assert(int12Layout.byteSize == 12, "Int12 is 12 bytes");
+	assert(int12Layout.alignBytes == 4, "Int12 is 4-byte aligned");
 
-	immutable pInt12 = classifySysV(fixture.evaluation, decls[1]);
-	assert(pInt12.byteSize == 12, "Int12 is 12 bytes");
-	assert(pInt12.eightbyteCount == 2, "Int12 uses two eightbytes");
-	assert(pInt12.eightbytes[0] == SysVClass.integer, "Int12 low eightbyte is INTEGER");
-	assert(pInt12.eightbytes[1] == SysVClass.integer, "Int12 high eightbyte is INTEGER");
+	immutable big24Layout = frameBackedLayout(fixture.evaluation, decls[1]);
+	assert(big24Layout.isFrameBacked, "Big24 is frame-backed");
+	assert(big24Layout.byteSize == 24, "Big24 is 24 bytes");
+	assert(big24Layout.alignBytes == 8, "Big24 is 8-byte aligned");
 
-	immutable pFlt16 = classifySysV(fixture.evaluation, decls[2]);
-	assert(pFlt16.eightbyteCount == 2, "Flt16 uses two eightbytes");
-	assert(pFlt16.eightbytes[0] == SysVClass.sse, "Flt16 first eightbyte is SSE");
-	assert(pFlt16.eightbytes[1] == SysVClass.sse, "Flt16 second eightbyte is SSE");
+	immutable wideFields = doir.core.types.demandThrough(fixture.evaluation, decls[2]);
+	const wideFieldDecls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, wideFields).related);
+	immutable u128Type = ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, wideFieldDecls[0]).type;
+	immutable f80Type = ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, wideFieldDecls[2]).type;
+	immutable u128Layout = frameBackedLayout(fixture.evaluation, u128Type);
+	assert(u128Layout.isFrameBacked, "u128 is frame-backed");
+	assert(u128Layout.byteSize == 16, "u128 is 16 bytes");
+	assert(u128Layout.alignBytes == 16, "u128 is 16-byte aligned");
+	assert(frameBackedByteSize(fixture.evaluation, f80Type) == 16, "f80 storage size is 16 bytes");
 
-	immutable pMixIF = classifySysV(fixture.evaluation, decls[3]);
-	assert(pMixIF.eightbytes[0] == SysVClass.integer, "MixIF first eightbyte is INTEGER");
-	assert(pMixIF.eightbytes[1] == SysVClass.sse, "MixIF second eightbyte is SSE");
-
-	immutable pMixFI = classifySysV(fixture.evaluation, decls[4]);
-	assert(pMixFI.eightbytes[0] == SysVClass.sse, "MixFI first eightbyte is SSE");
-	assert(pMixFI.eightbytes[1] == SysVClass.integer, "MixFI second eightbyte is INTEGER");
-
-	immutable pMixSub = classifySysV(fixture.evaluation, decls[5]);
-	assert(pMixSub.eightbytes[0] == SysVClass.integer, "INTEGER dominates SSE within one eightbyte");
-	assert(pMixSub.eightbytes[1] == SysVClass.sse, "MixSub second eightbyte stays SSE");
-
-	immutable pBig24 = classifySysV(fixture.evaluation, decls[6]);
-	assert(pBig24.isMemory, "24-byte struct classifies as MEMORY");
-	assert(pBig24.byteSize == 24, "Big24 reports 24 bytes");
-
-	immutable unalignedEntity = doir.core.types.demandThrough(fixture.evaluation, decls[7]);
-	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(fixture.store, unalignedEntity, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Packed)), "marks Unaligned packed");
-	immutable pUnaligned = classifySysV(fixture.evaluation, unalignedEntity);
-	assert(pUnaligned.isMemory, "packed struct with unaligned 8-byte field classifies as MEMORY");
-
-	immutable arrEntity = doir.core.types.demandThrough(fixture.evaluation, decls[8]);
+	immutable arrEntity = doir.core.types.demandThrough(fixture.evaluation, decls[3]);
 	doir.core.components.types.PointerInformation arrInfo = ecrs.context.getComponent!(doir.core.components.types.PointerInformation)(fixture.store, arrEntity);
 	arrInfo.kind = doir.core.components.types.PointerKind.array;
 	arrInfo.elementCount = 2;
 	assert(ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(fixture.store, arrEntity, arrInfo), "marks fixed f64[2] array");
 	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(fixture.store, arrEntity, doir.core.components.ast.TypeDefinition(128, 64, doir.core.components.ast.ReservedUnique.structural)), "sets array layout");
-	immutable pArr = classifySysV(fixture.evaluation, arrEntity);
-	assert(!pArr.isMemory, "16-byte f64[2] array passes in SSE registers");
-	assert(pArr.eightbyteCount == 2, "f64[2] uses two eightbytes");
-	assert(pArr.eightbytes[0] == SysVClass.sse, "f64[2] low eightbyte is SSE");
-	assert(pArr.eightbytes[1] == SysVClass.sse, "f64[2] high eightbyte is SSE");
-	assert(!classifySysV(fixture.evaluation, doir.core.resolution.builtinNamed(fixture.evaluation, "void")).isAggregate, "zero-size builtin void is not an aggregate");
+	immutable arrLayout = frameBackedLayout(fixture.evaluation, arrEntity);
+	assert(arrLayout.isFrameBacked, "fixed array is frame-backed");
+	assert(arrLayout.byteSize == 16, "f64[2] is 16 bytes");
+	assert(!frameBackedLayout(fixture.evaluation, doir.core.resolution.builtinNamed(fixture.evaluation, "void")).isFrameBacked, "void is not frame-backed");
 }
 
-@system unittest { // System V AMD64 psABI §3.2.3 wide scalar (u128, i128, f80) and x87/_Complex long double classification
-	Fixture fixture;
-	openFixture(fixture,
-		"SingleLD : type = { x : machine.f80 ; }\n"
-		~ "UnionLD : type = { a : machine.f80 ; b : machine.u128 ; }\n"
-		~ "PairLD : type = { re : machine.f80 ; im : machine.f80 ; }\n"
-		~ "ComplexLD : type = { re : machine.f80 ; im : machine.f80 ; }\n"
-		~ "ComplexF64 : type = { re : machine.f64 ; im : machine.f64 ; }\n"
-		~ "WideFields : type = { u : machine.u128 ; i : machine.i128 ; f : machine.f80 ; }\n");
-	scope(exit) closeFixture(fixture);
-
-	const decls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related);
-	immutable singleLd = doir.core.types.demandThrough(fixture.evaluation, decls[0]);
-	immutable unionLd = doir.core.types.demandThrough(fixture.evaluation, decls[1]);
-	immutable pairLd = doir.core.types.demandThrough(fixture.evaluation, decls[2]);
-	immutable complexLd = doir.core.types.demandThrough(fixture.evaluation, decls[3]);
-	immutable complexF64 = doir.core.types.demandThrough(fixture.evaluation, decls[4]);
-	immutable wideFields = doir.core.types.demandThrough(fixture.evaluation, decls[5]);
-	const wideFieldDecls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, wideFields).related);
-	immutable u128Type = ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, wideFieldDecls[0]).type;
-	immutable i128Type = ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, wideFieldDecls[1]).type;
-	immutable f80Type = ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, wideFieldDecls[2]).type;
-	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(fixture.store, unionLd, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Union)), "marks UnionLD union");
-	if (unionLd < fp.dynarray.size(fixture.evaluation.layouts))
-		fixture.evaluation.layouts[unionLd].valid = false;
-	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(fixture.store, complexLd, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Complex)), "marks ComplexLD complex");
-	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(fixture.store, complexF64, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Complex)), "marks ComplexF64 complex");
-
-	immutable pU128 = classifySysV(fixture.evaluation, u128Type);
-	assert(pU128.isWideScalar, "u128 is a wide scalar");
-	assert(pU128.isFrameBacked, "u128 is frame-backed");
-	assert(!pU128.isMemory, "u128 passes in integer registers");
-	assert(pU128.byteSize == 16, "u128 is 16 bytes");
-	assert(pU128.alignBytes == 16, "u128 is 16-byte aligned");
-	assert(pU128.eightbyteCount == 2, "u128 spans two eightbytes");
-	assert(pU128.eightbytes[0] == SysVClass.integer, "u128 low eightbyte is INTEGER");
-	assert(pU128.eightbytes[1] == SysVClass.integer, "u128 high eightbyte is INTEGER");
-	assert(pU128.returnKind == SysVReturnKind.normal, "u128 returns in rax:rdx");
-
-	immutable pI128 = classifySysV(fixture.evaluation, i128Type);
-	assert(pI128.isWideScalar, "i128 is a wide scalar");
-	assert(!pI128.isMemory, "i128 passes in registers");
-	assert(pI128.returnKind == SysVReturnKind.normal, "i128 returns in rax:rdx");
-
-	immutable pF80 = classifySysV(fixture.evaluation, f80Type);
-	assert(pF80.isWideScalar, "f80 is a wide scalar");
-	assert(pF80.isMemory, "f80 passes on stack");
-	assert(!pF80.usesSret, "f80 does not use sret");
-	assert(pF80.byteSize == 16, "f80 is 16 bytes");
-	assert(pF80.alignBytes == 16, "f80 is 16-byte aligned");
-	assert(pF80.returnKind == SysVReturnKind.x87, "f80 returns in x87 st(0)");
-
-	immutable pSingle = classifySysV(fixture.evaluation, singleLd);
-	assert(pSingle.isAggregate, "SingleLD is an aggregate");
-	assert(pSingle.isMemory, "SingleLD passes on stack");
-	assert(!pSingle.usesSret, "SingleLD does not use sret");
-	assert(pSingle.returnKind == SysVReturnKind.x87, "struct { f80 } returns in x87 st(0)");
-
-	immutable pUnion = classifySysV(fixture.evaluation, unionLd);
-	assert(pUnion.isAggregate, "UnionLD is an aggregate");
-	assert(!pUnion.isMemory, "UnionLD passes in registers");
-	assert(pUnion.eightbytes[0] == SysVClass.integer, "UnionLD low eightbyte merges to INTEGER");
-	assert(pUnion.eightbytes[1] == SysVClass.integer, "UnionLD high eightbyte merges to INTEGER");
-
-	immutable pPair = classifySysV(fixture.evaluation, pairLd);
-	assert(pPair.isAggregate, "PairLD is an aggregate");
-	assert(pPair.isMemory, "PairLD passes on stack");
-	assert(pPair.usesSret, "plain struct { f80, f80 } uses hidden sret");
-	assert(pPair.returnKind == SysVReturnKind.sret, "plain struct { f80, f80 } returnKind is sret");
-
-	immutable pComplexLd = classifySysV(fixture.evaluation, complexLd);
-	assert(pComplexLd.isAggregate, "ComplexLD is an aggregate");
-	assert(pComplexLd.isMemory, "ComplexLD passes on stack");
-	assert(!pComplexLd.usesSret, "_Complex long double does not use sret");
-	assert(pComplexLd.returnKind == SysVReturnKind.complexX87, "_Complex long double returns in st(0)/st(1)");
-
-	immutable pComplexF64 = classifySysV(fixture.evaluation, complexF64);
-	assert(pComplexF64.isAggregate, "ComplexF64 is an aggregate");
-	assert(!pComplexF64.isMemory, "ComplexF64 passes in XMM registers");
-	assert(pComplexF64.eightbytes[0] == SysVClass.sse, "ComplexF64 low eightbyte is SSE");
-	assert(pComplexF64.eightbytes[1] == SysVClass.sse, "ComplexF64 high eightbyte is SSE");
-}
-
-@system unittest { // stack.allocate_aligned aligns slot offsets and bumps stackFrameAlignment and stackFrameBytes
+@system unittest { // stack.allocate with explicit alignment aligns slot offsets and bumps stackFrameAlignment and stackFrameBytes
 	Fixture fixture;
 	openFixture(fixture,
 		"u8_ptr : type = compiler.pointer(std.u8)\n"
@@ -2861,7 +2881,7 @@ version(unittest) {
 		~ "aligned_fn : (v: std.u64) -> std.u64 = {\n"
 		~ "\tc64 : std.pointer_sized = 64\n"
 		~ "\tpad : u8_ptr = std.stack.allocate(std.u8)\n"
-		~ "\tslot : u64_ptr = std.stack.allocate_aligned(std.u64, c64)\n"
+		~ "\tslot : u64_ptr = std.stack.allocate(std.u64, c64)\n"
 		~ "\t_ : std.u64 = std.pointers.store(slot, v)\n"
 		~ "\tout : std.u64 = std.pointers.load(slot)\n"
 		~ "\t_ : _ = std.return(out)\n"
@@ -2881,4 +2901,148 @@ version(unittest) {
 	assert(result.stackFrameAlignment == 64, "frame records 64-byte required alignment");
 	assert((result.stackFrameBytes & 63) == 0, "frame size is a 64-byte multiple");
 	assert(result.stackFrameBytes >= 128, "frame size accommodates aligned slots");
+}
+
+@system unittest { // ABI-Override: per-call-site CalleeProfileResolver clobbers SysV-volatile registers (rsi/rdi/xmm6..13) inside a preserveXmm caller
+	Fixture fixture;
+	openFixture(fixture,
+		"sysv_callee : (arg: std.u64) -> machine.f64 = {\n"
+		~ "\tone : machine.f64 = 1.0\n"
+		~ "\t_ : _ = std.return(one)\n"
+		~ "}\n"
+		~ "alt_caller : (iv: std.u64, fv: machine.f64) -> machine.f64 = {\n"
+		~ "\tr1 : machine.f64 = sysv_callee(iv)\n"
+		~ "\tkeep_i : std.u64 = std.integer.add(iv, iv)\n"
+		~ "\tr2 : machine.f64 = sysv_callee(keep_i)\n"
+		~ "\ts1 : machine.f64 = std.float.add(fv, r1)\n"
+		~ "\tout : machine.f64 = std.float.add(s1, r2)\n"
+		~ "\t_ : _ = std.return(out)\n"
+		~ "}\n");
+	scope(exit) closeFixture(fixture);
+	const rootDecls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related);
+	immutable callerEntity = rootDecls[1];
+	doir.core.lowering.LoweredFunction lowered;
+	scope(exit) doir.core.lowering.free(fixture.store, lowered);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, callerEntity, null, lowered) == doir.core.lowering.Lowered.done, "lowers alt_caller");
+
+	const altProfile = x64RegisterProfile(X64Abi.preserveXmm);
+	const sysvProfile = x64RegisterProfile(X64Abi.systemV);
+	static bool resolveSysVCallee(void* rawProfile, ref doir.core.evaluation.Evaluation, ecrs.registry.EntityId, ref RegisterProfile outProfile) @trusted {
+		outProfile = *cast(const(RegisterProfile)*) rawProfile;
+		return true;
+	}
+
+	// Same-ABI preserveXmm -> preserveXmm call preserves xmm6..13 (ids 22..29), so `fv` stays in a callee-saved XMM register without spilling.
+	AllocationResult sameAbiResult;
+	scope(exit) free(sameAbiResult);
+	assert(allocate(fixture.evaluation, lowered, altProfile, sameAbiResult, ComponentWrite.collectOnly), "allocates preserveXmm -> preserveXmm");
+	immutable ivParam = lowered.parameters[0];
+	immutable fvParam = lowered.parameters[1];
+	bool foundSameFv = false;
+	foreach (ref item; fp.dynarray.slice(sameAbiResult.assignments)) {
+		if (item.entity != fvParam) continue;
+		foundSameFv = true;
+		assert(item.physicalReg.kind == doir.core.components.lowering.PhysicalReg.Kind.register, "preserveXmm -> preserveXmm keeps live float in callee-saved XMM");
+		assert(item.physicalReg.value >= 22, "preserveXmm -> preserveXmm chooses callee-saved XMM >= XMM6");
+		assert(item.physicalReg.value <= 29, "preserveXmm -> preserveXmm chooses callee-saved XMM <= XMM13");
+	}
+	assert(foundSameFv, "assigned fv parameter in preserveXmm -> preserveXmm");
+
+	// Cross-ABI preserveXmm -> SysV call clobbers rsi(6), rdi(7), and ALL XMM registers (16..31).
+	AllocationResult crossAbiResult;
+	scope(exit) free(crossAbiResult);
+	assert(allocate(fixture.evaluation, lowered, altProfile, crossAbiResult, ComponentWrite.collectOnly, &resolveSysVCallee, cast(void*) &sysvProfile), "allocates preserveXmm -> SysV");
+	bool foundCrossIv = false;
+	bool foundCrossFv = false;
+	foreach (ref item; fp.dynarray.slice(crossAbiResult.assignments)) {
+		if (item.entity == ivParam) {
+			foundCrossIv = true;
+			if (item.physicalReg.kind == doir.core.components.lowering.PhysicalReg.Kind.register) {
+				assert(item.physicalReg.value != 6, "preserveXmm -> SysV must not keep live integer in SysV-volatile rsi");
+				assert(item.physicalReg.value != 7, "preserveXmm -> SysV must not keep live integer in SysV-volatile rdi");
+				assert(isCalleeSaved(sysvProfile, item.physicalReg.value), "live integer uses a register callee-saved under SysV too");
+			}
+		}
+		if (item.entity == fvParam) {
+			foundCrossFv = true;
+			assert(item.physicalReg.kind == doir.core.components.lowering.PhysicalReg.Kind.spill, "preserveXmm -> SysV spills live float because SysV clobbers all XMM registers");
+		}
+	}
+	assert(foundCrossIv, "assigned iv parameter in preserveXmm -> SysV");
+	assert(foundCrossFv, "assigned fv parameter in preserveXmm -> SysV");
+}
+
+@system unittest { // alias_registers prevents overlapping aliased assignments and clobber_registers evicts live values and tracks callee-saved clobbers
+	Fixture fixture;
+	openFixture(fixture, "alias_ok : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+		~ "\tsum : std.u64 = std.integer.add(a, b)\n"
+		~ "\t_ : _ = std.return(sum)\n}\n"
+		~ "alias_pin_conflict : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+		~ "\tr7 : compiler.assembler.register = 7\n"
+		~ "\tr39 : compiler.assembler.register = 39\n"
+		~ "\t_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, a, r7)\n"
+		~ "\t_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, b, r39)\n"
+		~ "\tsum : std.u64 = std.integer.add(a, b)\n"
+		~ "\t_ : _ = std.return(sum)\n}\n"
+		~ "clobber_evict : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+		~ "\tr7 : compiler.assembler.register = 7\n"
+		~ "\tr3 : compiler.assembler.register = 3\n"
+		~ "\ts1 : std.u64 = std.integer.add(a, b)\n"
+		~ "\t_ : void = compiler.assembler.clobber_registers(r7, r3)\n"
+		~ "\ts2 : std.u64 = std.integer.add(s1, a)\n"
+		~ "\t_ : _ = std.return(s2)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	const root = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program);
+
+	// Register 7 aliases register 39; with pool [7, 39, 6], simultaneous a and b cannot pick both 7 and 39.
+	OwnedRegisterProfile ownedAlias;
+	scope(exit) free(ownedAlias);
+	immutable RegisterRange[3] ranges = [
+		RegisterRange(RegisterRangeKind.callerSaved, 7, 7),
+		RegisterRange(RegisterRangeKind.callerSaved, 39, 39),
+		RegisterRange(RegisterRangeKind.callerSaved, 6, 6),
+	];
+	immutable RegisterAlias[1] aliases = [RegisterAlias(7, 39)];
+	assert(buildRegisterProfile(ranges[], ownedAlias, 0, 8, 8, CallClobber.callerSaved, aliases[]), "builds aliased profile");
+	const aliasProfile = profileOf(ownedAlias);
+	assert(registersAlias(aliasProfile, 7, 39), "registersAlias detects direct alias");
+	assert(!registersAlias(aliasProfile, 7, 6), "registersAlias leaves unrelated registers distinct");
+
+	doir.core.lowering.LoweredFunction loweredAlias;
+	scope(exit) doir.core.lowering.free(fixture.store, loweredAlias);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, root.related[0], null, loweredAlias) == doir.core.lowering.Lowered.done, "lowers alias_ok");
+	AllocationResult aliasRes;
+	scope(exit) free(aliasRes);
+	assert(allocate(fixture.evaluation, loweredAlias, aliasProfile, aliasRes), "allocates alias_ok");
+	const regA = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(fixture.store, loweredAlias.parameters[0], 0);
+	const regB = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(fixture.store, loweredAlias.parameters[1], 0);
+	assert(!registersAlias(aliasProfile, regA.value, regB.value), "overlapping live parameters never receive aliased physical registers");
+
+	// Pinning overlapping values to aliased registers 7 and 39 fails with REG-Phys.
+	doir.core.lowering.LoweredFunction loweredConflict;
+	scope(exit) doir.core.lowering.free(fixture.store, loweredConflict);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, root.related[1], null, loweredConflict) == doir.core.lowering.Lowered.done, "lowers alias_pin_conflict");
+	AllocationResult conflictRes;
+	scope(exit) free(conflictRes);
+	assert(!allocate(fixture.evaluation, loweredConflict, aliasProfile, conflictRes), "rejects aliased pin conflict");
+
+	// Explicit clobber_registers(7, 3) evicts live-across values from reg 7 and reg 3 and marks callee-saved reg 3 in usedCalleeSavedMask.
+	doir.core.lowering.LoweredFunction loweredClobber;
+	scope(exit) doir.core.lowering.free(fixture.store, loweredClobber);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, root.related[2], null, loweredClobber) == doir.core.lowering.Lowered.done, "lowers clobber_evict");
+	const x64Profile = x64RegisterProfile();
+	AllocationResult clobberRes;
+	scope(exit) free(clobberRes);
+	assert(allocate(fixture.evaluation, loweredClobber, x64Profile, clobberRes), "allocates clobber_evict");
+	assert(hasMaskBit(clobberRes.usedCalleeSavedMask, 3), "clobbering callee-saved reg 3 records it in usedCalleeSavedMask");
+	const paramA = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(fixture.store, loweredClobber.parameters[0], 0);
+	assert(paramA.value != 7, "live-across parameter a avoids clobbered reg 7");
+	assert(paramA.value != 3, "live-across parameter a avoids clobbered reg 3");
+
+	// collectBodyClobbers extracts clobbered register bits directly from an AST body.
+	ulong[maskWordCount] bodyMask = 0;
+	assert(collectBodyClobbers(fixture.evaluation, root.related[2], bodyMask), "collectBodyClobbers finds clobber_registers in AST body");
+	assert(hasMaskBit(bodyMask, 7), "collectBodyClobbers records clobbered reg 7");
+	assert(hasMaskBit(bodyMask, 3), "collectBodyClobbers records clobbered reg 3");
 }

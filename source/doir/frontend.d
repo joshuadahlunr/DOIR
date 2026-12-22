@@ -483,7 +483,8 @@ bool ensureCompiled(ref FrontendEntry entry) @trusted {
 		entry.compileError = fp.string.clone(fp.string.slice(loaded.errorMessage)).get(fp.string.String.init);
 		return false;
 	}
-	if (parse.grammar.findRule(grammar, "RawString") != parse.grammar.invalidRule) {
+	immutable rawRule = parse.grammar.findRule(grammar, "RawString");
+	if (rawRule != parse.grammar.invalidRule && !exprUsesBackref(grammar, grammar.rules[rawRule].bodyExpr, 0)) {
 		immutable hook = parse.grammar.registerLexicalHook(grammar, "raw_string", &matchFrontendRawString);
 		if (hook == parse.grammar.noHook || !parse.grammar.bindRuleToHook(grammar, "RawString", hook)) {
 			entry.grammarFailed = true;
@@ -766,6 +767,27 @@ parse.vm.ParseOptions scaledParseOptions(size_t sourceLength, parse.vm.RecoveryA
 
 // --- helpers -----------------------------------------------------------------
 
+private enum size_t maxRawCheckDepth = 64;
+
+// bounded: depth is capped at `maxRawCheckDepth`
+private bool exprUsesBackref(ref const parse.grammar.Grammar grammar, parse.grammar.ExprId exprId, size_t depth) @trusted {
+	if (exprId == parse.grammar.invalidExpr || depth >= maxRawCheckDepth) return false;
+	const node = grammar.expressions[exprId];
+	if (node.kind == parse.grammar.ExprKind.capture || node.kind == parse.grammar.ExprKind.backref) return true;
+	if (node.kind == parse.grammar.ExprKind.optional || node.kind == parse.grammar.ExprKind.zeroOrMore
+		|| node.kind == parse.grammar.ExprKind.oneOrMore || node.kind == parse.grammar.ExprKind.andPredicate
+		|| node.kind == parse.grammar.ExprKind.notPredicate || node.kind == parse.grammar.ExprKind.token
+		|| node.kind == parse.grammar.ExprKind.contextScope || node.kind == parse.grammar.ExprKind.field)
+		return exprUsesBackref(grammar, node.first, depth + 1);
+	if (node.kind == parse.grammar.ExprKind.recover)
+		return exprUsesBackref(grammar, node.first, depth + 1) || exprUsesBackref(grammar, node.third, depth + 1);
+	if (node.kind == parse.grammar.ExprKind.sequence || node.kind == parse.grammar.ExprKind.choice) {
+		foreach (i; 0 .. node.second)
+			if (exprUsesBackref(grammar, grammar.children[node.first + i], depth + 1)) return true;
+	}
+	return false;
+}
+
 private parse.grammar.LexicalMatch matchFrontendRawString(const(char)[] source, size_t offset, void* userData) {
 	cast(void) userData;
 	if (offset + 6 > source.length) return parse.grammar.LexicalMatch.init;
@@ -921,7 +943,7 @@ private bool mirrorNodeSubtree(ref ecrs.context.Context store, ref doir.core.str
 		"@top\n@braces\n" ~
 		"item <- '{' ws word ws '}' ws\n" ~
 		"word <- [a-z]+\n" ~
-		"@trivia\nws <- [ \\t\\n]*\n";
+		"@skipped\nws <- [ \\t\\n]*\n";
 	assert(registerPegFrontend(registry, "mini", peg, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity), "registerPegFrontend succeeds");
 	assert(registerExtension(registry, "mini", "mini", ecrs.registry.invalidEntity), "registerExtension normalizes leading dot");
 	auto entry = findFrontendForPath(registry, "dir/sample.MINI");

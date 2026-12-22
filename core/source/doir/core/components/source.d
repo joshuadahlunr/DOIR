@@ -13,6 +13,8 @@ module doir.core.components.source;
 
 static import diagnose;
 static import doir.core.positions;
+static import doir.core.strings;
+static import ecrs.registry;
 static import fp.dynarray;
 static import fp.string;
 
@@ -39,6 +41,45 @@ struct SourceAnnotation {
 	diagnose.LineColumnRange location; /// The annotated range; its file name is interned, so it outlives the text it was parsed from.
 }
 
+/// Maximum expansion-site parent chain depth followed when resolving preprocessed provenance.
+enum size_t maxOriginChainDepth = 128;
+
+/// One macro or preprocessing expansion site recorded in the shared ECRS store for diagnostic tracebacks.
+struct ExpansionSite {
+	ecrs.registry.EntityId fileEntity = ecrs.registry.invalidEntity; /// Source file entity containing the invocation site.
+	size_t callStart = 0; /// Inclusive start byte offset of the invocation site in `fileEntity`.
+	size_t callEnd = 0; /// Exclusive end byte offset of the invocation site in `fileEntity`.
+	ecrs.registry.EntityId parentSite = ecrs.registry.invalidEntity; /// Enclosing expansion site entity, or `invalidEntity`.
+	doir.core.strings.StringId macroName = doir.core.strings.unnamed; /// Interned macro or transform name, or `unnamed`.
+}
+
+/// One half-open byte range `[expandedStart, expandedEnd)` in a preprocessed buffer mapped back to its original file and optional expansion site.
+struct OriginSpan {
+	size_t expandedStart = 0; /// Inclusive start byte offset in the preprocessed output buffer.
+	size_t expandedEnd = 0; /// Exclusive end byte offset in the preprocessed output buffer.
+	size_t sourceStart = 0; /// Inclusive start byte offset in `fileEntity`'s verbatim text.
+	size_t sourceEnd = 0; /// Exclusive end byte offset in `fileEntity`'s verbatim text.
+	ecrs.registry.EntityId fileEntity = ecrs.registry.invalidEntity; /// Source file entity holding the spelling location.
+	ecrs.registry.EntityId macroCallSite = ecrs.registry.invalidEntity; /// Parent expansion site entity, or `invalidEntity`.
+}
+
+/// Sorted non-overlapping provenance map attached to a preprocessed translation-unit entity.
+struct OriginMap {
+	fp.dynarray.DynamicArray!OriginSpan spans; /// Ordered spans sorted by ascending `expandedStart`.
+
+	/// Releases owned span storage when the component is removed.
+	///
+	/// Examples:
+	/// ---
+	/// OriginMap map;
+	/// map.finalize();
+	/// assert(map.spans.isNull);
+	/// ---
+	void finalize() @nogc nothrow {
+		fp.dynarray.free(spans);
+	}
+}
+
 
 // --- syntax errors -----------------------------------------------------------
 
@@ -53,7 +94,7 @@ struct SyntaxFix {
 }
 
 /// The most fixes one syntax error offers: one per token its hint lists.
-enum maxSyntaxFixes = 9;
+enum maxSyntaxFixes = 10;
 
 /// The fixes a syntax error offers, in the order its hint names them.
 struct SyntaxFixes {

@@ -1,0 +1,301 @@
+// Opt-in reflection-driven element lifecycle, structural equality, and content hashing (`fp.lifecycle`).
+// Uses `std.types` comptime reflection to walk struct fields and skip uninitialized padding bytes with zero runtime overhead.
+
+hash_path : std.null_terminated_string = "algorithms/hash.doir"
+_ : std.pointer_sized = std.import(hash_path)
+hash_mod : alias = fp.algorithms.hash
+
+export fp : namespace = {
+	export lifecycle : namespace = {
+		// Always-comptime index type for unrolling struct field reflection at compile time.
+		internal comptime_index : type = std.types.distinct_copy(std.pointer_sized)
+		_ : type = std.types.always_comptime(comptime_index)
+
+		internal bytes_for_bits_t : type = (bits: std.pointer_sized) -> std.pointer_sized
+		_ : type = std.types.always_comptime(bytes_for_bits_t)
+		internal bytes_for_bits : bytes_for_bits_t = {
+			seven : std.pointer_sized = 7
+			eight : std.pointer_sized = 8
+			padded : std.pointer_sized = std.integer.add(bits, seven)
+			out : std.pointer_sized = std.integer.divide(padded, eight)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` when `T` is a plain byte-copyable type (default for DOIR POD structs, arrays, and scalars).
+		is_bm_t : type = (T: type) -> std.u1
+		_ : type = std.types.always_comptime(is_bm_t)
+		export is_bit_moveable : is_bm_t = {
+			_ : _ = std.return(std.true)
+		}
+
+		// Zeroes all bytes of the value at `destination`.
+		export zero_bytes : (Tptr: deduced type, destination: Tptr) -> void = {
+			Element : type = std.types.element_type(Tptr)
+			bits : std.pointer_sized = std.types.stride_bits(Element)
+			sz_c : std.pointer_sized = bytes_for_bits(bits)
+			sz : std.pointer_sized = std.comptime_to_runtime_if_needed(sz_c)
+			z8_c : std.u8 = 0
+			z8 : std.u8 = std.comptime_to_runtime_if_needed(z8_c)
+			raw : std.byte_pointer = std.reinterpret_bits(destination)
+			_ : std.byte_pointer = std.memory.set(raw, z8, sz)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Copies one value of `T` from `source` into `destination`.
+		export copy_into : (Tptr: deduced type, destination: Tptr, source: Tptr) -> void = {
+			Element : type = std.types.element_type(Tptr)
+			bits : std.pointer_sized = std.types.stride_bits(Element)
+			sz_c : std.pointer_sized = bytes_for_bits(bits)
+			sz : std.pointer_sized = std.comptime_to_runtime_if_needed(sz_c)
+			dst_raw : std.byte_pointer = std.reinterpret_bits(destination)
+			src_raw : std.byte_pointer = std.reinterpret_bits(source)
+			_ : std.byte_pointer = std.memory.copy(dst_raw, src_raw, sz)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Moves one value of `T` from `source` into `destination` and zeroes `source`.
+		export move_into : (Tptr: deduced type, destination: Tptr, source: Tptr) -> void = {
+			_ : void = copy_into(destination, source)
+			_ : void = zero_bytes(source)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Comptime check: `1` when `T` is a non-union, non-packed struct with byte-aligned fields.
+		is_plain_struct_t : type = (T: type) -> std.u1
+		_ : type = std.types.always_comptime(is_plain_struct_t)
+		internal is_plain_struct : is_plain_struct_t = {
+			z : std.pointer_sized = 0
+			fc : std.pointer_sized = std.types.field_count(T)
+			has_fields : std.u1 = std.integer.is_greater(fc, z)
+			is_u : std.u1 = std.types.is_union(T)
+			is_p : std.u1 = std.types.is_packed(T)
+			not_u : std.u1 = std.logical_not(is_u)
+			not_p : std.u1 = std.logical_not(is_p)
+			not_up : std.u1 = std.logical_and(not_u, not_p)
+			out : std.u1 = std.logical_and(has_fields, not_up)
+			_ : _ = std.return(out)
+		}
+
+		// Recursively compares fields `[index..field_count)` of two structs at comptime-unrolled offsets.
+		internal equal_fields : (Tptr: type, left: Tptr, right: Tptr, index: comptime_index) -> std.u1 = {
+			Element : type = std.types.element_type(Tptr)
+			idx_ps : std.pointer_sized = std.reinterpret_bits(index)
+			fc : std.pointer_sized = std.types.field_count(Element)
+			done : std.u1 = std.integer.is_greater_equal(idx_ps, fc)
+			done_b : block = {
+				t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+				_ : _ = std.block_result(t_rt)
+			}
+			step_b : block = {
+				fld : std.meta.entity = std.types.field(Element, idx_ps)
+				FT : type = std.types.field_type(Element, idx_ps)
+				Fptr : type = std.types.pointer(FT)
+				pl : Fptr = std.types.field_pointer(left, fld)
+				pr : Fptr = std.types.field_pointer(right, fld)
+				ok_f : std.u1 = equal(pl, pr)
+				one : std.pointer_sized = 1
+				nxt_ps : std.pointer_sized = std.integer.add(idx_ps, one)
+				nxt_ci : comptime_index = std.reinterpret_bits(nxt_ps)
+				rest_b : block = {
+					r : std.u1 = equal_fields(Tptr, left, right, nxt_ci)
+					_ : _ = std.block_result(r)
+				}
+				stop_b : block = {
+					f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+					_ : _ = std.block_result(f_rt)
+				}
+				res : std.u1 = std.if(ok_f, rest_b, stop_b)
+				_ : _ = std.block_result(res)
+			}
+			out : std.u1 = std.if(done, done_b, step_b)
+			_ : _ = std.return(out)
+		}
+
+		// Compares the values pointed to by `left` and `right` for structural equality, skipping struct padding bytes.
+		export equal : (Tptr: deduced type, left: Tptr, right: Tptr) -> std.u1 = {
+			Element : type = std.types.element_type(Tptr)
+			is_st : std.u1 = is_plain_struct(Element)
+			st_b : block = {
+				z_ps : std.pointer_sized = 0
+				z_ci : comptime_index = std.reinterpret_bits(z_ps)
+				r : std.u1 = equal_fields(Tptr, left, right, z_ci)
+				_ : _ = std.block_result(r)
+			}
+			non_st_b : block = {
+				is_arr : std.u1 = std.types.is_array(Element)
+				arr_b : block = {
+					ElemT : type = std.types.element_type(Element)
+					ElemPtr : type = std.types.pointer(ElemT)
+					n_c : std.pointer_sized = std.types.element_count(Element)
+					n_rt : std.pointer_sized = std.comptime_to_runtime_if_needed(n_c)
+					z_c : std.pointer_sized = 0
+					one_c : std.pointer_sized = 1
+					zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+					one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+					t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+					f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+					ps_ptr : type = std.types.pointer(std.pointer_sized)
+					u1_ptr : type = std.types.pointer(std.u1)
+					i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+					ok_cell : u1_ptr = std.stack.allocate(std.u1)
+					_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+					_ : std.u1 = std.pointers.store(ok_cell, t_rt)
+					al : ElemPtr = std.reinterpret_bits(left)
+					ar : ElemPtr = std.reinterpret_bits(right)
+					acond : block = {
+						ok : std.u1 = std.pointers.load(ok_cell)
+						idx : std.pointer_sized = std.pointers.load(i_cell)
+						in_b : std.u1 = std.integer.is_less(idx, n_rt)
+						go : std.u1 = std.logical_and(ok, in_b)
+						_ : _ = std.block_result(go)
+					}
+					abody : block = {
+						idx : std.pointer_sized = std.pointers.load(i_cell)
+						pl : ElemPtr = std.pointers.element_pointer(al, idx)
+						pr : ElemPtr = std.pointers.element_pointer(ar, idx)
+						eq_e : std.u1 = equal(pl, pr)
+						keep_b : block = { _ : _ = std.block_result(std.nothing) }
+						fail_b : block = {
+							_ : std.u1 = std.pointers.store(ok_cell, f_rt)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(eq_e, keep_b, fail_b)
+						nxt : std.pointer_sized = std.integer.add(idx, one)
+						_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(acond, abody)
+					r : std.u1 = std.pointers.load(ok_cell)
+					_ : _ = std.block_result(r)
+				}
+				leaf_b : block = {
+					is_num_i : std.u1 = std.numbers.is_integer(Element)
+					is_num_f : std.u1 = std.numbers.is_float(Element)
+					is_p : std.u1 = std.types.is_pointer(Element)
+					is_fp : std.u1 = std.types.is_function_pointer(Element)
+					sc1 : std.u1 = std.logical_or(is_num_i, is_num_f)
+					sc2 : std.u1 = std.logical_or(is_p, is_fp)
+					is_scalar : std.u1 = std.logical_or(sc1, sc2)
+					scalar_b : block = {
+						vl : Element = std.pointers.load(left)
+						vr : Element = std.pointers.load(right)
+						eq : std.u1 = std.is_equal(vl, vr)
+						_ : _ = std.block_result(eq)
+					}
+					bytes_b : block = {
+						bits : std.pointer_sized = std.types.size_bits(Element)
+						sz_c : std.pointer_sized = bytes_for_bits(bits)
+						sz : std.pointer_sized = std.comptime_to_runtime_if_needed(sz_c)
+						zpd_c : std.pointer_difference = 0
+						zpd : std.pointer_difference = std.comptime_to_runtime_if_needed(zpd_c)
+						rl : std.byte_pointer = std.reinterpret_bits(left)
+						rr : std.byte_pointer = std.reinterpret_bits(right)
+						ord : std.pointer_difference = std.memory.compare(rl, rr, sz)
+						eq : std.u1 = std.integer.is_equal(ord, zpd)
+						_ : _ = std.block_result(eq)
+					}
+					r : std.u1 = std.if(is_scalar, scalar_b, bytes_b)
+					_ : _ = std.block_result(r)
+				}
+				r : std.u1 = std.if(is_arr, arr_b, leaf_b)
+				_ : _ = std.block_result(r)
+			}
+			out : std.u1 = std.if(is_st, st_b, non_st_b)
+			_ : _ = std.return(out)
+		}
+
+		// Recursively folds struct fields `[index..field_count)` into `running_hash`.
+		internal hash_fields : (Tptr: type, value_ptr: Tptr, running_hash: std.u64, index: comptime_index) -> std.u64 = {
+			Element : type = std.types.element_type(Tptr)
+			idx_ps : std.pointer_sized = std.reinterpret_bits(index)
+			fc : std.pointer_sized = std.types.field_count(Element)
+			done : std.u1 = std.integer.is_greater_equal(idx_ps, fc)
+			done_b : block = { _ : _ = std.block_result(running_hash) }
+			step_b : block = {
+				fld : std.meta.entity = std.types.field(Element, idx_ps)
+				FT : type = std.types.field_type(Element, idx_ps)
+				Fptr : type = std.types.pointer(FT)
+				pf : Fptr = std.types.field_pointer(value_ptr, fld)
+				h1 : std.u64 = content_hash_into(running_hash, pf)
+				one : std.pointer_sized = 1
+				nxt_ps : std.pointer_sized = std.integer.add(idx_ps, one)
+				nxt_ci : comptime_index = std.reinterpret_bits(nxt_ps)
+				h2 : std.u64 = hash_fields(Tptr, value_ptr, h1, nxt_ci)
+				_ : _ = std.block_result(h2)
+			}
+			out : std.u64 = std.if(done, done_b, step_b)
+			_ : _ = std.return(out)
+		}
+
+		// Folds the semantic content of `*value_ptr` into `running_hash`, skipping struct padding bytes.
+		export content_hash_into : (Tptr: deduced type, running_hash: std.u64, value_ptr: Tptr) -> std.u64 = {
+			Element : type = std.types.element_type(Tptr)
+			is_st : std.u1 = is_plain_struct(Element)
+			st_b : block = {
+				z_ps : std.pointer_sized = 0
+				z_ci : comptime_index = std.reinterpret_bits(z_ps)
+				r : std.u64 = hash_fields(Tptr, value_ptr, running_hash, z_ci)
+				_ : _ = std.block_result(r)
+			}
+			non_st_b : block = {
+				is_arr : std.u1 = std.types.is_array(Element)
+				arr_b : block = {
+					ElemT : type = std.types.element_type(Element)
+					ElemPtr : type = std.types.pointer(ElemT)
+					n_c : std.pointer_sized = std.types.element_count(Element)
+					n_rt : std.pointer_sized = std.comptime_to_runtime_if_needed(n_c)
+					z_c : std.pointer_sized = 0
+					one_c : std.pointer_sized = 1
+					zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+					one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+					ps_ptr : type = std.types.pointer(std.pointer_sized)
+					u64_ptr : type = std.types.pointer(std.u64)
+					i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+					h_cell : u64_ptr = std.stack.allocate(std.u64)
+					_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+					_ : std.u64 = std.pointers.store(h_cell, running_hash)
+					base : ElemPtr = std.reinterpret_bits(value_ptr)
+					acond : block = {
+						idx : std.pointer_sized = std.pointers.load(i_cell)
+						more : std.u1 = std.integer.is_less(idx, n_rt)
+						_ : _ = std.block_result(more)
+					}
+					abody : block = {
+						idx : std.pointer_sized = std.pointers.load(i_cell)
+						pe : ElemPtr = std.pointers.element_pointer(base, idx)
+						cur : std.u64 = std.pointers.load(h_cell)
+						nh : std.u64 = content_hash_into(cur, pe)
+						_ : std.u64 = std.pointers.store(h_cell, nh)
+						nxt : std.pointer_sized = std.integer.add(idx, one)
+						_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(acond, abody)
+					r : std.u64 = std.pointers.load(h_cell)
+					_ : _ = std.block_result(r)
+				}
+				leaf_b : block = {
+					bits : std.pointer_sized = std.types.size_bits(Element)
+					sz_c : std.pointer_sized = bytes_for_bits(bits)
+					sz : std.pointer_sized = std.comptime_to_runtime_if_needed(sz_c)
+					raw : std.byte_pointer = std.reinterpret_bits(value_ptr)
+					h_val : std.u64 = hash_mod.hash_short_bytes(raw, sz)
+					r : std.u64 = hash_mod.combine(running_hash, h_val)
+					_ : _ = std.block_result(r)
+				}
+				r : std.u1 = std.true
+				res : std.u64 = std.if(is_arr, arr_b, leaf_b)
+				_ : _ = std.block_result(res)
+			}
+			out : std.u64 = std.if(is_st, st_b, non_st_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the 64-bit content hash of `*value_ptr`, skipping struct padding bytes.
+		export content_hash : (Tptr: deduced type, value_ptr: Tptr) -> std.u64 = {
+			seed : std.u64 = std.comptime_to_runtime_if_needed(hash_mod.chain_start)
+			out : std.u64 = content_hash_into(seed, value_ptr)
+			_ : _ = std.return(out)
+		}
+	}
+}

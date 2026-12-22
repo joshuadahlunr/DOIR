@@ -1,0 +1,186 @@
+// backends: backends.linux_elf.doir
+// End-to-end comptime + runtime test for Slice 4B:
+// - `V-Move` CFG-aware disjoint-branch and loop-local moves
+// - `std.extract_field`, `std.insert_field`, `std.extract_element`, `std.insert_element` (SSA constructor folding, zero-copy parameter slot loads, array & vector value projection)
+
+Pair : type = {
+	x : std.u64
+	y : std.u64
+}
+f_x : std.meta.entity = std.meta.entity_of(Pair.x)
+f_y : std.meta.entity = std.meta.entity_of(Pair.y)
+
+u64_ptr : type = std.types.pointer(std.u64)
+len4 : std.pointer_sized = 4
+u64_arr4 : type = std.types.array(std.u64, len4)
+u32_vec4 : type = std.types.vector(std.u32, len4)
+
+// --- Comptime tests for extract_field, insert_field, extract_element, insert_element ---
+
+c10 : std.u64 = 10
+c20 : std.u64 = 20
+c99 : std.u64 = 99
+ct_p : Pair = Pair(c10, c20)
+ct_p2 : Pair = std.insert_field(ct_p, f_x, c99)
+ct_px : std.u64 = std.extract_field(ct_p, f_x)
+ct_p2x : std.u64 = std.extract_field(ct_p2, f_x)
+ct_p2y : std.u64 = std.extract_field(ct_p2, f_y)
+ct_ok1 : std.u1 = std.integer.is_equal(ct_px, c10)
+ct_ok2 : std.u1 = std.integer.is_equal(ct_p2x, c99)
+ct_ok3 : std.u1 = std.integer.is_equal(ct_p2y, c20)
+m_ct1 : std.null_terminated_string = "comptime extract_field / insert_field mismatch"
+_ : void = std.diagnostics.assert(ct_ok1, m_ct1)
+_ : void = std.diagnostics.assert(ct_ok2, m_ct1)
+_ : void = std.diagnostics.assert(ct_ok3, m_ct1)
+
+v_init : std.u32 = 5
+v_rep : std.u32 = 42
+idx2_c : std.pointer_sized = 2
+ct_vec : u32_vec4 = std.vector.splat(v_init)
+ct_vec2 : u32_vec4 = std.insert_element(ct_vec, idx2_c, v_rep)
+ct_v0 : std.u32 = std.extract_element(ct_vec, idx2_c)
+ct_v2 : std.u32 = std.extract_element(ct_vec2, idx2_c)
+ct_vok1 : std.u1 = std.integer.is_equal(ct_v0, v_init)
+ct_vok2 : std.u1 = std.integer.is_equal(ct_v2, v_rep)
+m_ct2 : std.null_terminated_string = "comptime vector extract_element / insert_element mismatch"
+_ : void = std.diagnostics.assert(ct_vok1, m_ct2)
+_ : void = std.diagnostics.assert(ct_vok2, m_ct2)
+
+// --- Runtime functions ---
+
+// Reads two fields from a struct parameter (exercises shared zero-copy slot cache) and returns updated Pair.
+bump_pair : (p: Pair, delta: std.u64) -> Pair = {
+	old_x : std.u64 = std.extract_field(p, f_x)
+	old_y : std.u64 = std.extract_field(p, f_y)
+	new_x : std.u64 = std.integer.add(old_x, delta)
+	p1 : Pair = std.insert_field(p, f_x, new_x)
+	new_y : std.u64 = std.integer.add(old_y, new_x)
+	p2 : Pair = std.insert_field(p1, f_y, new_y)
+	_ : _ = std.return(p2)
+}
+
+// Exercises SSA constructor folding (`extract_field(Pair(a, b), f_x)` -> `a`) + `insert_field` chain + CFG disjoint `std.move`.
+test_struct_and_move : (a: std.u64, b: std.u64, flag: std.u1) -> std.u64 = {
+	p : Pair = Pair(a, b)
+	// Direct SSA fold from constructor:
+	fx : std.u64 = std.extract_field(p, f_x)
+	fy : std.u64 = std.extract_field(p, f_y)
+	// Functional update leaves `p` unchanged:
+	c5 : std.u64 = 5
+	five : std.u64 = std.comptime_to_runtime(c5)
+	p_mod : Pair = std.insert_field(p, f_x, five)
+	mod_x : std.u64 = std.extract_field(p_mod, f_x)
+	orig_x : std.u64 = std.extract_field(p, f_x)
+	// Pass to callee that reads both fields from parameter:
+	bumped : Pair = bump_pair(p_mod, orig_x)
+	bx : std.u64 = std.extract_field(bumped, f_x)
+	by : std.u64 = std.extract_field(bumped, f_y)
+	// Disjoint-branch `std.move`:
+	then_b : block = {
+		m1 : std.u64 = std.move(bx)
+		r1 : std.u64 = std.integer.add(m1, by)
+		_ : _ = std.block_result(r1)
+	}
+	else_b : block = {
+		m2 : std.u64 = std.move(bx)
+		r2 : std.u64 = std.integer.add(m2, mod_x)
+		_ : _ = std.block_result(r2)
+	}
+	chosen : std.u64 = std.if(flag, then_b, else_b)
+	s1 : std.u64 = std.integer.add(fx, fy)
+	s2 : std.u64 = std.integer.add(s1, chosen)
+	// With a=10, b=20, flag=1: fx=10, fy=20, p_mod=(5, 20), bumped=(15, 35), chosen=50 => 80
+	_ : _ = std.return(s2)
+}
+
+// Exercises `extract_element` & `insert_element` on `array(u64, 4)` with both comptime and runtime indices.
+test_array_projection : (dyn_idx: std.pointer_sized) -> std.u64 = {
+	c0 : std.u64 = 0
+	c1 : std.u64 = 1
+	c4 : std.u64 = 4
+	c100 : std.u64 = 100
+	c77 : std.u64 = 77
+	z : std.u64 = std.comptime_to_runtime(c0)
+	one : std.u64 = std.comptime_to_runtime(c1)
+	four : std.u64 = std.comptime_to_runtime(c4)
+	base_v : std.u64 = std.comptime_to_runtime(c100)
+	rep_v : std.u64 = std.comptime_to_runtime(c77)
+	idx_cell : u64_ptr = std.stack.allocate(std.u64)
+	init_b : block = {
+		_ : std.u64 = std.pointers.store(idx_cell, z)
+		_ : _ = std.block_result(std.nothing)
+	}
+	cond_b : block = {
+		i : std.u64 = std.pointers.load(idx_cell)
+		ok : std.u1 = std.integer.is_less(i, four)
+		_ : _ = std.block_result(ok)
+	}
+	step_b : block = {
+		i : std.u64 = std.pointers.load(idx_cell)
+		ni : std.u64 = std.integer.add(i, one)
+		_ : std.u64 = std.pointers.store(idx_cell, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	body_b : block = {
+		i : std.u64 = std.pointers.load(idx_cell)
+		val : std.u64 = std.integer.add(base_v, i)
+		_ : _ = std.block_result(val)
+	}
+	arr : u64_arr4 = std.for(init_b, cond_b, step_b, body_b)
+	// Functional update at runtime index `dyn_idx = 2` -> leaves `arr[2] == 102`, sets `arr2[2] == 77`
+	arr2 : u64_arr4 = std.insert_element(arr, dyn_idx, rep_v)
+	i0_c : std.pointer_sized = 0
+	i3_c : std.pointer_sized = 3
+	a0 : std.u64 = std.extract_element(arr, i0_c)
+	orig2 : std.u64 = std.extract_element(arr, dyn_idx)
+	new2 : std.u64 = std.extract_element(arr2, dyn_idx)
+	a3 : std.u64 = std.extract_element(arr2, i3_c)
+	// Expected: 100 + 102 + 77 + 103 = 382
+	s1 : std.u64 = std.integer.add(a0, orig2)
+	s2 : std.u64 = std.integer.add(s1, new2)
+	out : std.u64 = std.integer.add(s2, a3)
+	_ : _ = std.return(out)
+}
+
+rt_a : std.u64 = std.comptime_to_runtime(c10)
+rt_b : std.u64 = std.comptime_to_runtime(c20)
+t1_c : std.u1 = 1
+rt_flag : std.u1 = std.comptime_to_runtime(t1_c)
+rt_idx : std.pointer_sized = std.comptime_to_runtime(idx2_c)
+
+r1 : std.u64 = test_struct_and_move(rt_a, rt_b, rt_flag)
+r2 : std.u64 = test_array_projection(rt_idx)
+
+e1_c : std.u64 = 80
+e2_c : std.u64 = 382
+e1 : std.u64 = std.comptime_to_runtime(e1_c)
+e2 : std.u64 = std.comptime_to_runtime(e2_c)
+ok1 : std.u1 = std.integer.is_equal(r1, e1)
+ok2 : std.u1 = std.integer.is_equal(r2, e2)
+all_ok : std.u1 = std.logical_and(ok1, ok2)
+
+ok_lit : std.byte_pointer = "move_and_project ok\n"
+ok_static : std.byte_pointer = std.static.allocate_read_only(ok_lit)
+bad_lit : std.byte_pointer = "move_and_project FAIL\n"
+bad_static : std.byte_pointer = std.static.allocate_read_only(bad_lit)
+ok_len_c : std.pointer_sized = 20
+bad_len_c : std.pointer_sized = 22
+stdout : std.pointer_difference = std.os.files.standard_output()
+pass_blk : block = {
+	msg : std.byte_pointer = std.comptime_to_runtime(ok_static)
+	len : std.pointer_sized = std.comptime_to_runtime(ok_len_c)
+	_ : std.pointer_difference = std.os.files.write(stdout, msg, len)
+	c0 : std.u8 = 0
+	code0 : std.u8 = std.comptime_to_runtime(c0)
+	_ : _ = std.block_result(code0)
+}
+fail_blk : block = {
+	msg : std.byte_pointer = std.comptime_to_runtime(bad_static)
+	len : std.pointer_sized = std.comptime_to_runtime(bad_len_c)
+	_ : std.pointer_difference = std.os.files.write(stdout, msg, len)
+	c1 : std.u8 = 1
+	code1 : std.u8 = std.comptime_to_runtime(c1)
+	_ : _ = std.block_result(code1)
+}
+exit_code : std.u8 = std.if(all_ok, pass_blk, fail_blk)
+_ : void = std.os.process.exit(exit_code)

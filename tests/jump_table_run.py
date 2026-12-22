@@ -54,186 +54,186 @@ def can_run_x32():
 
 
 DIRECT_PROGRAM_BODY = r"""
-u64_ptr : type = std.types.pointer(std.numbers.u64)
-u32_ptr : type = std.types.pointer(std.numbers.u32)
+u64_ptr : type = std.types.pointer(std.u64)
+u32_ptr : type = std.types.pointer(std.u32)
 ps_ptr : type = std.types.pointer(std.pointer_sized)
 
 // Comptime function exercising `std.jump_table` across both `--comptime-host=jit` and `--comptime-host=mizu`.
-ct_dispatch_t : type = (idx: std.pointer_sized) -> std.numbers.u64
+ct_dispatch_t : type = (idx: std.pointer_sized) -> std.u64
 _ : type = compiler.always_comptime(ct_dispatch_t)
 ct_dispatch : ct_dispatch_t = {
-	out_s : u64_ptr = std.stack.allocate(std.numbers.u64)
-	c0 : std.numbers.u64 = 0
-	_ : std.numbers.u64 = std.pointers.store(out_s, c0)
+	out_s : u64_ptr = std.stack.allocate(std.u64)
+	c0 : std.u64 = 0
+	_ : std.u64 = std.pointers.store(out_s, c0)
 	_ : void = std.jump_table(idx, l_def, l_0, l_1, l_2, l_3)
 	l_0 : std.label = std.place_label()
-	v0 : std.numbers.u64 = 11
-	_ : std.numbers.u64 = std.pointers.store(out_s, v0)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	v0 : std.u64 = 11
+	_ : std.u64 = std.pointers.store(out_s, v0)
+	_ : void = std.jump_to(l_end)
 	l_1 : std.label = std.place_label()
-	v1 : std.numbers.u64 = 22
-	_ : std.numbers.u64 = std.pointers.store(out_s, v1)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	v1 : std.u64 = 22
+	_ : std.u64 = std.pointers.store(out_s, v1)
+	_ : void = std.jump_to(l_end)
 	l_2 : std.label = std.place_label()
-	v2 : std.numbers.u64 = 33
-	_ : std.numbers.u64 = std.pointers.store(out_s, v2)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	v2 : std.u64 = 33
+	_ : std.u64 = std.pointers.store(out_s, v2)
+	_ : void = std.jump_to(l_end)
 	l_3 : std.label = std.place_label()
-	v3 : std.numbers.u64 = 44
-	_ : std.numbers.u64 = std.pointers.store(out_s, v3)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	v3 : std.u64 = 44
+	_ : std.u64 = std.pointers.store(out_s, v3)
+	_ : void = std.jump_to(l_end)
 	l_def : std.label = std.place_label()
-	vd : std.numbers.u64 = 99
-	_ : std.numbers.u64 = std.pointers.store(out_s, vd)
+	vd : std.u64 = 99
+	_ : std.u64 = std.pointers.store(out_s, vd)
 	l_end : std.label = std.place_label()
-	res : std.numbers.u64 = std.pointers.load(out_s)
+	res : std.u64 = std.pointers.load(out_s)
 	_ : _ = std.return(res)
 }
 
 ct_0 : std.pointer_sized = 0
 ct_2 : std.pointer_sized = 2
 ct_9 : std.pointer_sized = 9
-ct_r0 : std.numbers.u64 = ct_dispatch(ct_0)
-ct_r2 : std.numbers.u64 = ct_dispatch(ct_2)
-ct_r9 : std.numbers.u64 = ct_dispatch(ct_9)
-ct_s1 : std.numbers.u64 = std.integer.add(ct_r0, ct_r2)
-ct_sum : std.numbers.u64 = std.integer.add(ct_s1, ct_r9)
-ct_expected : std.numbers.u64 = 143
+ct_r0 : std.u64 = ct_dispatch(ct_0)
+ct_r2 : std.u64 = ct_dispatch(ct_2)
+ct_r9 : std.u64 = ct_dispatch(ct_9)
+ct_s1 : std.u64 = std.integer.add(ct_r0, ct_r2)
+ct_sum : std.u64 = std.integer.add(ct_s1, ct_r9)
+ct_expected : std.u64 = 143
 ct_ok : std.u1 = std.integer.is_equal(ct_sum, ct_expected)
-ct_msg : std.c_string = "comptime jump_table mismatch"
+ct_msg : std.null_terminated_string = "comptime jump_table mismatch"
 _ : std.u1 = std.diagnostics.assert(ct_ok, ct_msg)
 
 // Runtime 0-target, 1-target, 6-target, backward-edge state machine, and `std.defer` unwinding test.
-rt_six_t : type = (idx: std.pointer_sized) -> std.numbers.u32
+rt_six_t : type = (idx: std.pointer_sized) -> std.u32
 rt_six : rt_six_t = {
-	res_s : u32_ptr = std.stack.allocate(std.numbers.u32)
+	res_s : u32_ptr = std.stack.allocate(std.u32)
 	_ : void = std.jump_table(idx, l_def, l_0, l_1, l_2, l_3, l_4, l_5)
 	l_0 : std.label = std.place_label()
-	c10 : std.numbers.u32 = 10
-	r10 : std.numbers.u32 = std.comptime_to_runtime(c10)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r10)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c10 : std.u32 = 10
+	r10 : std.u32 = std.comptime_to_runtime(c10)
+	_ : std.u32 = std.pointers.store(res_s, r10)
+	_ : void = std.jump_to(l_done)
 	l_1 : std.label = std.place_label()
-	c20 : std.numbers.u32 = 20
-	r20 : std.numbers.u32 = std.comptime_to_runtime(c20)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r20)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c20 : std.u32 = 20
+	r20 : std.u32 = std.comptime_to_runtime(c20)
+	_ : std.u32 = std.pointers.store(res_s, r20)
+	_ : void = std.jump_to(l_done)
 	l_2 : std.label = std.place_label()
-	c30 : std.numbers.u32 = 30
-	r30 : std.numbers.u32 = std.comptime_to_runtime(c30)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r30)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c30 : std.u32 = 30
+	r30 : std.u32 = std.comptime_to_runtime(c30)
+	_ : std.u32 = std.pointers.store(res_s, r30)
+	_ : void = std.jump_to(l_done)
 	l_3 : std.label = std.place_label()
-	c40 : std.numbers.u32 = 40
-	r40 : std.numbers.u32 = std.comptime_to_runtime(c40)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r40)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c40 : std.u32 = 40
+	r40 : std.u32 = std.comptime_to_runtime(c40)
+	_ : std.u32 = std.pointers.store(res_s, r40)
+	_ : void = std.jump_to(l_done)
 	l_4 : std.label = std.place_label()
-	c50 : std.numbers.u32 = 50
-	r50 : std.numbers.u32 = std.comptime_to_runtime(c50)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r50)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c50 : std.u32 = 50
+	r50 : std.u32 = std.comptime_to_runtime(c50)
+	_ : std.u32 = std.pointers.store(res_s, r50)
+	_ : void = std.jump_to(l_done)
 	l_5 : std.label = std.place_label()
-	c60 : std.numbers.u32 = 60
-	r60 : std.numbers.u32 = std.comptime_to_runtime(c60)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r60)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c60 : std.u32 = 60
+	r60 : std.u32 = std.comptime_to_runtime(c60)
+	_ : std.u32 = std.pointers.store(res_s, r60)
+	_ : void = std.jump_to(l_done)
 	l_def : std.label = std.place_label()
-	c99 : std.numbers.u32 = 99
-	r99 : std.numbers.u32 = std.comptime_to_runtime(c99)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r99)
+	c99 : std.u32 = 99
+	r99 : std.u32 = std.comptime_to_runtime(c99)
+	_ : std.u32 = std.pointers.store(res_s, r99)
 	l_done : std.label = std.place_label()
-	ans : std.numbers.u32 = std.pointers.load(res_s)
+	ans : std.u32 = std.pointers.load(res_s)
 	_ : _ = std.return(ans)
 }
 
-rt_edge_t : type = (idx: std.pointer_sized) -> std.numbers.u32
+rt_edge_t : type = (idx: std.pointer_sized) -> std.u32
 rt_edge : rt_edge_t = {
-	acc_s : u32_ptr = std.stack.allocate(std.numbers.u32)
-	c0 : std.numbers.u32 = 0
-	r0 : std.numbers.u32 = std.comptime_to_runtime(c0)
-	_ : std.numbers.u32 = std.pointers.store(acc_s, r0)
+	acc_s : u32_ptr = std.stack.allocate(std.u32)
+	c0 : std.u32 = 0
+	r0 : std.u32 = std.comptime_to_runtime(c0)
+	_ : std.u32 = std.pointers.store(acc_s, r0)
 	// 0-target jump_table always routes to default.
 	_ : void = std.jump_table(idx, l_zero_def)
 	l_zero_def : std.label = std.place_label()
 	// 1-target jump_table: 0 -> +7, else -> +13.
 	_ : void = std.jump_table(idx, l_one_def, l_one_0)
 	l_one_0 : std.label = std.place_label()
-	c7 : std.numbers.u32 = 7
-	r7 : std.numbers.u32 = std.comptime_to_runtime(c7)
-	_ : std.numbers.u32 = std.pointers.store(acc_s, r7)
-	_ : std.byte_pointer = std.jump_to(l_one_end)
+	c7 : std.u32 = 7
+	r7 : std.u32 = std.comptime_to_runtime(c7)
+	_ : std.u32 = std.pointers.store(acc_s, r7)
+	_ : void = std.jump_to(l_one_end)
 	l_one_def : std.label = std.place_label()
-	c13 : std.numbers.u32 = 13
-	r13 : std.numbers.u32 = std.comptime_to_runtime(c13)
-	_ : std.numbers.u32 = std.pointers.store(acc_s, r13)
+	c13 : std.u32 = 13
+	r13 : std.u32 = std.comptime_to_runtime(c13)
+	_ : std.u32 = std.pointers.store(acc_s, r13)
 	l_one_end : std.label = std.place_label()
-	res : std.numbers.u32 = std.pointers.load(acc_s)
+	res : std.u32 = std.pointers.load(acc_s)
 	_ : _ = std.return(res)
 }
 
 // State machine with backward loop edge through `std.jump_table` (exercises `ExtraSuccessor` in `regalloc.d` `collectLoops`).
-rt_fsm_t : type = (start: std.pointer_sized) -> std.numbers.u32
+rt_fsm_t : type = (start: std.pointer_sized) -> std.u32
 rt_fsm : rt_fsm_t = {
 	st_s : ps_ptr = std.stack.allocate(std.pointer_sized)
-	sum_s : u32_ptr = std.stack.allocate(std.numbers.u32)
-	c0 : std.numbers.u32 = 0
-	r0 : std.numbers.u32 = std.comptime_to_runtime(c0)
+	sum_s : u32_ptr = std.stack.allocate(std.u32)
+	c0 : std.u32 = 0
+	r0 : std.u32 = std.comptime_to_runtime(c0)
 	_ : std.pointer_sized = std.pointers.store(st_s, start)
-	_ : std.numbers.u32 = std.pointers.store(sum_s, r0)
+	_ : std.u32 = std.pointers.store(sum_s, r0)
 	// State 0 -> +100, goto state 1; State 1 -> +20, goto state 2; State 2 -> +3, goto exit (state 3).
 	l_loop : std.label = std.place_label()
 	cur_st : std.pointer_sized = std.pointers.load(st_s)
 	_ : void = std.jump_table(cur_st, l_exit, l_s0, l_s1, l_s2)
 	l_s0 : std.label = std.place_label()
-	s_a : std.numbers.u32 = std.pointers.load(sum_s)
-	c100 : std.numbers.u32 = 100
-	r100 : std.numbers.u32 = std.comptime_to_runtime(c100)
-	n_a : std.numbers.u32 = std.integer.add(s_a, r100)
-	_ : std.numbers.u32 = std.pointers.store(sum_s, n_a)
+	s_a : std.u32 = std.pointers.load(sum_s)
+	c100 : std.u32 = 100
+	r100 : std.u32 = std.comptime_to_runtime(c100)
+	n_a : std.u32 = std.integer.add(s_a, r100)
+	_ : std.u32 = std.pointers.store(sum_s, n_a)
 	p1 : std.pointer_sized = 1
 	rp1 : std.pointer_sized = std.comptime_to_runtime(p1)
 	_ : std.pointer_sized = std.pointers.store(st_s, rp1)
-	_ : std.byte_pointer = std.jump_to(l_loop)
+	_ : void = std.jump_to(l_loop)
 	l_s1 : std.label = std.place_label()
-	s_b : std.numbers.u32 = std.pointers.load(sum_s)
-	c20 : std.numbers.u32 = 20
-	r20 : std.numbers.u32 = std.comptime_to_runtime(c20)
-	n_b : std.numbers.u32 = std.integer.add(s_b, r20)
-	_ : std.numbers.u32 = std.pointers.store(sum_s, n_b)
+	s_b : std.u32 = std.pointers.load(sum_s)
+	c20 : std.u32 = 20
+	r20 : std.u32 = std.comptime_to_runtime(c20)
+	n_b : std.u32 = std.integer.add(s_b, r20)
+	_ : std.u32 = std.pointers.store(sum_s, n_b)
 	p2 : std.pointer_sized = 2
 	rp2 : std.pointer_sized = std.comptime_to_runtime(p2)
 	_ : std.pointer_sized = std.pointers.store(st_s, rp2)
-	_ : std.byte_pointer = std.jump_to(l_loop)
+	_ : void = std.jump_to(l_loop)
 	l_s2 : std.label = std.place_label()
-	s_c : std.numbers.u32 = std.pointers.load(sum_s)
-	c3 : std.numbers.u32 = 3
-	r3 : std.numbers.u32 = std.comptime_to_runtime(c3)
-	n_c : std.numbers.u32 = std.integer.add(s_c, r3)
-	_ : std.numbers.u32 = std.pointers.store(sum_s, n_c)
+	s_c : std.u32 = std.pointers.load(sum_s)
+	c3 : std.u32 = 3
+	r3 : std.u32 = std.comptime_to_runtime(c3)
+	n_c : std.u32 = std.integer.add(s_c, r3)
+	_ : std.u32 = std.pointers.store(sum_s, n_c)
 	p9 : std.pointer_sized = 9
 	rp9 : std.pointer_sized = std.comptime_to_runtime(p9)
 	_ : std.pointer_sized = std.pointers.store(st_s, rp9)
-	_ : std.byte_pointer = std.jump_to(l_loop)
+	_ : void = std.jump_to(l_loop)
 	l_exit : std.label = std.place_label()
-	fin : std.numbers.u32 = std.pointers.load(sum_s)
+	fin : std.u32 = std.pointers.load(sum_s)
 	_ : _ = std.return(fin)
 }
 
 // `std.defer` cleanup runs when `std.jump_table` jumps out of an inner block.
-rt_defer_t : type = (idx: std.pointer_sized) -> std.numbers.u32
+rt_defer_t : type = (idx: std.pointer_sized) -> std.u32
 rt_defer : rt_defer_t = {
-	log_s : u32_ptr = std.stack.allocate(std.numbers.u32)
-	c0 : std.numbers.u32 = 0
-	r0 : std.numbers.u32 = std.comptime_to_runtime(c0)
-	_ : std.numbers.u32 = std.pointers.store(log_s, r0)
+	log_s : u32_ptr = std.stack.allocate(std.u32)
+	c0 : std.u32 = 0
+	r0 : std.u32 = std.comptime_to_runtime(c0)
+	_ : std.u32 = std.pointers.store(log_s, r0)
 	inner : block = {
 		cleanup : block = {
-			prev : std.numbers.u32 = std.pointers.load(log_s)
-			c5 : std.numbers.u32 = 5
-			r5 : std.numbers.u32 = std.comptime_to_runtime(c5)
-			nxt : std.numbers.u32 = std.integer.add(prev, r5)
-			_ : std.numbers.u32 = std.pointers.store(log_s, nxt)
+			prev : std.u32 = std.pointers.load(log_s)
+			c5 : std.u32 = 5
+			r5 : std.u32 = std.comptime_to_runtime(c5)
+			nxt : std.u32 = std.integer.add(prev, r5)
+			_ : std.u32 = std.pointers.store(log_s, nxt)
 			_ : _ = std.block_result(std.nothing)
 		}
 		_ : void = std.defer(cleanup)
@@ -241,27 +241,27 @@ rt_defer : rt_defer_t = {
 	}
 	_ : void = std.run_block(inner)
 	l_out_0 : std.label = std.place_label()
-	p0 : std.numbers.u32 = std.pointers.load(log_s)
-	c100 : std.numbers.u32 = 100
-	r100 : std.numbers.u32 = std.comptime_to_runtime(c100)
-	n0 : std.numbers.u32 = std.integer.add(p0, r100)
-	_ : std.numbers.u32 = std.pointers.store(log_s, n0)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	p0 : std.u32 = std.pointers.load(log_s)
+	c100 : std.u32 = 100
+	r100 : std.u32 = std.comptime_to_runtime(c100)
+	n0 : std.u32 = std.integer.add(p0, r100)
+	_ : std.u32 = std.pointers.store(log_s, n0)
+	_ : void = std.jump_to(l_end)
 	l_out_1 : std.label = std.place_label()
-	p1 : std.numbers.u32 = std.pointers.load(log_s)
-	c200 : std.numbers.u32 = 200
-	r200 : std.numbers.u32 = std.comptime_to_runtime(c200)
-	n1 : std.numbers.u32 = std.integer.add(p1, r200)
-	_ : std.numbers.u32 = std.pointers.store(log_s, n1)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	p1 : std.u32 = std.pointers.load(log_s)
+	c200 : std.u32 = 200
+	r200 : std.u32 = std.comptime_to_runtime(c200)
+	n1 : std.u32 = std.integer.add(p1, r200)
+	_ : std.u32 = std.pointers.store(log_s, n1)
+	_ : void = std.jump_to(l_end)
 	l_out_def : std.label = std.place_label()
-	pd : std.numbers.u32 = std.pointers.load(log_s)
-	c300 : std.numbers.u32 = 300
-	r300 : std.numbers.u32 = std.comptime_to_runtime(c300)
-	nd : std.numbers.u32 = std.integer.add(pd, r300)
-	_ : std.numbers.u32 = std.pointers.store(log_s, nd)
+	pd : std.u32 = std.pointers.load(log_s)
+	c300 : std.u32 = 300
+	r300 : std.u32 = std.comptime_to_runtime(c300)
+	nd : std.u32 = std.integer.add(pd, r300)
+	_ : std.u32 = std.pointers.store(log_s, nd)
 	l_end : std.label = std.place_label()
-	out : std.numbers.u32 = std.pointers.load(log_s)
+	out : std.u32 = std.pointers.load(log_s)
 	_ : _ = std.return(out)
 }
 
@@ -271,10 +271,10 @@ rt_defer : rt_defer_t = {
 // rt_fsm(0) = 123
 // rt_defer(0) + rt_defer(1) + rt_defer(5) = 105 + 205 + 305 = 615
 // Total = 408 + 20 + 123 + 615 = 1166; plus ct_sum (143) -> 1309.
-sum_s : u32_ptr = std.stack.allocate(std.numbers.u32)
-z0 : std.numbers.u32 = 0
-rz0 : std.numbers.u32 = std.comptime_to_runtime(z0)
-_ : std.numbers.u32 = std.pointers.store(sum_s, rz0)
+sum_s : u32_ptr = std.stack.allocate(std.u32)
+z0 : std.u32 = 0
+rz0 : std.u32 = std.comptime_to_runtime(z0)
+_ : std.u32 = std.pointers.store(sum_s, rz0)
 
 i_s : ps_ptr = std.stack.allocate(std.pointer_sized)
 p0 : std.pointer_sized = 0
@@ -296,34 +296,34 @@ loop_c : block = {
 }
 loop_b : block = {
 	i : std.pointer_sized = std.pointers.load(i_s)
-	v : std.numbers.u32 = rt_six(i)
-	s : std.numbers.u32 = std.pointers.load(sum_s)
-	ns : std.numbers.u32 = std.integer.add(s, v)
-	_ : std.numbers.u32 = std.pointers.store(sum_s, ns)
+	v : std.u32 = rt_six(i)
+	s : std.u32 = std.pointers.load(sum_s)
+	ns : std.u32 = std.integer.add(s, v)
+	_ : std.u32 = std.pointers.store(sum_s, ns)
 	ni : std.pointer_sized = std.integer.add(i, rp1)
 	_ : std.pointer_sized = std.pointers.store(i_s, ni)
 	_ : _ = std.block_result(std.nothing)
 }
 _ : void = std.while(loop_c, loop_b)
 
-s_a : std.numbers.u32 = std.pointers.load(sum_s)
-v_oob : std.numbers.u32 = rt_six(rp999)
-s_b : std.numbers.u32 = std.integer.add(s_a, v_oob)
-v_e0 : std.numbers.u32 = rt_edge(rp0)
-v_e1 : std.numbers.u32 = rt_edge(rp1)
-s_c : std.numbers.u32 = std.integer.add(s_b, v_e0)
-s_d : std.numbers.u32 = std.integer.add(s_c, v_e1)
-v_fsm : std.numbers.u32 = rt_fsm(rp0)
-s_e : std.numbers.u32 = std.integer.add(s_d, v_fsm)
-v_d0 : std.numbers.u32 = rt_defer(rp0)
-v_d1 : std.numbers.u32 = rt_defer(rp1)
-v_d5 : std.numbers.u32 = rt_defer(rp5)
-s_f : std.numbers.u32 = std.integer.add(s_e, v_d0)
-s_g : std.numbers.u32 = std.integer.add(s_f, v_d1)
-s_h : std.numbers.u32 = std.integer.add(s_g, v_d5)
-ct_u32 : std.numbers.u32 = 143
-rt_ct : std.numbers.u32 = std.comptime_to_runtime(ct_u32)
-total : std.numbers.u32 = std.integer.add(s_h, rt_ct)
+s_a : std.u32 = std.pointers.load(sum_s)
+v_oob : std.u32 = rt_six(rp999)
+s_b : std.u32 = std.integer.add(s_a, v_oob)
+v_e0 : std.u32 = rt_edge(rp0)
+v_e1 : std.u32 = rt_edge(rp1)
+s_c : std.u32 = std.integer.add(s_b, v_e0)
+s_d : std.u32 = std.integer.add(s_c, v_e1)
+v_fsm : std.u32 = rt_fsm(rp0)
+s_e : std.u32 = std.integer.add(s_d, v_fsm)
+v_d0 : std.u32 = rt_defer(rp0)
+v_d1 : std.u32 = rt_defer(rp1)
+v_d5 : std.u32 = rt_defer(rp5)
+s_f : std.u32 = std.integer.add(s_e, v_d0)
+s_g : std.u32 = std.integer.add(s_f, v_d1)
+s_h : std.u32 = std.integer.add(s_g, v_d5)
+ct_u32 : std.u32 = 143
+rt_ct : std.u32 = std.comptime_to_runtime(ct_u32)
+total : std.u32 = std.integer.add(s_h, rt_ct)
 """
 
 
@@ -341,17 +341,17 @@ def check_direct_jump_table_multi_target():
 		x64_src = work / "direct_x64.doir"
 		x64_header = f"// backends: {rel(BACKENDS_X64, work)}\n_ : compiler.level = compiler.levels.set_host(targets.linux)\n"
 		x64_tail = """
-exp : std.numbers.u32 = 1309
-rexp : std.numbers.u32 = std.comptime_to_runtime(exp)
+exp : std.u32 = 1309
+rexp : std.u32 = std.comptime_to_runtime(exp)
 ok : std.u1 = std.integer.is_equal(total, rexp)
-ok_s : std.c_string = "direct_ok\\n"
-bad_s : std.c_string = "direct_bad\\n"
-st_ok_s : std.c_string = std.static.allocate_read_only(ok_s)
-st_bad_s : std.c_string = std.static.allocate_read_only(bad_s)
-rt_ok_s : std.c_string = std.comptime_to_runtime(st_ok_s)
-rt_bad_s : std.c_string = std.comptime_to_runtime(st_bad_s)
-p_ok : block = { _ : std.numbers.i64 = std.os.files.print(rt_ok_s) ; _ : _ = std.block_result(std.nothing) ; }
-p_bad : block = { _ : std.numbers.i64 = std.os.files.print(rt_bad_s) ; _ : _ = std.block_result(std.nothing) ; }
+ok_s : std.null_terminated_string = "direct_ok\\n"
+bad_s : std.null_terminated_string = "direct_bad\\n"
+st_ok_s : std.null_terminated_string = std.static.allocate_read_only(ok_s)
+st_bad_s : std.null_terminated_string = std.static.allocate_read_only(bad_s)
+rt_ok_s : std.null_terminated_string = std.comptime_to_runtime(st_ok_s)
+rt_bad_s : std.null_terminated_string = std.comptime_to_runtime(st_bad_s)
+p_ok : block = { _ : std.i64 = std.os.files.print(rt_ok_s) ; _ : _ = std.block_result(std.nothing) ; }
+p_bad : block = { _ : std.i64 = std.os.files.print(rt_bad_s) ; _ : _ = std.block_result(std.nothing) ; }
 _ : void = std.if(ok, p_ok, p_bad)
 ec0 : std.u8 = 0
 rec0 : std.u8 = std.comptime_to_runtime(ec0)
@@ -442,56 +442,56 @@ _ : _ = std.halt()
 		x32_src = work / "direct_x32.doir"
 		x32_src.write_text(f"""// backends: {rel(BACKENDS_X32, work)}
 _ : compiler.level = compiler.levels.set_host(targets.linux32)
-u32_ptr : type = std.types.pointer(std.numbers.u32)
+u32_ptr : type = std.types.pointer(std.u32)
 ps_ptr : type = std.types.pointer(std.pointer_sized)
 
-rt_six_t : type = (idx: std.pointer_sized) -> std.numbers.u32
+rt_six_t : type = (idx: std.pointer_sized) -> std.u32
 rt_six : rt_six_t = {{
-	res_s : u32_ptr = std.stack.allocate(std.numbers.u32)
+	res_s : u32_ptr = std.stack.allocate(std.u32)
 	_ : void = std.jump_table(idx, l_def, l_0, l_1, l_2, l_3, l_4, l_5)
 	l_0 : std.label = std.place_label()
-	c10 : std.numbers.u32 = 10
-	r10 : std.numbers.u32 = std.comptime_to_runtime(c10)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r10)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c10 : std.u32 = 10
+	r10 : std.u32 = std.comptime_to_runtime(c10)
+	_ : std.u32 = std.pointers.store(res_s, r10)
+	_ : void = std.jump_to(l_done)
 	l_1 : std.label = std.place_label()
-	c20 : std.numbers.u32 = 20
-	r20 : std.numbers.u32 = std.comptime_to_runtime(c20)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r20)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c20 : std.u32 = 20
+	r20 : std.u32 = std.comptime_to_runtime(c20)
+	_ : std.u32 = std.pointers.store(res_s, r20)
+	_ : void = std.jump_to(l_done)
 	l_2 : std.label = std.place_label()
-	c30 : std.numbers.u32 = 30
-	r30 : std.numbers.u32 = std.comptime_to_runtime(c30)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r30)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c30 : std.u32 = 30
+	r30 : std.u32 = std.comptime_to_runtime(c30)
+	_ : std.u32 = std.pointers.store(res_s, r30)
+	_ : void = std.jump_to(l_done)
 	l_3 : std.label = std.place_label()
-	c40 : std.numbers.u32 = 40
-	r40 : std.numbers.u32 = std.comptime_to_runtime(c40)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r40)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c40 : std.u32 = 40
+	r40 : std.u32 = std.comptime_to_runtime(c40)
+	_ : std.u32 = std.pointers.store(res_s, r40)
+	_ : void = std.jump_to(l_done)
 	l_4 : std.label = std.place_label()
-	c50 : std.numbers.u32 = 50
-	r50 : std.numbers.u32 = std.comptime_to_runtime(c50)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r50)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c50 : std.u32 = 50
+	r50 : std.u32 = std.comptime_to_runtime(c50)
+	_ : std.u32 = std.pointers.store(res_s, r50)
+	_ : void = std.jump_to(l_done)
 	l_5 : std.label = std.place_label()
-	c60 : std.numbers.u32 = 60
-	r60 : std.numbers.u32 = std.comptime_to_runtime(c60)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r60)
-	_ : std.byte_pointer = std.jump_to(l_done)
+	c60 : std.u32 = 60
+	r60 : std.u32 = std.comptime_to_runtime(c60)
+	_ : std.u32 = std.pointers.store(res_s, r60)
+	_ : void = std.jump_to(l_done)
 	l_def : std.label = std.place_label()
-	c99 : std.numbers.u32 = 99
-	r99 : std.numbers.u32 = std.comptime_to_runtime(c99)
-	_ : std.numbers.u32 = std.pointers.store(res_s, r99)
+	c99 : std.u32 = 99
+	r99 : std.u32 = std.comptime_to_runtime(c99)
+	_ : std.u32 = std.pointers.store(res_s, r99)
 	l_done : std.label = std.place_label()
-	ans : std.numbers.u32 = std.pointers.load(res_s)
+	ans : std.u32 = std.pointers.load(res_s)
 	_ : _ = std.return(ans)
 }}
 
-sum_s : u32_ptr = std.stack.allocate(std.numbers.u32)
-z0 : std.numbers.u32 = 0
-rz0 : std.numbers.u32 = std.comptime_to_runtime(z0)
-_ : std.numbers.u32 = std.pointers.store(sum_s, rz0)
+sum_s : u32_ptr = std.stack.allocate(std.u32)
+z0 : std.u32 = 0
+rz0 : std.u32 = std.comptime_to_runtime(z0)
+_ : std.u32 = std.pointers.store(sum_s, rz0)
 i_s : ps_ptr = std.stack.allocate(std.pointer_sized)
 p0 : std.pointer_sized = 0
 p1 : std.pointer_sized = 1
@@ -507,27 +507,27 @@ lc : block = {{
 }}
 lb : block = {{
 	i : std.pointer_sized = std.pointers.load(i_s)
-	v : std.numbers.u32 = rt_six(i)
-	s : std.numbers.u32 = std.pointers.load(sum_s)
-	ns : std.numbers.u32 = std.integer.add(s, v)
-	_ : std.numbers.u32 = std.pointers.store(sum_s, ns)
+	v : std.u32 = rt_six(i)
+	s : std.u32 = std.pointers.load(sum_s)
+	ns : std.u32 = std.integer.add(s, v)
+	_ : std.u32 = std.pointers.store(sum_s, ns)
 	ni : std.pointer_sized = std.integer.add(i, rp1)
 	_ : std.pointer_sized = std.pointers.store(i_s, ni)
 	_ : _ = std.block_result(std.nothing)
 }}
 _ : void = std.while(lc, lb)
-tot : std.numbers.u32 = std.pointers.load(sum_s)
-exp : std.numbers.u32 = 309
-rexp : std.numbers.u32 = std.comptime_to_runtime(exp)
+tot : std.u32 = std.pointers.load(sum_s)
+exp : std.u32 = 309
+rexp : std.u32 = std.comptime_to_runtime(exp)
 ok : std.u1 = std.integer.is_equal(tot, rexp)
-ok_s : std.c_string = "emulated32_ok\\n"
-bad_s : std.c_string = "emulated32_bad\\n"
-st_ok_s : std.c_string = std.static.allocate_read_only(ok_s)
-st_bad_s : std.c_string = std.static.allocate_read_only(bad_s)
-rt_ok_s : std.c_string = std.comptime_to_runtime(st_ok_s)
-rt_bad_s : std.c_string = std.comptime_to_runtime(st_bad_s)
-p_ok : block = {{ _ : std.numbers.i32 = std.os.files.print(rt_ok_s) ; _ : _ = std.block_result(std.nothing) ; }}
-p_bad : block = {{ _ : std.numbers.i32 = std.os.files.print(rt_bad_s) ; _ : _ = std.block_result(std.nothing) ; }}
+ok_s : std.null_terminated_string = "emulated32_ok\\n"
+bad_s : std.null_terminated_string = "emulated32_bad\\n"
+st_ok_s : std.null_terminated_string = std.static.allocate_read_only(ok_s)
+st_bad_s : std.null_terminated_string = std.static.allocate_read_only(bad_s)
+rt_ok_s : std.null_terminated_string = std.comptime_to_runtime(st_ok_s)
+rt_bad_s : std.null_terminated_string = std.comptime_to_runtime(st_bad_s)
+p_ok : block = {{ _ : std.i32 = std.os.files.print(rt_ok_s) ; _ : _ = std.block_result(std.nothing) ; }}
+p_bad : block = {{ _ : std.i32 = std.os.files.print(rt_bad_s) ; _ : _ = std.block_result(std.nothing) ; }}
 _ : void = std.if(ok, p_ok, p_bad)
 ec0 : std.u8 = 0
 rec0 : std.u8 = std.comptime_to_runtime(ec0)
@@ -549,10 +549,10 @@ _ : void = std.os.process.exit(rec0)
 
 def make_library_program(jt_rel: str, header: str, tail: str) -> str:
 	return f"""{header}
-jt_path : std.c_string = "{jt_rel}"
+jt_path : std.null_terminated_string = "{jt_rel}"
 _ : std.pointer_sized = std.import(jt_path)
 jt : alias = jump_table
-u64_ptr : type = std.types.pointer(std.numbers.u64)
+u64_ptr : type = std.types.pointer(std.u64)
 ps_ptr : type = std.types.pointer(compiler.pointer_sized)
 ent_ptr : type = std.types.pointer(compiler.entity)
 stats_ptr : type = std.types.pointer(jt.plan_stats)
@@ -572,12 +572,12 @@ stats_ptr : type = std.types.pointer(jt.plan_stats)
 // 4. `classify_size_vs_speed`: comptime `plan_switch` checks density threshold difference (`speed` emits table, `size` declines).
 
 // Helpers to store one range `(lo, hi, lbl)` into arrays and read `plan_stats` fields inside comptime functions.
-put_key_t : type = (arr: jt.i64_ptr, idx: compiler.pointer_sized, val: std.numbers.i64) -> void
+put_key_t : type = (arr: jt.i64_ptr, idx: compiler.pointer_sized, val: std.i64) -> void
 _ : type = compiler.always_comptime(put_key_t)
 _ : type = std.functions.never_inline(put_key_t)
 put_key : put_key_t = {{
 	p : jt.i64_ptr = std.pointers.element_pointer(arr, idx)
-	_ : std.numbers.i64 = std.pointers.store(p, val)
+	_ : std.i64 = std.pointers.store(p, val)
 	_ : _ = std.return(std.nothing)
 }}
 put_lbl_t : type = (arr: jt.entity_ptr, idx: compiler.pointer_sized, lbl: compiler.entity) -> void
@@ -588,7 +588,7 @@ put_lbl : put_lbl_t = {{
 	_ : compiler.entity = std.pointers.store(p, lbl)
 	_ : _ = std.return(std.nothing)
 }}
-put_entry_t : type = (lo_p: jt.i64_ptr, hi_p: jt.i64_ptr, lb_p: jt.entity_ptr, idx: compiler.pointer_sized, lo: std.numbers.i64, hi: std.numbers.i64, lbl: compiler.entity) -> void
+put_entry_t : type = (lo_p: jt.i64_ptr, hi_p: jt.i64_ptr, lb_p: jt.entity_ptr, idx: compiler.pointer_sized, lo: std.i64, hi: std.i64, lbl: compiler.entity) -> void
 _ : type = compiler.always_comptime(put_entry_t)
 _ : type = std.functions.always_inline(put_entry_t)
 put_entry : put_entry_t = {{
@@ -624,14 +624,14 @@ verify_policies : verify_policies_t = {{
 	lb_p : jt.entity_ptr = std.reinterpret_bits(lb_raw)
 
 	// 4 keys in span 7 (`0, 2, 4, 6` -> 57% density): `speed` (>=40%) -> table, `size` (>=75%) -> 0 tables, `constant_time` -> 0 tables, 4 linear.
-	k0 : std.numbers.i64 = 0
-	k2 : std.numbers.i64 = 2
-	k4 : std.numbers.i64 = 4
-	k6 : std.numbers.i64 = 6
-	e0 : compiler.entity = compiler.entity_of(std.numbers.u8)
-	e1 : compiler.entity = compiler.entity_of(std.numbers.u16)
-	e2 : compiler.entity = compiler.entity_of(std.numbers.u32)
-	e3 : compiler.entity = compiler.entity_of(std.numbers.u64)
+	k0 : std.i64 = 0
+	k2 : std.i64 = 2
+	k4 : std.i64 = 4
+	k6 : std.i64 = 6
+	e0 : compiler.entity = compiler.entity_of(std.u8)
+	e1 : compiler.entity = compiler.entity_of(std.u16)
+	e2 : compiler.entity = compiler.entity_of(std.u32)
+	e3 : compiler.entity = compiler.entity_of(std.u64)
 	i0 : compiler.pointer_sized = 0
 	i1 : compiler.pointer_sized = 1
 	i2 : compiler.pointer_sized = 2
@@ -674,145 +674,145 @@ verify_policies : verify_policies_t = {{
 }}
 
 pol_ok : std.u1 = verify_policies()
-pol_msg : std.c_string = "policy plan_switch mismatch"
+pol_msg : std.null_terminated_string = "policy plan_switch mismatch"
 _ : std.u1 = std.diagnostics.assert(pol_ok, pol_msg)
 
 // Synthesize the switch bodies directly inside our three functions via a comptime builder pass!
-classify_mixed_t : type = (x: std.numbers.i64) -> std.numbers.u64
+classify_mixed_t : type = (x: std.i64) -> std.u64
 classify_mixed : classify_mixed_t = {{
-	out_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+	out_s : u64_ptr = std.stack.allocate(std.u64)
 	l_neg0 : std.label = std.place_label()
-	c100 : std.numbers.u64 = 100
-	r100 : std.numbers.u64 = std.comptime_to_runtime(c100)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r100)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c100 : std.u64 = 100
+	r100 : std.u64 = std.comptime_to_runtime(c100)
+	_ : std.u64 = std.pointers.store(out_s, r100)
+	_ : void = std.jump_to(l_end)
 	l_neg1 : std.label = std.place_label()
-	c101 : std.numbers.u64 = 101
-	r101 : std.numbers.u64 = std.comptime_to_runtime(c101)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r101)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c101 : std.u64 = 101
+	r101 : std.u64 = std.comptime_to_runtime(c101)
+	_ : std.u64 = std.pointers.store(out_s, r101)
+	_ : void = std.jump_to(l_end)
 	l_neg2 : std.label = std.place_label()
-	c102 : std.numbers.u64 = 102
-	r102 : std.numbers.u64 = std.comptime_to_runtime(c102)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r102)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c102 : std.u64 = 102
+	r102 : std.u64 = std.comptime_to_runtime(c102)
+	_ : std.u64 = std.pointers.store(out_s, r102)
+	_ : void = std.jump_to(l_end)
 	l_neg3 : std.label = std.place_label()
-	c103 : std.numbers.u64 = 103
-	r103 : std.numbers.u64 = std.comptime_to_runtime(c103)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r103)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c103 : std.u64 = 103
+	r103 : std.u64 = std.comptime_to_runtime(c103)
+	_ : std.u64 = std.pointers.store(out_s, r103)
+	_ : void = std.jump_to(l_end)
 	l_mask : std.label = std.place_label()
-	c200 : std.numbers.u64 = 200
-	r200 : std.numbers.u64 = std.comptime_to_runtime(c200)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r200)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c200 : std.u64 = 200
+	r200 : std.u64 = std.comptime_to_runtime(c200)
+	_ : std.u64 = std.pointers.store(out_s, r200)
+	_ : void = std.jump_to(l_end)
 	l_rng : std.label = std.place_label()
-	c300 : std.numbers.u64 = 300
-	r300 : std.numbers.u64 = std.comptime_to_runtime(c300)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r300)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c300 : std.u64 = 300
+	r300 : std.u64 = std.comptime_to_runtime(c300)
+	_ : std.u64 = std.pointers.store(out_s, r300)
+	_ : void = std.jump_to(l_end)
 	l_pos0 : std.label = std.place_label()
-	c400 : std.numbers.u64 = 400
-	r400 : std.numbers.u64 = std.comptime_to_runtime(c400)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r400)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c400 : std.u64 = 400
+	r400 : std.u64 = std.comptime_to_runtime(c400)
+	_ : std.u64 = std.pointers.store(out_s, r400)
+	_ : void = std.jump_to(l_end)
 	l_pos1 : std.label = std.place_label()
-	c401 : std.numbers.u64 = 401
-	r401 : std.numbers.u64 = std.comptime_to_runtime(c401)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r401)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c401 : std.u64 = 401
+	r401 : std.u64 = std.comptime_to_runtime(c401)
+	_ : std.u64 = std.pointers.store(out_s, r401)
+	_ : void = std.jump_to(l_end)
 	l_pos2 : std.label = std.place_label()
-	c402 : std.numbers.u64 = 402
-	r402 : std.numbers.u64 = std.comptime_to_runtime(c402)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r402)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c402 : std.u64 = 402
+	r402 : std.u64 = std.comptime_to_runtime(c402)
+	_ : std.u64 = std.pointers.store(out_s, r402)
+	_ : void = std.jump_to(l_end)
 	l_pos3 : std.label = std.place_label()
-	c403 : std.numbers.u64 = 403
-	r403 : std.numbers.u64 = std.comptime_to_runtime(c403)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r403)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c403 : std.u64 = 403
+	r403 : std.u64 = std.comptime_to_runtime(c403)
+	_ : std.u64 = std.pointers.store(out_s, r403)
+	_ : void = std.jump_to(l_end)
 	l_big1 : std.label = std.place_label()
-	c501 : std.numbers.u64 = 501
-	r501 : std.numbers.u64 = std.comptime_to_runtime(c501)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r501)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c501 : std.u64 = 501
+	r501 : std.u64 = std.comptime_to_runtime(c501)
+	_ : std.u64 = std.pointers.store(out_s, r501)
+	_ : void = std.jump_to(l_end)
 	l_big2 : std.label = std.place_label()
-	c502 : std.numbers.u64 = 502
-	r502 : std.numbers.u64 = std.comptime_to_runtime(c502)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r502)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c502 : std.u64 = 502
+	r502 : std.u64 = std.comptime_to_runtime(c502)
+	_ : std.u64 = std.pointers.store(out_s, r502)
+	_ : void = std.jump_to(l_end)
 	l_def : std.label = std.place_label()
-	c999 : std.numbers.u64 = 999
-	r999 : std.numbers.u64 = std.comptime_to_runtime(c999)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r999)
+	c999 : std.u64 = 999
+	r999 : std.u64 = std.comptime_to_runtime(c999)
+	_ : std.u64 = std.pointers.store(out_s, r999)
 	l_end : std.label = std.place_label()
-	ans : std.numbers.u64 = std.pointers.load(out_s)
+	ans : std.u64 = std.pointers.load(out_s)
 	_ : _ = std.return(ans)
 }}
 
 // Wide >256-case function (`0..299` -> 4 alternating labels) to verify `IL-Pack` cluster splitting!
-classify_wide_t : type = (x: std.numbers.u64) -> std.numbers.u64
+classify_wide_t : type = (x: std.u64) -> std.u64
 classify_wide : classify_wide_t = {{
-	out_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+	out_s : u64_ptr = std.stack.allocate(std.u64)
 	l_m0 : std.label = std.place_label()
-	c1 : std.numbers.u64 = 1
-	r1 : std.numbers.u64 = std.comptime_to_runtime(c1)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r1)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c1 : std.u64 = 1
+	r1 : std.u64 = std.comptime_to_runtime(c1)
+	_ : std.u64 = std.pointers.store(out_s, r1)
+	_ : void = std.jump_to(l_end)
 	l_m1 : std.label = std.place_label()
-	c2 : std.numbers.u64 = 2
-	r2 : std.numbers.u64 = std.comptime_to_runtime(c2)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r2)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c2 : std.u64 = 2
+	r2 : std.u64 = std.comptime_to_runtime(c2)
+	_ : std.u64 = std.pointers.store(out_s, r2)
+	_ : void = std.jump_to(l_end)
 	l_m2 : std.label = std.place_label()
-	c3 : std.numbers.u64 = 3
-	r3 : std.numbers.u64 = std.comptime_to_runtime(c3)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r3)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c3 : std.u64 = 3
+	r3 : std.u64 = std.comptime_to_runtime(c3)
+	_ : std.u64 = std.pointers.store(out_s, r3)
+	_ : void = std.jump_to(l_end)
 	l_m3 : std.label = std.place_label()
-	c4 : std.numbers.u64 = 4
-	r4 : std.numbers.u64 = std.comptime_to_runtime(c4)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r4)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c4 : std.u64 = 4
+	r4 : std.u64 = std.comptime_to_runtime(c4)
+	_ : std.u64 = std.pointers.store(out_s, r4)
+	_ : void = std.jump_to(l_end)
 	l_def : std.label = std.place_label()
-	c9 : std.numbers.u64 = 9
-	r9 : std.numbers.u64 = std.comptime_to_runtime(c9)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r9)
+	c9 : std.u64 = 9
+	r9 : std.u64 = std.comptime_to_runtime(c9)
+	_ : std.u64 = std.pointers.store(out_s, r9)
 	l_end : std.label = std.place_label()
-	ans : std.numbers.u64 = std.pointers.load(out_s)
+	ans : std.u64 = std.pointers.load(out_s)
 	_ : _ = std.return(ans)
 }}
 
 // Constant-time policy function (`0..5` -> 10..15) lowered with `policies.constant_time`!
-classify_ct_t : type = (x: std.numbers.u64) -> std.numbers.u64
+classify_ct_t : type = (x: std.u64) -> std.u64
 classify_ct : classify_ct_t = {{
-	out_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+	out_s : u64_ptr = std.stack.allocate(std.u64)
 	l_0 : std.label = std.place_label()
-	c10 : std.numbers.u64 = 10
-	r10 : std.numbers.u64 = std.comptime_to_runtime(c10)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r10)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c10 : std.u64 = 10
+	r10 : std.u64 = std.comptime_to_runtime(c10)
+	_ : std.u64 = std.pointers.store(out_s, r10)
+	_ : void = std.jump_to(l_end)
 	l_1 : std.label = std.place_label()
-	c11 : std.numbers.u64 = 11
-	r11 : std.numbers.u64 = std.comptime_to_runtime(c11)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r11)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c11 : std.u64 = 11
+	r11 : std.u64 = std.comptime_to_runtime(c11)
+	_ : std.u64 = std.pointers.store(out_s, r11)
+	_ : void = std.jump_to(l_end)
 	l_2 : std.label = std.place_label()
-	c12 : std.numbers.u64 = 12
-	r12 : std.numbers.u64 = std.comptime_to_runtime(c12)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r12)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c12 : std.u64 = 12
+	r12 : std.u64 = std.comptime_to_runtime(c12)
+	_ : std.u64 = std.pointers.store(out_s, r12)
+	_ : void = std.jump_to(l_end)
 	l_3 : std.label = std.place_label()
-	c13 : std.numbers.u64 = 13
-	r13 : std.numbers.u64 = std.comptime_to_runtime(c13)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r13)
-	_ : std.byte_pointer = std.jump_to(l_end)
+	c13 : std.u64 = 13
+	r13 : std.u64 = std.comptime_to_runtime(c13)
+	_ : std.u64 = std.pointers.store(out_s, r13)
+	_ : void = std.jump_to(l_end)
 	l_def : std.label = std.place_label()
-	c77 : std.numbers.u64 = 77
-	r77 : std.numbers.u64 = std.comptime_to_runtime(c77)
-	_ : std.numbers.u64 = std.pointers.store(out_s, r77)
+	c77 : std.u64 = 77
+	r77 : std.u64 = std.comptime_to_runtime(c77)
+	_ : std.u64 = std.pointers.store(out_s, r77)
 	l_end : std.label = std.place_label()
-	ans : std.numbers.u64 = std.pointers.load(out_s)
+	ans : std.u64 = std.pointers.load(out_s)
 	_ : _ = std.return(ans)
 }}
 
@@ -879,7 +879,7 @@ build_switches : build_switches_t = {{
 	tm : compiler.entity = compiler.entity_of(classify_mixed_t)
 	xm : compiler.entity = compiler.builder.parameter_at(tm, zero)
 	ins_m : compiler.entity = compiler.builder.statement_at(bm, one)
-	i64_t : compiler.entity = compiler.entity_of(std.numbers.i64)
+	i64_t : compiler.entity = compiler.entity_of(std.i64)
 	n_m : compiler.pointer_sized = 15
 	sz_m : compiler.pointer_sized = std.integer.multiply(n_m, eight)
 	lo_m_r : std.byte_pointer = std.os.heap.allocate(sz_m, eight)
@@ -918,25 +918,25 @@ build_switches : build_switches_t = {{
 
 	// Populate unsorted to also exercise sorting!
 	// Dense positive `100..103`
-	p0 : compiler.pointer_sized = 0 ; k100 : std.numbers.i64 = 100 ; _ : void = put_entry(lo_m, hi_m, lb_m, p0, k100, k100, lp0)
-	p1 : compiler.pointer_sized = 1 ; k101 : std.numbers.i64 = 101 ; _ : void = put_entry(lo_m, hi_m, lb_m, p1, k101, k101, lp1)
-	p2 : compiler.pointer_sized = 2 ; k102 : std.numbers.i64 = 102 ; _ : void = put_entry(lo_m, hi_m, lb_m, p2, k102, k102, lp2)
-	p3 : compiler.pointer_sized = 3 ; k103 : std.numbers.i64 = 103 ; _ : void = put_entry(lo_m, hi_m, lb_m, p3, k103, k103, lp3)
+	p0 : compiler.pointer_sized = 0 ; k100 : std.i64 = 100 ; _ : void = put_entry(lo_m, hi_m, lb_m, p0, k100, k100, lp0)
+	p1 : compiler.pointer_sized = 1 ; k101 : std.i64 = 101 ; _ : void = put_entry(lo_m, hi_m, lb_m, p1, k101, k101, lp1)
+	p2 : compiler.pointer_sized = 2 ; k102 : std.i64 = 102 ; _ : void = put_entry(lo_m, hi_m, lb_m, p2, k102, k102, lp2)
+	p3 : compiler.pointer_sized = 3 ; k103 : std.i64 = 103 ; _ : void = put_entry(lo_m, hi_m, lb_m, p3, k103, k103, lp3)
 	// Negative signed dense `-50..-47`
-	p4 : compiler.pointer_sized = 4 ; km50 : std.numbers.i64 = -50 ; _ : void = put_entry(lo_m, hi_m, lb_m, p4, km50, km50, ln0)
-	p5 : compiler.pointer_sized = 5 ; km49 : std.numbers.i64 = -49 ; _ : void = put_entry(lo_m, hi_m, lb_m, p5, km49, km49, ln1)
-	p6 : compiler.pointer_sized = 6 ; km48 : std.numbers.i64 = -48 ; _ : void = put_entry(lo_m, hi_m, lb_m, p6, km48, km48, ln2)
-	p7 : compiler.pointer_sized = 7 ; km47 : std.numbers.i64 = -47 ; _ : void = put_entry(lo_m, hi_m, lb_m, p7, km47, km47, ln3)
+	p4 : compiler.pointer_sized = 4 ; km50 : std.i64 = -50 ; _ : void = put_entry(lo_m, hi_m, lb_m, p4, km50, km50, ln0)
+	p5 : compiler.pointer_sized = 5 ; km49 : std.i64 = -49 ; _ : void = put_entry(lo_m, hi_m, lb_m, p5, km49, km49, ln1)
+	p6 : compiler.pointer_sized = 6 ; km48 : std.i64 = -48 ; _ : void = put_entry(lo_m, hi_m, lb_m, p6, km48, km48, ln2)
+	p7 : compiler.pointer_sized = 7 ; km47 : std.i64 = -47 ; _ : void = put_entry(lo_m, hi_m, lb_m, p7, km47, km47, ln3)
 	// Same-target bitmask group `{1, 5, 19, 42}` (far enough from range `60..65` to isolate as its own bitmask!)
-	p8 : compiler.pointer_sized = 8 ; k1 : std.numbers.i64 = 1 ; _ : void = put_entry(lo_m, hi_m, lb_m, p8, k1, k1, lmk)
-	p9 : compiler.pointer_sized = 9 ; k5 : std.numbers.i64 = 5 ; _ : void = put_entry(lo_m, hi_m, lb_m, p9, k5, k5, lmk)
-	p10 : compiler.pointer_sized = 10 ; k19 : std.numbers.i64 = 19 ; _ : void = put_entry(lo_m, hi_m, lb_m, p10, k19, k19, lmk)
-	p11 : compiler.pointer_sized = 11 ; k42 : std.numbers.i64 = 42 ; _ : void = put_entry(lo_m, hi_m, lb_m, p11, k42, k42, lmk)
+	p8 : compiler.pointer_sized = 8 ; k1 : std.i64 = 1 ; _ : void = put_entry(lo_m, hi_m, lb_m, p8, k1, k1, lmk)
+	p9 : compiler.pointer_sized = 9 ; k5 : std.i64 = 5 ; _ : void = put_entry(lo_m, hi_m, lb_m, p9, k5, k5, lmk)
+	p10 : compiler.pointer_sized = 10 ; k19 : std.i64 = 19 ; _ : void = put_entry(lo_m, hi_m, lb_m, p10, k19, k19, lmk)
+	p11 : compiler.pointer_sized = 11 ; k42 : std.i64 = 42 ; _ : void = put_entry(lo_m, hi_m, lb_m, p11, k42, k42, lmk)
 	// Range `60..65`
-	p12 : compiler.pointer_sized = 12 ; k60 : std.numbers.i64 = 60 ; k65 : std.numbers.i64 = 65 ; _ : void = put_entry(lo_m, hi_m, lb_m, p12, k60, k65, lrg)
+	p12 : compiler.pointer_sized = 12 ; k60 : std.i64 = 60 ; k65 : std.i64 = 65 ; _ : void = put_entry(lo_m, hi_m, lb_m, p12, k60, k65, lrg)
 	// 64-bit sparse keys
-	p13 : compiler.pointer_sized = 13 ; kbig1 : std.numbers.i64 = 0x100000001 ; _ : void = put_entry(lo_m, hi_m, lb_m, p13, kbig1, kbig1, lb1)
-	p14 : compiler.pointer_sized = 14 ; kbig2 : std.numbers.i64 = 0x200000002 ; _ : void = put_entry(lo_m, hi_m, lb_m, p14, kbig2, kbig2, lb2)
+	p13 : compiler.pointer_sized = 13 ; kbig1 : std.i64 = 0x100000001 ; _ : void = put_entry(lo_m, hi_m, lb_m, p13, kbig1, kbig1, lb1)
+	p14 : compiler.pointer_sized = 14 ; kbig2 : std.i64 = 0x200000002 ; _ : void = put_entry(lo_m, hi_m, lb_m, p14, kbig2, kbig2, lb2)
 
 	st_m : jt.plan_stats = jt.emit_switch(bm, ins_m, xm, i64_t, std.true, ldf, lo_m, hi_m, lb_m, n_m)
 	m_tbl : compiler.pointer_sized = read_stat(st_m, f_tbl)
@@ -954,7 +954,7 @@ build_switches : build_switches_t = {{
 	tw : compiler.entity = compiler.entity_of(classify_wide_t)
 	xw : compiler.entity = compiler.builder.parameter_at(tw, zero)
 	ins_w : compiler.entity = compiler.builder.statement_at(bw, one)
-	u64_t : compiler.entity = compiler.entity_of(std.numbers.u64)
+	u64_t : compiler.entity = compiler.entity_of(std.u64)
 	n_w : compiler.pointer_sized = 300
 	sz_w : compiler.pointer_sized = std.integer.multiply(n_w, eight)
 	lo_w_r : std.byte_pointer = std.os.heap.allocate(sz_w, eight)
@@ -983,7 +983,7 @@ build_switches : build_switches_t = {{
 	}}
 	cw_step : block = {{
 		k : compiler.pointer_sized = std.pointers.load(k_s)
-		ki64 : std.numbers.i64 = std.reinterpret_bits(k)
+		ki64 : std.i64 = std.reinterpret_bits(k)
 		rem : compiler.pointer_sized = std.bitwise_and(k, three)
 		is0 : std.u1 = std.integer.is_equal(rem, zero)
 		is1 : std.u1 = std.integer.is_equal(rem, one)
@@ -1000,8 +1000,8 @@ build_switches : build_switches_t = {{
 		pl : jt.i64_ptr = std.pointers.element_pointer(lo_w, k)
 		ph : jt.i64_ptr = std.pointers.element_pointer(hi_w, k)
 		pt : jt.entity_ptr = std.pointers.element_pointer(lb_w, k)
-		_ : std.numbers.i64 = std.pointers.store(pl, ki64)
-		_ : std.numbers.i64 = std.pointers.store(ph, ki64)
+		_ : std.i64 = std.pointers.store(pl, ki64)
+		_ : std.i64 = std.pointers.store(ph, ki64)
 		_ : compiler.entity = std.pointers.store(pt, t_lbl)
 		nk : compiler.pointer_sized = std.integer.add(k, one)
 		_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
@@ -1038,7 +1038,7 @@ build_switches : build_switches_t = {{
 	lc2 : compiler.entity = find_label(bc, s_l2)
 	lc3 : compiler.entity = find_label(bc, s_l3)
 	lcdef : compiler.entity = find_label(bc, s_def)
-	c0i : std.numbers.i64 = 0 ; c1i : std.numbers.i64 = 1 ; c2i : std.numbers.i64 = 2 ; c3i : std.numbers.i64 = 3
+	c0i : std.i64 = 0 ; c1i : std.i64 = 1 ; c2i : std.i64 = 2 ; c3i : std.i64 = 3
 	_ : void = put_entry(lo_c, hi_c, lb_c, zero, c0i, c0i, lc0)
 	_ : void = put_entry(lo_c, hi_c, lb_c, one, c1i, c1i, lc1)
 	_ : void = put_entry(lo_c, hi_c, lb_c, two, c2i, c2i, lc2)
@@ -1070,7 +1070,7 @@ build_switches : build_switches_t = {{
 }}
 
 sw_ok : std.u1 = build_switches()
-sw_msg : std.c_string = "build_switches stats/verify mismatch"
+sw_msg : std.null_terminated_string = "build_switches stats/verify mismatch"
 _ : std.u1 = std.diagnostics.assert(sw_ok, sw_msg)
 
 // Runtime test harness exercising every branch of `classify_mixed`, `classify_wide`, and `classify_ct`:
@@ -1083,84 +1083,84 @@ _ : std.u1 = std.diagnostics.assert(sw_ok, sw_msg)
 // classify_wide(0)=1, (1)=2, (2)=3, (3)=4, (149)=2, (150)=3, (253)=2, (254)=3, (299)=4, (300)=9 => 33.
 // classify_ct(0)=10, (1)=11, (2)=12, (3)=13, (4)=77 => 123.
 // Grand total = 11700 + 33 + 123 = 11856!
-cm_t : type = (v: std.numbers.i64) -> std.numbers.u64
+cm_t : type = (v: std.i64) -> std.u64
 cm : cm_t = {{
-	r : std.numbers.u64 = classify_mixed(v)
+	r : std.u64 = classify_mixed(v)
 	_ : _ = std.return(r)
 }}
-acc_s : u64_ptr = std.stack.allocate(std.numbers.u64)
-z64 : std.numbers.u64 = 0
-rz64 : std.numbers.u64 = std.comptime_to_runtime(z64)
-_ : std.numbers.u64 = std.pointers.store(acc_s, rz64)
+acc_s : u64_ptr = std.stack.allocate(std.u64)
+z64 : std.u64 = 0
+rz64 : std.u64 = std.comptime_to_runtime(z64)
+_ : std.u64 = std.pointers.store(acc_s, rz64)
 
-add_acc_t : type = (slot: u64_ptr, v: std.numbers.u64) -> void
+add_acc_t : type = (slot: u64_ptr, v: std.u64) -> void
 add_acc : add_acc_t = {{
-	cur : std.numbers.u64 = std.pointers.load(slot)
-	nxt : std.numbers.u64 = std.integer.add(cur, v)
-	_ : std.numbers.u64 = std.pointers.store(slot, nxt)
+	cur : std.u64 = std.pointers.load(slot)
+	nxt : std.u64 = std.integer.add(cur, v)
+	_ : std.u64 = std.pointers.store(slot, nxt)
 	_ : _ = std.return(std.nothing)
 }}
 
-add_m_t : type = (slot: u64_ptr, v: std.numbers.i64) -> void
+add_m_t : type = (slot: u64_ptr, v: std.i64) -> void
 add_m : add_m_t = {{
-	r : std.numbers.u64 = classify_mixed(v)
+	r : std.u64 = classify_mixed(v)
 	_ : void = add_acc(slot, r)
 	_ : _ = std.return(std.nothing)
 }}
-add_w_t : type = (slot: u64_ptr, v: std.numbers.u64) -> void
+add_w_t : type = (slot: u64_ptr, v: std.u64) -> void
 add_w : add_w_t = {{
-	r : std.numbers.u64 = classify_wide(v)
+	r : std.u64 = classify_wide(v)
 	_ : void = add_acc(slot, r)
 	_ : _ = std.return(std.nothing)
 }}
-add_ct_t : type = (slot: u64_ptr, v: std.numbers.u64) -> void
+add_ct_t : type = (slot: u64_ptr, v: std.u64) -> void
 add_ct : add_ct_t = {{
-	r : std.numbers.u64 = classify_ct(v)
+	r : std.u64 = classify_ct(v)
 	_ : void = add_acc(slot, r)
 	_ : _ = std.return(std.nothing)
 }}
 
-i_m51 : std.numbers.i64 = -51 ; r_m51 : std.numbers.i64 = std.comptime_to_runtime(i_m51) ; _ : void = add_m(acc_s, r_m51)
-i_m50 : std.numbers.i64 = -50 ; r_m50 : std.numbers.i64 = std.comptime_to_runtime(i_m50) ; _ : void = add_m(acc_s, r_m50)
-i_m48 : std.numbers.i64 = -48 ; r_m48 : std.numbers.i64 = std.comptime_to_runtime(i_m48) ; _ : void = add_m(acc_s, r_m48)
-i_m46 : std.numbers.i64 = -46 ; r_m46 : std.numbers.i64 = std.comptime_to_runtime(i_m46) ; _ : void = add_m(acc_s, r_m46)
-i_1 : std.numbers.i64 = 1 ; r_1 : std.numbers.i64 = std.comptime_to_runtime(i_1) ; _ : void = add_m(acc_s, r_1)
-i_5 : std.numbers.i64 = 5 ; r_5 : std.numbers.i64 = std.comptime_to_runtime(i_5) ; _ : void = add_m(acc_s, r_5)
-i_6 : std.numbers.i64 = 6 ; r_6 : std.numbers.i64 = std.comptime_to_runtime(i_6) ; _ : void = add_m(acc_s, r_6)
-i_19 : std.numbers.i64 = 19 ; r_19 : std.numbers.i64 = std.comptime_to_runtime(i_19) ; _ : void = add_m(acc_s, r_19)
-i_42 : std.numbers.i64 = 42 ; r_42 : std.numbers.i64 = std.comptime_to_runtime(i_42) ; _ : void = add_m(acc_s, r_42)
-i_43 : std.numbers.i64 = 43 ; r_43 : std.numbers.i64 = std.comptime_to_runtime(i_43) ; _ : void = add_m(acc_s, r_43)
-i_59 : std.numbers.i64 = 59 ; r_59 : std.numbers.i64 = std.comptime_to_runtime(i_59) ; _ : void = add_m(acc_s, r_59)
-i_60 : std.numbers.i64 = 60 ; r_60 : std.numbers.i64 = std.comptime_to_runtime(i_60) ; _ : void = add_m(acc_s, r_60)
-i_63 : std.numbers.i64 = 63 ; r_63 : std.numbers.i64 = std.comptime_to_runtime(i_63) ; _ : void = add_m(acc_s, r_63)
-i_65 : std.numbers.i64 = 65 ; r_65 : std.numbers.i64 = std.comptime_to_runtime(i_65) ; _ : void = add_m(acc_s, r_65)
-i_66 : std.numbers.i64 = 66 ; r_66 : std.numbers.i64 = std.comptime_to_runtime(i_66) ; _ : void = add_m(acc_s, r_66)
-i_100 : std.numbers.i64 = 100 ; r_100 : std.numbers.i64 = std.comptime_to_runtime(i_100) ; _ : void = add_m(acc_s, r_100)
-i_103 : std.numbers.i64 = 103 ; r_103 : std.numbers.i64 = std.comptime_to_runtime(i_103) ; _ : void = add_m(acc_s, r_103)
-i_104 : std.numbers.i64 = 104 ; r_104 : std.numbers.i64 = std.comptime_to_runtime(i_104) ; _ : void = add_m(acc_s, r_104)
-i_b1 : std.numbers.i64 = 0x100000001 ; r_b1 : std.numbers.i64 = std.comptime_to_runtime(i_b1) ; _ : void = add_m(acc_s, r_b1)
-i_b2 : std.numbers.i64 = 0x200000002 ; r_b2 : std.numbers.i64 = std.comptime_to_runtime(i_b2) ; _ : void = add_m(acc_s, r_b2)
-i_b3 : std.numbers.i64 = 0x300000003 ; r_b3 : std.numbers.i64 = std.comptime_to_runtime(i_b3) ; _ : void = add_m(acc_s, r_b3)
+i_m51 : std.i64 = -51 ; r_m51 : std.i64 = std.comptime_to_runtime(i_m51) ; _ : void = add_m(acc_s, r_m51)
+i_m50 : std.i64 = -50 ; r_m50 : std.i64 = std.comptime_to_runtime(i_m50) ; _ : void = add_m(acc_s, r_m50)
+i_m48 : std.i64 = -48 ; r_m48 : std.i64 = std.comptime_to_runtime(i_m48) ; _ : void = add_m(acc_s, r_m48)
+i_m46 : std.i64 = -46 ; r_m46 : std.i64 = std.comptime_to_runtime(i_m46) ; _ : void = add_m(acc_s, r_m46)
+i_1 : std.i64 = 1 ; r_1 : std.i64 = std.comptime_to_runtime(i_1) ; _ : void = add_m(acc_s, r_1)
+i_5 : std.i64 = 5 ; r_5 : std.i64 = std.comptime_to_runtime(i_5) ; _ : void = add_m(acc_s, r_5)
+i_6 : std.i64 = 6 ; r_6 : std.i64 = std.comptime_to_runtime(i_6) ; _ : void = add_m(acc_s, r_6)
+i_19 : std.i64 = 19 ; r_19 : std.i64 = std.comptime_to_runtime(i_19) ; _ : void = add_m(acc_s, r_19)
+i_42 : std.i64 = 42 ; r_42 : std.i64 = std.comptime_to_runtime(i_42) ; _ : void = add_m(acc_s, r_42)
+i_43 : std.i64 = 43 ; r_43 : std.i64 = std.comptime_to_runtime(i_43) ; _ : void = add_m(acc_s, r_43)
+i_59 : std.i64 = 59 ; r_59 : std.i64 = std.comptime_to_runtime(i_59) ; _ : void = add_m(acc_s, r_59)
+i_60 : std.i64 = 60 ; r_60 : std.i64 = std.comptime_to_runtime(i_60) ; _ : void = add_m(acc_s, r_60)
+i_63 : std.i64 = 63 ; r_63 : std.i64 = std.comptime_to_runtime(i_63) ; _ : void = add_m(acc_s, r_63)
+i_65 : std.i64 = 65 ; r_65 : std.i64 = std.comptime_to_runtime(i_65) ; _ : void = add_m(acc_s, r_65)
+i_66 : std.i64 = 66 ; r_66 : std.i64 = std.comptime_to_runtime(i_66) ; _ : void = add_m(acc_s, r_66)
+i_100 : std.i64 = 100 ; r_100 : std.i64 = std.comptime_to_runtime(i_100) ; _ : void = add_m(acc_s, r_100)
+i_103 : std.i64 = 103 ; r_103 : std.i64 = std.comptime_to_runtime(i_103) ; _ : void = add_m(acc_s, r_103)
+i_104 : std.i64 = 104 ; r_104 : std.i64 = std.comptime_to_runtime(i_104) ; _ : void = add_m(acc_s, r_104)
+i_b1 : std.i64 = 0x100000001 ; r_b1 : std.i64 = std.comptime_to_runtime(i_b1) ; _ : void = add_m(acc_s, r_b1)
+i_b2 : std.i64 = 0x200000002 ; r_b2 : std.i64 = std.comptime_to_runtime(i_b2) ; _ : void = add_m(acc_s, r_b2)
+i_b3 : std.i64 = 0x300000003 ; r_b3 : std.i64 = std.comptime_to_runtime(i_b3) ; _ : void = add_m(acc_s, r_b3)
 
-u_0 : std.numbers.u64 = 0 ; ru_0 : std.numbers.u64 = std.comptime_to_runtime(u_0) ; _ : void = add_w(acc_s, ru_0)
-u_1 : std.numbers.u64 = 1 ; ru_1 : std.numbers.u64 = std.comptime_to_runtime(u_1) ; _ : void = add_w(acc_s, ru_1)
-u_2 : std.numbers.u64 = 2 ; ru_2 : std.numbers.u64 = std.comptime_to_runtime(u_2) ; _ : void = add_w(acc_s, ru_2)
-u_3 : std.numbers.u64 = 3 ; ru_3 : std.numbers.u64 = std.comptime_to_runtime(u_3) ; _ : void = add_w(acc_s, ru_3)
-u_149 : std.numbers.u64 = 149 ; ru_149 : std.numbers.u64 = std.comptime_to_runtime(u_149) ; _ : void = add_w(acc_s, ru_149)
-u_150 : std.numbers.u64 = 150 ; ru_150 : std.numbers.u64 = std.comptime_to_runtime(u_150) ; _ : void = add_w(acc_s, ru_150)
-u_253 : std.numbers.u64 = 253 ; ru_253 : std.numbers.u64 = std.comptime_to_runtime(u_253) ; _ : void = add_w(acc_s, ru_253)
-u_254 : std.numbers.u64 = 254 ; ru_254 : std.numbers.u64 = std.comptime_to_runtime(u_254) ; _ : void = add_w(acc_s, ru_254)
-u_299 : std.numbers.u64 = 299 ; ru_299 : std.numbers.u64 = std.comptime_to_runtime(u_299) ; _ : void = add_w(acc_s, ru_299)
-u_300 : std.numbers.u64 = 300 ; ru_300 : std.numbers.u64 = std.comptime_to_runtime(u_300) ; _ : void = add_w(acc_s, ru_300)
+u_0 : std.u64 = 0 ; ru_0 : std.u64 = std.comptime_to_runtime(u_0) ; _ : void = add_w(acc_s, ru_0)
+u_1 : std.u64 = 1 ; ru_1 : std.u64 = std.comptime_to_runtime(u_1) ; _ : void = add_w(acc_s, ru_1)
+u_2 : std.u64 = 2 ; ru_2 : std.u64 = std.comptime_to_runtime(u_2) ; _ : void = add_w(acc_s, ru_2)
+u_3 : std.u64 = 3 ; ru_3 : std.u64 = std.comptime_to_runtime(u_3) ; _ : void = add_w(acc_s, ru_3)
+u_149 : std.u64 = 149 ; ru_149 : std.u64 = std.comptime_to_runtime(u_149) ; _ : void = add_w(acc_s, ru_149)
+u_150 : std.u64 = 150 ; ru_150 : std.u64 = std.comptime_to_runtime(u_150) ; _ : void = add_w(acc_s, ru_150)
+u_253 : std.u64 = 253 ; ru_253 : std.u64 = std.comptime_to_runtime(u_253) ; _ : void = add_w(acc_s, ru_253)
+u_254 : std.u64 = 254 ; ru_254 : std.u64 = std.comptime_to_runtime(u_254) ; _ : void = add_w(acc_s, ru_254)
+u_299 : std.u64 = 299 ; ru_299 : std.u64 = std.comptime_to_runtime(u_299) ; _ : void = add_w(acc_s, ru_299)
+u_300 : std.u64 = 300 ; ru_300 : std.u64 = std.comptime_to_runtime(u_300) ; _ : void = add_w(acc_s, ru_300)
 
-u_4 : std.numbers.u64 = 4 ; ru_4 : std.numbers.u64 = std.comptime_to_runtime(u_4)
+u_4 : std.u64 = 4 ; ru_4 : std.u64 = std.comptime_to_runtime(u_4)
 _ : void = add_ct(acc_s, ru_0)
 _ : void = add_ct(acc_s, ru_1)
 _ : void = add_ct(acc_s, ru_2)
 _ : void = add_ct(acc_s, ru_3)
 _ : void = add_ct(acc_s, ru_4)
 
-grand_total : std.numbers.u64 = std.pointers.load(acc_s)
+grand_total : std.u64 = std.pointers.load(acc_s)
 {tail}
 """
 
@@ -1172,17 +1172,17 @@ def check_jump_table_library_policies_and_parity():
 		work = pathlib.Path(tmp)
 		jt_rel = rel(STD_JUMP_TABLE, work)
 		tail_os = """
-exp : std.numbers.u64 = 11856
-rexp : std.numbers.u64 = std.comptime_to_runtime(exp)
+exp : std.u64 = 11856
+rexp : std.u64 = std.comptime_to_runtime(exp)
 ok : std.u1 = std.integer.is_equal(grand_total, rexp)
-ok_s : std.c_string = "lib_ok\\n"
-bad_s : std.c_string = "lib_bad\\n"
-st_ok_s : std.c_string = std.static.allocate_read_only(ok_s)
-st_bad_s : std.c_string = std.static.allocate_read_only(bad_s)
-rt_ok_s : std.c_string = std.comptime_to_runtime(st_ok_s)
-rt_bad_s : std.c_string = std.comptime_to_runtime(st_bad_s)
-p_ok : block = { _ : std.numbers.i64 = std.os.files.print(rt_ok_s) ; _ : _ = std.block_result(std.nothing) ; }
-p_bad : block = { _ : std.numbers.i64 = std.os.files.print(rt_bad_s) ; _ : _ = std.block_result(std.nothing) ; }
+ok_s : std.null_terminated_string = "lib_ok\\n"
+bad_s : std.null_terminated_string = "lib_bad\\n"
+st_ok_s : std.null_terminated_string = std.static.allocate_read_only(ok_s)
+st_bad_s : std.null_terminated_string = std.static.allocate_read_only(bad_s)
+rt_ok_s : std.null_terminated_string = std.comptime_to_runtime(st_ok_s)
+rt_bad_s : std.null_terminated_string = std.comptime_to_runtime(st_bad_s)
+p_ok : block = { _ : std.i64 = std.os.files.print(rt_ok_s) ; _ : _ = std.block_result(std.nothing) ; }
+p_bad : block = { _ : std.i64 = std.os.files.print(rt_bad_s) ; _ : _ = std.block_result(std.nothing) ; }
 _ : void = std.if(ok, p_ok, p_bad)
 ec0 : std.u8 = 0
 rec0 : std.u8 = std.comptime_to_runtime(ec0)
@@ -1275,50 +1275,50 @@ def check_lower_switches_pass_opt_block():
 		src = work / "pass_opt_block.doir"
 		src.write_text(f"""// backends: {rel(BACKENDS_X64, work)}
 _ : compiler.level = compiler.levels.set_host(targets.linux)
-jt_path : std.c_string = "{jt_rel}"
+jt_path : std.null_terminated_string = "{jt_rel}"
 _ : std.pointer_sized = std.import(jt_path)
 jt : alias = jump_table
 
-u64_ptr : type = std.types.pointer(std.numbers.u64)
+u64_ptr : type = std.types.pointer(std.u64)
 ps_ptr : type = std.types.pointer(compiler.pointer_sized)
 ent_ptr : type = std.types.pointer(compiler.entity)
 
 // Two functions with identical 6-case switches (`0..5`), both requesting `policies.speed`:
 // - `sw_fast` keeps `policies.speed` -> lowered by `jump_table.lower_switches` into a `std.jump_table` call!
 // - `sw_ct` carries `compiler.attributes.core.block_passes("constant_time")` (`OPT-Block`) -> overridden to 0 `std.jump_table` calls!
-sw_fast_t : type = (x: std.numbers.u64) -> std.numbers.u64
+sw_fast_t : type = (x: std.u64) -> std.u64
 sw_fast : sw_fast_t = {{
-	out_s : u64_ptr = std.stack.allocate(std.numbers.u64)
-	c0 : std.numbers.u8 = 0 ; c1 : std.numbers.u8 = 1 ; c2 : std.numbers.u8 = 2
-	c3 : std.numbers.u8 = 3 ; c4 : std.numbers.u8 = 4 ; c5 : std.numbers.u8 = 5
+	out_s : u64_ptr = std.stack.allocate(std.u64)
+	c0 : std.u8 = 0 ; c1 : std.u8 = 1 ; c2 : std.u8 = 2
+	c3 : std.u8 = 3 ; c4 : std.u8 = 4 ; c5 : std.u8 = 5
 	sw_call : void = jt.switch_placeholder(x, l_def, c0, c1, c2, c3, c4, c5)
-	l_0 : std.label = std.place_label() ; v0 : std.numbers.u64 = 10 ; r0 : std.numbers.u64 = std.comptime_to_runtime(v0) ; _ : std.numbers.u64 = std.pointers.store(out_s, r0) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_1 : std.label = std.place_label() ; v1 : std.numbers.u64 = 20 ; r1 : std.numbers.u64 = std.comptime_to_runtime(v1) ; _ : std.numbers.u64 = std.pointers.store(out_s, r1) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_2 : std.label = std.place_label() ; v2 : std.numbers.u64 = 30 ; r2 : std.numbers.u64 = std.comptime_to_runtime(v2) ; _ : std.numbers.u64 = std.pointers.store(out_s, r2) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_3 : std.label = std.place_label() ; v3 : std.numbers.u64 = 40 ; r3 : std.numbers.u64 = std.comptime_to_runtime(v3) ; _ : std.numbers.u64 = std.pointers.store(out_s, r3) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_4 : std.label = std.place_label() ; v4 : std.numbers.u64 = 50 ; r4 : std.numbers.u64 = std.comptime_to_runtime(v4) ; _ : std.numbers.u64 = std.pointers.store(out_s, r4) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_5 : std.label = std.place_label() ; v5 : std.numbers.u64 = 60 ; r5 : std.numbers.u64 = std.comptime_to_runtime(v5) ; _ : std.numbers.u64 = std.pointers.store(out_s, r5) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_def : std.label = std.place_label() ; vd : std.numbers.u64 = 99 ; rd : std.numbers.u64 = std.comptime_to_runtime(vd) ; _ : std.numbers.u64 = std.pointers.store(out_s, rd)
+	l_0 : std.label = std.place_label() ; v0 : std.u64 = 10 ; r0 : std.u64 = std.comptime_to_runtime(v0) ; _ : std.u64 = std.pointers.store(out_s, r0) ; _ : void = std.jump_to(l_end)
+	l_1 : std.label = std.place_label() ; v1 : std.u64 = 20 ; r1 : std.u64 = std.comptime_to_runtime(v1) ; _ : std.u64 = std.pointers.store(out_s, r1) ; _ : void = std.jump_to(l_end)
+	l_2 : std.label = std.place_label() ; v2 : std.u64 = 30 ; r2 : std.u64 = std.comptime_to_runtime(v2) ; _ : std.u64 = std.pointers.store(out_s, r2) ; _ : void = std.jump_to(l_end)
+	l_3 : std.label = std.place_label() ; v3 : std.u64 = 40 ; r3 : std.u64 = std.comptime_to_runtime(v3) ; _ : std.u64 = std.pointers.store(out_s, r3) ; _ : void = std.jump_to(l_end)
+	l_4 : std.label = std.place_label() ; v4 : std.u64 = 50 ; r4 : std.u64 = std.comptime_to_runtime(v4) ; _ : std.u64 = std.pointers.store(out_s, r4) ; _ : void = std.jump_to(l_end)
+	l_5 : std.label = std.place_label() ; v5 : std.u64 = 60 ; r5 : std.u64 = std.comptime_to_runtime(v5) ; _ : std.u64 = std.pointers.store(out_s, r5) ; _ : void = std.jump_to(l_end)
+	l_def : std.label = std.place_label() ; vd : std.u64 = 99 ; rd : std.u64 = std.comptime_to_runtime(vd) ; _ : std.u64 = std.pointers.store(out_s, rd)
 	l_end : std.label = std.place_label()
-	ans : std.numbers.u64 = std.pointers.load(out_s)
+	ans : std.u64 = std.pointers.load(out_s)
 	_ : _ = std.return(ans)
 }}
 
-sw_ct_t : type = (x: std.numbers.u64) -> std.numbers.u64
+sw_ct_t : type = (x: std.u64) -> std.u64
 sw_ct : sw_ct_t = {{
-	out_s : u64_ptr = std.stack.allocate(std.numbers.u64)
-	c0 : std.numbers.u8 = 0 ; c1 : std.numbers.u8 = 1 ; c2 : std.numbers.u8 = 2
-	c3 : std.numbers.u8 = 3 ; c4 : std.numbers.u8 = 4 ; c5 : std.numbers.u8 = 5
+	out_s : u64_ptr = std.stack.allocate(std.u64)
+	c0 : std.u8 = 0 ; c1 : std.u8 = 1 ; c2 : std.u8 = 2
+	c3 : std.u8 = 3 ; c4 : std.u8 = 4 ; c5 : std.u8 = 5
 	sw_call : void = jt.switch_placeholder(x, l_def, c0, c1, c2, c3, c4, c5)
-	l_0 : std.label = std.place_label() ; v0 : std.numbers.u64 = 10 ; r0 : std.numbers.u64 = std.comptime_to_runtime(v0) ; _ : std.numbers.u64 = std.pointers.store(out_s, r0) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_1 : std.label = std.place_label() ; v1 : std.numbers.u64 = 20 ; r1 : std.numbers.u64 = std.comptime_to_runtime(v1) ; _ : std.numbers.u64 = std.pointers.store(out_s, r1) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_2 : std.label = std.place_label() ; v2 : std.numbers.u64 = 30 ; r2 : std.numbers.u64 = std.comptime_to_runtime(v2) ; _ : std.numbers.u64 = std.pointers.store(out_s, r2) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_3 : std.label = std.place_label() ; v3 : std.numbers.u64 = 40 ; r3 : std.numbers.u64 = std.comptime_to_runtime(v3) ; _ : std.numbers.u64 = std.pointers.store(out_s, r3) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_4 : std.label = std.place_label() ; v4 : std.numbers.u64 = 50 ; r4 : std.numbers.u64 = std.comptime_to_runtime(v4) ; _ : std.numbers.u64 = std.pointers.store(out_s, r4) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_5 : std.label = std.place_label() ; v5 : std.numbers.u64 = 60 ; r5 : std.numbers.u64 = std.comptime_to_runtime(v5) ; _ : std.numbers.u64 = std.pointers.store(out_s, r5) ; _ : std.byte_pointer = std.jump_to(l_end)
-	l_def : std.label = std.place_label() ; vd : std.numbers.u64 = 99 ; rd : std.numbers.u64 = std.comptime_to_runtime(vd) ; _ : std.numbers.u64 = std.pointers.store(out_s, rd)
+	l_0 : std.label = std.place_label() ; v0 : std.u64 = 10 ; r0 : std.u64 = std.comptime_to_runtime(v0) ; _ : std.u64 = std.pointers.store(out_s, r0) ; _ : void = std.jump_to(l_end)
+	l_1 : std.label = std.place_label() ; v1 : std.u64 = 20 ; r1 : std.u64 = std.comptime_to_runtime(v1) ; _ : std.u64 = std.pointers.store(out_s, r1) ; _ : void = std.jump_to(l_end)
+	l_2 : std.label = std.place_label() ; v2 : std.u64 = 30 ; r2 : std.u64 = std.comptime_to_runtime(v2) ; _ : std.u64 = std.pointers.store(out_s, r2) ; _ : void = std.jump_to(l_end)
+	l_3 : std.label = std.place_label() ; v3 : std.u64 = 40 ; r3 : std.u64 = std.comptime_to_runtime(v3) ; _ : std.u64 = std.pointers.store(out_s, r3) ; _ : void = std.jump_to(l_end)
+	l_4 : std.label = std.place_label() ; v4 : std.u64 = 50 ; r4 : std.u64 = std.comptime_to_runtime(v4) ; _ : std.u64 = std.pointers.store(out_s, r4) ; _ : void = std.jump_to(l_end)
+	l_5 : std.label = std.place_label() ; v5 : std.u64 = 60 ; r5 : std.u64 = std.comptime_to_runtime(v5) ; _ : std.u64 = std.pointers.store(out_s, r5) ; _ : void = std.jump_to(l_end)
+	l_def : std.label = std.place_label() ; vd : std.u64 = 99 ; rd : std.u64 = std.comptime_to_runtime(vd) ; _ : std.u64 = std.pointers.store(out_s, rd)
 	l_end : std.label = std.place_label()
-	ans : std.numbers.u64 = std.pointers.load(out_s)
+	ans : std.u64 = std.pointers.load(out_s)
 	_ : _ = std.return(ans)
 }}
 
@@ -1425,8 +1425,8 @@ annotate_one : annotate_one_t = {{
 	s_l3 : compiler.byte_pointer = "l_3" ; s_l4 : compiler.byte_pointer = "l_4" ; s_l5 : compiler.byte_pointer = "l_5"
 	sw : compiler.entity = find_stmt(blk, s_sw)
 	_ : void = jt.mark_switch(sw, jt.policies.speed, std.false)
-	k0 : std.numbers.i64 = 0 ; k1 : std.numbers.i64 = 1 ; k2 : std.numbers.i64 = 2
-	k3 : std.numbers.i64 = 3 ; k4 : std.numbers.i64 = 4 ; k5 : std.numbers.i64 = 5
+	k0 : std.i64 = 0 ; k1 : std.i64 = 1 ; k2 : std.i64 = 2
+	k3 : std.i64 = 3 ; k4 : std.i64 = 4 ; k5 : std.i64 = 5
 	e_c0 : compiler.entity = find_stmt(blk, s_c0) ; e_l0 : compiler.entity = find_stmt(blk, s_l0) ; _ : void = jt.mark_switch_case(e_c0, k0, k0, e_l0)
 	e_c1 : compiler.entity = find_stmt(blk, s_c1) ; e_l1 : compiler.entity = find_stmt(blk, s_l1) ; _ : void = jt.mark_switch_case(e_c1, k1, k1, e_l1)
 	e_c2 : compiler.entity = find_stmt(blk, s_c2) ; e_l2 : compiler.entity = find_stmt(blk, s_l2) ; _ : void = jt.mark_switch_case(e_c2, k2, k2, e_l2)
@@ -1465,42 +1465,42 @@ run_pass_test : run_pass_test_t = {{
 }}
 
 pass_ok : std.u1 = run_pass_test()
-pass_msg : std.c_string = "lower_switches / OPT-Block check failed"
+pass_msg : std.null_terminated_string = "lower_switches / OPT-Block check failed"
 _ : std.u1 = std.diagnostics.assert(pass_ok, pass_msg)
 
 // Runtime parity check: `sw_fast(i) == sw_ct(i)` for i=0..6 and sum = 309 each -> 618 total.
-s_acc : u64_ptr = std.stack.allocate(std.numbers.u64)
-z0 : std.numbers.u64 = 0 ; rz0 : std.numbers.u64 = std.comptime_to_runtime(z0)
-_ : std.numbers.u64 = std.pointers.store(s_acc, rz0)
-s_i : u64_ptr = std.stack.allocate(std.numbers.u64)
-_ : std.numbers.u64 = std.pointers.store(s_i, rz0)
-c1 : std.numbers.u64 = 1 ; r1 : std.numbers.u64 = std.comptime_to_runtime(c1)
-c7 : std.numbers.u64 = 7 ; r7 : std.numbers.u64 = std.comptime_to_runtime(c7)
-lc : block = {{ i : std.numbers.u64 = std.pointers.load(s_i) ; ok : std.u1 = std.integer.is_less(i, r7) ; _ : _ = std.block_result(ok) ; }}
+s_acc : u64_ptr = std.stack.allocate(std.u64)
+z0 : std.u64 = 0 ; rz0 : std.u64 = std.comptime_to_runtime(z0)
+_ : std.u64 = std.pointers.store(s_acc, rz0)
+s_i : u64_ptr = std.stack.allocate(std.u64)
+_ : std.u64 = std.pointers.store(s_i, rz0)
+c1 : std.u64 = 1 ; r1 : std.u64 = std.comptime_to_runtime(c1)
+c7 : std.u64 = 7 ; r7 : std.u64 = std.comptime_to_runtime(c7)
+lc : block = {{ i : std.u64 = std.pointers.load(s_i) ; ok : std.u1 = std.integer.is_less(i, r7) ; _ : _ = std.block_result(ok) ; }}
 lb : block = {{
-	i : std.numbers.u64 = std.pointers.load(s_i)
-	vf : std.numbers.u64 = sw_fast(i)
-	vc : std.numbers.u64 = sw_ct(i)
-	cur : std.numbers.u64 = std.pointers.load(s_acc)
-	t1 : std.numbers.u64 = std.integer.add(cur, vf)
-	t2 : std.numbers.u64 = std.integer.add(t1, vc)
-	_ : std.numbers.u64 = std.pointers.store(s_acc, t2)
-	ni : std.numbers.u64 = std.integer.add(i, r1)
-	_ : std.numbers.u64 = std.pointers.store(s_i, ni)
+	i : std.u64 = std.pointers.load(s_i)
+	vf : std.u64 = sw_fast(i)
+	vc : std.u64 = sw_ct(i)
+	cur : std.u64 = std.pointers.load(s_acc)
+	t1 : std.u64 = std.integer.add(cur, vf)
+	t2 : std.u64 = std.integer.add(t1, vc)
+	_ : std.u64 = std.pointers.store(s_acc, t2)
+	ni : std.u64 = std.integer.add(i, r1)
+	_ : std.u64 = std.pointers.store(s_i, ni)
 	_ : _ = std.block_result(std.nothing)
 }}
 _ : void = std.while(lc, lb)
-tot : std.numbers.u64 = std.pointers.load(s_acc)
-exp : std.numbers.u64 = 618 ; rexp : std.numbers.u64 = std.comptime_to_runtime(exp)
+tot : std.u64 = std.pointers.load(s_acc)
+exp : std.u64 = 618 ; rexp : std.u64 = std.comptime_to_runtime(exp)
 ok : std.u1 = std.integer.is_equal(tot, rexp)
-ok_s : std.c_string = "pass_ok\\n"
-bad_s : std.c_string = "pass_bad\\n"
-st_ok : std.c_string = std.static.allocate_read_only(ok_s)
-st_bad : std.c_string = std.static.allocate_read_only(bad_s)
-rt_ok : std.c_string = std.comptime_to_runtime(st_ok)
-rt_bad : std.c_string = std.comptime_to_runtime(st_bad)
-p_ok : block = {{ _ : std.numbers.i64 = std.os.files.print(rt_ok) ; _ : _ = std.block_result(std.nothing) ; }}
-p_bad : block = {{ _ : std.numbers.i64 = std.os.files.print(rt_bad) ; _ : _ = std.block_result(std.nothing) ; }}
+ok_s : std.null_terminated_string = "pass_ok\\n"
+bad_s : std.null_terminated_string = "pass_bad\\n"
+st_ok : std.null_terminated_string = std.static.allocate_read_only(ok_s)
+st_bad : std.null_terminated_string = std.static.allocate_read_only(bad_s)
+rt_ok : std.null_terminated_string = std.comptime_to_runtime(st_ok)
+rt_bad : std.null_terminated_string = std.comptime_to_runtime(st_bad)
+p_ok : block = {{ _ : std.i64 = std.os.files.print(rt_ok) ; _ : _ = std.block_result(std.nothing) ; }}
+p_bad : block = {{ _ : std.i64 = std.os.files.print(rt_bad) ; _ : _ = std.block_result(std.nothing) ; }}
 _ : void = std.if(ok, p_ok, p_bad)
 ec0 : std.u8 = 0 ; rec0 : std.u8 = std.comptime_to_runtime(ec0)
 _ : void = std.os.process.exit(rec0)

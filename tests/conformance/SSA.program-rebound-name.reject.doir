@@ -1,6 +1,6 @@
 // SSA: a binding is bound exactly once; a second declaration of `y` does not reassign it.
 f : (v: std.u8) -> std.u8 = {
-	y : std.u8 = std.copy(std.u8, v)
+	y : std.u8 = std.copy(v)
 	y : std.u8 = std.add(y, v)
 	_ : _ = std.return(y)
 }

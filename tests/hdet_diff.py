@@ -28,6 +28,7 @@ NATIVE_PROGRAMS = (
 	"hello.doir",
 	"calls.doir",
 	"compute.doir",
+	"compiles.doir",
 	"freestanding_elf.doir",
 	"freestanding_hex.doir",
 	"freestanding_flat.doir",

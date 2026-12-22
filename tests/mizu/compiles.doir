@@ -1,0 +1,103 @@
+// Speculative validity probes (`C-Compiles`) on Mizu:
+// concrete top-level probes, side-effect rollback, and per-specialization runtime branching via `std.compiles` + `std.if`.
+// expect: u64 = 1
+// expect: u64 = 0
+// expect: u64 = 128
+// expect: u64 = 11
+// expect: u64 = 42
+// expect: u64 = 99
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
+
+OuterPair : type = {
+	tag : std.u8
+	value : std.u64
+}
+
+p_ok : block = {
+	a : std.u64 = 1
+	b : std.u64 = 2
+	c : std.u64 = std.integer.add(a, b)
+}
+p_bad : block = {
+	a : std.f64 = 1.0
+	b : std.f64 = 2.0
+	c : std.f64 = std.integer.add(a, b)
+}
+p_pack : block = {
+	_ : type = std.types.packed(OuterPair)
+	sz : std.pointer_sized = std.types.size_bits(OuterPair)
+}
+
+r_ok : std.u1 = std.compiles(p_ok)
+r_bad : std.u1 = std.compiles(p_bad)
+r_pack : std.u1 = std.compiles(p_pack)
+outer_bits : std.pointer_sized = std.types.size_bits(OuterPair)
+
+w_ok : std.u64 = std.numbers.widen(r_ok)
+w_bad : std.u64 = std.numbers.widen(r_bad)
+rt_ok : std.u64 = std.comptime_to_runtime(w_ok)
+rt_bad : std.u64 = std.comptime_to_runtime(w_bad)
+rt_bits : std.u64 = std.comptime_to_runtime(outer_bits)
+_ : _ = mizu.debug_print(rt_ok)
+_ : _ = mizu.debug_print(rt_bad)
+_ : _ = mizu.debug_print(rt_bits)
+
+classify_t : type = (T: deduced type, a: T, b: T) -> std.u64
+_ : type = std.types.never_comptime(classify_t)
+classify : classify_t = {
+	p_int : block = {
+		s : T = std.bitwise_and(a, b)
+	}
+	p_flt : block = {
+		s : T = std.float.add(a, b)
+	}
+	is_int : std.u1 = std.compiles(p_int)
+	is_flt : std.u1 = std.compiles(p_flt)
+
+	on_int : block = {
+		anded : T = std.bitwise_and(a, b)
+		sum : T = std.integer.add(a, b)
+		combined : T = std.integer.add(anded, sum)
+		_ : _ = std.block_result(combined)
+	}
+	on_flt : block = {
+		sum : T = std.float.add(a, b)
+		as_u64 : std.u64 = std.numbers.float_convert(sum)
+		_ : _ = std.block_result(as_u64)
+	}
+	on_other : block = {
+		k99 : std.u64 = 99
+		rt99 : std.u64 = std.comptime_to_runtime(k99)
+		_ : _ = std.block_result(rt99)
+	}
+	non_int : block = {
+		r : std.u64 = std.if(is_flt, on_flt, on_other)
+		_ : _ = std.block_result(r)
+	}
+	ans : std.u64 = std.if(is_int, on_int, non_int)
+	_ : _ = std.return(ans)
+}
+
+k6 : std.u64 = 6
+k3 : std.u64 = 3
+rt6 : std.u64 = std.comptime_to_runtime(k6)
+rt3 : std.u64 = std.comptime_to_runtime(k3)
+res_int : std.u64 = classify(rt6, rt3)
+
+f12 : std.f64 = 12.0
+f30 : std.f64 = 30.0
+rtf12 : std.f64 = std.comptime_to_runtime(f12)
+rtf30 : std.f64 = std.comptime_to_runtime(f30)
+res_flt : std.u64 = classify(rtf12, rtf30)
+
+pair_ptr_t : type = std.types.pointer(OuterPair)
+p1_slot : pair_ptr_t = std.stack.allocate(OuterPair)
+p2_slot : pair_ptr_t = std.stack.allocate(OuterPair)
+p1_val : OuterPair = std.pointers.load(p1_slot)
+p2_val : OuterPair = std.pointers.load(p2_slot)
+res_pair : std.u64 = classify(p1_val, p2_val)
+
+_ : _ = mizu.debug_print(res_int)
+_ : _ = mizu.debug_print(res_flt)
+_ : _ = mizu.debug_print(res_pair)
+_ : _ = std.halt()

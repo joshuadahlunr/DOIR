@@ -94,7 +94,7 @@ DOIR levels play the role of dialects.
 
 **Swift SIL ownership SSA (OSSA).**
 Each value is owned or guaranteed (borrowed), borrow scopes are explicit, and a verifier rejects use-after-consume and leaks.
-This makes `V-Move` invalidation and `std.pointers.read_only` IR invariants instead of ad hoc dataflow checks, and makes copy/move elimination nearly free.
+This makes `V-Move` invalidation and `std.types.read_only` IR invariants instead of ad hoc dataflow checks, and makes copy/move elimination nearly free.
 
 **Zig InternPool and Sema.**
 Zig's Sema interprets untyped ZIR, running comptime and generic instantiation inline, and emits typed AIR: the closest working analog of DOIR comptime.

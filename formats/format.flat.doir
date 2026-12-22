@@ -20,10 +20,76 @@ export object : namespace = {
 }
 
 export compiler_impl : namespace = {
-	// Writes the image as it was placed, needing no header.
+	// Writes the image as it was placed, including any custom placed sections at their offsets relative to `object.image`.
 	write_object : () -> compiler.pointer_sized = {
-		_ : compiler.section = compiler.emit_artifact(object.image, output_path)
-		files : compiler.pointer_sized = 1
-		_ : _ = std.return(files)
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		four : compiler.pointer_sized = 4
+		nothing : void = void()
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		sec_cnt : compiler.pointer_sized = compiler.sections.count()
+		has_extra : machine.u1 = std.integer.is_greater(sec_cnt, one)
+		multi_b : block = {
+			out_nm : compiler.byte_pointer = "flat_out"
+			out : compiler.section = compiler.sections.make(out_nm, zero, one)
+			base_addr : compiler.pointer_sized = compiler.sections.address(object.image)
+			_ : compiler.section = compiler.sections.copy(out, object.image)
+			si_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(si_c, zero)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(si_c)
+				go : machine.u1 = std.integer.is_less(i, sec_cnt)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(si_c)
+				sec : compiler.section = compiler.sections.at(i)
+				is_img : machine.u1 = std.integer.is_equal(sec, object.image)
+				not_img : machine.u1 = std.logical_not(is_img)
+				ssz : compiler.pointer_sized = compiler.sections.size(sec)
+				has_sz : machine.u1 = std.integer.is_greater(ssz, zero)
+				want : machine.u1 = std.logical_and(not_img, has_sz)
+				copy_b : block = {
+					saddr : compiler.pointer_sized = compiler.sections.address(sec)
+					rel_off : compiler.pointer_sized = std.integer.subtract(saddr, base_addr)
+					cur_sz : compiler.pointer_sized = compiler.sections.size(out)
+					need_pad : machine.u1 = std.integer.is_greater(rel_off, cur_sz)
+					pad_b : block = {
+						pad_len : compiler.pointer_sized = std.integer.subtract(rel_off, cur_sz)
+						_ : compiler.pointer_sized = compiler.reserve(out, pad_len)
+						_ : _ = std.block_result(nothing)
+					}
+					sk_p : block = { _ : _ = std.block_result(nothing) ; }
+					_ : void = std.if(need_pad, pad_b, sk_p)
+					cflags : compiler.pointer_sized = compiler.sections.flags(sec)
+					zbit : compiler.pointer_sized = std.integer.bitwise_and(cflags, four)
+					is_zf : machine.u1 = std.integer.is_not_equal(zbit, zero)
+					zf_b : block = {
+						_ : compiler.pointer_sized = compiler.reserve(out, ssz)
+						_ : _ = std.block_result(nothing)
+					}
+					nb_b : block = {
+						_ : compiler.section = compiler.sections.copy(out, sec)
+						_ : _ = std.block_result(nothing)
+					}
+					_ : void = std.if(is_zf, zf_b, nb_b)
+					_ : _ = std.block_result(nothing)
+				}
+				sk : block = { _ : _ = std.block_result(nothing) ; }
+				_ : void = std.if(want, copy_b, sk)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(si_c, ni)
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : compiler.section = compiler.emit_artifact(out, output_path)
+			_ : _ = std.block_result(nothing)
+		}
+		single_b : block = {
+			_ : compiler.section = compiler.emit_artifact(object.image, output_path)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_extra, multi_b, single_b)
+		_ : _ = std.return(one)
 	}
 }

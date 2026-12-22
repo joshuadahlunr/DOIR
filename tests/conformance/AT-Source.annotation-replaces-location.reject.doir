@@ -5,5 +5,5 @@ where : std.meta.source_location.location = std.meta.source_location.get(e)
 line : std.pointer_sized = std.meta.source_location.start_line(where)
 written : std.pointer_sized = 2
 same : std.u1 = std.is_equal(line, written)
-message : std.c_string = "AT-Source: the annotation moved x to line 1, so this assertion fails"
+message : std.null_terminated_string = "AT-Source: the annotation moved x to line 1, so this assertion fails"
 _ : void = std.diagnostics.assert(same, message)

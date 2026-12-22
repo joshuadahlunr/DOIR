@@ -10,6 +10,6 @@ first_byte : () -> std.u8 = {
 got : std.u8 = first_byte()
 zero : std.u8 = 0
 is_zero : std.u1 = std.is_equal(got, zero)
-message : std.c_string = "H-Target: the target is little-endian, so the first byte is 1 and this assertion fails"
+message : std.null_terminated_string = "H-Target: the target is little-endian, so the first byte is 1 and this assertion fails"
 _ : void = std.diagnostics.assert(is_zero, message)
 _ : _ = std.halt()

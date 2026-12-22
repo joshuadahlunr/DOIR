@@ -41,7 +41,7 @@ struct Record {
 
 /// Which part of a declaration the parser was reading when a syntax error stopped it, so the error can say what belongs there.
 enum Reading : ubyte {
-	declaration, /// The start of a declaration: its name, or `export` or `language`.
+	declaration, /// The start of a declaration: its name, or `export`, `internal` or `language`.
 	colon, /// After a declaration's name, where `:` goes.
 	type, /// After `:`, where the declared type goes.
 	afterType, /// After the declared type: `=` and a value, or the end of the declaration.
@@ -154,7 +154,7 @@ private size_t strayTerminator(ref const Syntax syntax, const(char)[] source, Sy
 private bool startsNextDeclaration(ref const Syntax syntax, SyntaxError error) {
 	if (error.kind != SyntaxError.Kind.syntax || (error.where != Reading.afterValue && error.where != Reading.afterType)) return false;
 	size_t i = error.token;
-	if (syntax.tokens[i].kind == doir.core.syntax.lexer.TokenKind.keyword) ++i; // `export`, the only keyword before a name
+	if (syntax.tokens[i].kind == doir.core.syntax.lexer.TokenKind.keyword) ++i; // `export` or `internal`
 	while (doir.core.syntax.lexer.isTrivia(syntax.tokens[i].kind)) ++i;
 	if (syntax.tokens[i].kind != doir.core.syntax.lexer.TokenKind.identifier) return false;
 	do ++i;
@@ -322,6 +322,7 @@ private immutable string[doir.core.syntax.lexer.TokenKind.max + 1] spelling = [
 	doir.core.syntax.lexer.TokenKind.rightBrace: "`}`",
 	doir.core.syntax.lexer.TokenKind.arrow: "`->`",
 	doir.core.syntax.lexer.TokenKind.semicolon: "`;`",
+	doir.core.syntax.lexer.TokenKind.dot: "`.`",
 	doir.core.syntax.lexer.TokenKind.sourceInfo: "a source annotation",
 	doir.core.syntax.lexer.TokenKind.languageBody: "a braced block",
 ];
@@ -333,7 +334,7 @@ private immutable string[doir.core.syntax.lexer.TokenKind.max + 1] closing = [
 	doir.core.syntax.lexer.TokenKind.rawString: "close the raw string with the same run of quotes that opens it",
 	doir.core.syntax.lexer.TokenKind.longComment: "close the comment with `*/`",
 	doir.core.syntax.lexer.TokenKind.sourceInfo: "finish the source annotation, as in `<\"file.doir\":1:1>`",
-	doir.core.syntax.lexer.TokenKind.languageBody: "close the block with `}`",
+	doir.core.syntax.lexer.TokenKind.languageBody: "close the block with `}` or the matching run of quotes",
 ];
 
 // Where each `Reading` is, as a message ends: "unexpected '{' after the declared type".
@@ -567,7 +568,7 @@ fp.string.String explain(ref const Syntax syntax, const(char)[] source, SyntaxEr
 	if (splitArrowHead(syntax, source, error) != fp.pointer.notFound) return fp.string.clone("An arrow is the two characters `->` written together, as in `(a: std.u8) -> std.u8`. With a space between them, DOIR reads `-` and `>` as two characters, and neither means anything alone.").get(fp.string.String.init);
 	if (startsNextDeclaration(syntax, error)) return fp.string.clone("A declaration ends at the end of its line or at `;`, so the next one cannot start on the same line until something ends this one, as in `a : std.u8 = 1; b : std.u8 = 2`.").get(fp.string.String.init);
 	if (strayTerminator(syntax, source, error) != fp.pointer.notFound) return fp.string.clone("A declaration ends at the first `;` or line break after it, so a second `;` has no declaration to end. One is enough, as in `count : std.u8 = 5;`, and none is needed at the end of a line.").get(fp.string.String.init);
-	if (token.kind == doir.core.syntax.lexer.TokenKind.invalid) return fp.string.clone("DOIR code is made of names, constants, comments and the punctuation `:`, `=`, `,`, `(`, `)`, `{`, `}`, `->` and `;`. A stray character is often left over from another language or from pasted text.").get(fp.string.String.init);
+	if (token.kind == doir.core.syntax.lexer.TokenKind.invalid) return fp.string.clone("DOIR code is made of names, constants, comments and the punctuation `:`, `=`, `,`, `.`, `(`, `)`, `{`, `}`, `->` and `;`. A stray character is often left over from another language or from pasted text.").get(fp.string.String.init);
 	final switch (error.where) {
 		case Reading.declaration, Reading.colon, Reading.type, Reading.afterType, Reading.value, Reading.afterValue:
 			return explainDeclaration(syntax, source, error, token);
@@ -621,7 +622,7 @@ private fp.string.String explainCompound(Reading where) {
 		case Reading.block:
 			return fp.string.clone("Every `{` needs a matching `}`. The declarations between them belong to the block, one per line or separated by `;`.").get(fp.string.String.init);
 		default:
-			return fp.string.clone("A `language` block is written `language \"name\" { ... }`: the language's name in quotes, then its code in braces.").get(fp.string.String.init);
+			return fp.string.clone("A `language` block is written `language \"name\" { ... }` or `language \"name\" \"\"\"...\"\"\"`: the language's name in quotes, then its code in braces or raw quotes.").get(fp.string.String.init);
 	}
 }
 

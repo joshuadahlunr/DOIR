@@ -434,6 +434,270 @@ Answer wouldOverflow(Operation operation, Number numberType, ulong leftBits, ulo
 }
 
 
+// --- bit manipulation, widening multiply, carry/borrow, and float math -------
+
+/// Extended bit-manipulation and widening integer operations (`std.integer.*`).
+enum BitOp : ubyte {
+	leadingZeros, /// Number of leading zero bits (`width` when zero).
+	trailingZeros, /// Number of trailing zero bits (`width` when zero).
+	countOnes, /// Population count of set bits.
+	byteSwap, /// Byte-order reversal (`width` must be a multiple of 8).
+	rotateLeft, /// Bitwise rotate left modulo `width`.
+	rotateRight, /// Bitwise rotate right modulo `width`.
+	multiplyHigh, /// Upper `width` bits of the `2*width`-bit product (respecting `signed`).
+}
+
+/// Evaluates an extended integer bit/multiply primitive on `width`-bit integer `numberType`.
+///
+/// Params:
+///   operation = Which bit or widening-multiply operation to evaluate.
+///   numberType = Integer type descriptor (`1..64` bits).
+///   leftBits = First operand bits.
+///   rightBits = Second operand bits (used by rotates and `multiplyHigh`).
+///
+/// Returns: Result `Answer` (`Status.unsupported` on float or out-of-range width).
+/// Examples:
+/// ---
+/// immutable u32 = Number(32, false, false);
+/// assert(evaluateBitOp(BitOp.leadingZeros, u32, 0x0010_0000) == Answer(11));
+/// assert(evaluateBitOp(BitOp.countOnes, u32, 0xF00D) == Answer(7));
+/// assert(evaluateBitOp(BitOp.byteSwap, u32, 0x1234_5678) == Answer(0x7856_3412));
+/// ---
+Answer evaluateBitOp(BitOp operation, Number numberType, ulong leftBits, ulong rightBits = 0) {
+	if (numberType.float_ || numberType.width == 0 || numberType.width > 64) return Answer(0, Status.unsupported);
+	immutable mask = maskOf(numberType.width);
+	immutable value = leftBits & mask;
+	final switch (operation) {
+		case BitOp.leadingZeros:
+			if (value == 0) return Answer(numberType.width);
+			ulong count = 0;
+			for (ulong bit = numberType.width; bit > 0; --bit) {
+				if (((value >> (bit - 1)) & 1) != 0) break;
+				++count;
+			}
+			return Answer(count);
+		case BitOp.trailingZeros:
+			if (value == 0) return Answer(numberType.width);
+			ulong count = 0;
+			while (count < numberType.width && ((value >> count) & 1) == 0) ++count;
+			return Answer(count);
+		case BitOp.countOnes:
+			ulong total = 0;
+			ulong remaining = value;
+			while (remaining != 0) {
+				remaining &= remaining - 1;
+				++total;
+			}
+			return Answer(total);
+		case BitOp.byteSwap:
+			if ((numberType.width % 8) != 0) return Answer(0, Status.unsupported);
+			immutable bytes = numberType.width / 8;
+			ulong swapped = 0;
+			foreach (i; 0 .. bytes)
+				swapped |= ((value >> (i * 8)) & 0xFF) << ((bytes - 1 - i) * 8);
+			return Answer(swapped & mask);
+		case BitOp.rotateLeft, BitOp.rotateRight:
+			immutable shift = (rightBits & mask) % numberType.width;
+			if (shift == 0) return Answer(value);
+			immutable rotated = operation == BitOp.rotateLeft
+				? ((value << shift) | (value >> (numberType.width - shift)))
+				: ((value >> shift) | (value << (numberType.width - shift)));
+			return Answer(rotated & mask);
+		case BitOp.multiplyHigh:
+			return evaluateMultiplyHigh(numberType, value, rightBits & mask);
+	}
+}
+
+private Answer evaluateMultiplyHigh(Number numberType, ulong leftBits, ulong rightBits) {
+	immutable mask = maskOf(numberType.width);
+	if (numberType.width < 64) {
+		if (!numberType.signed) return Answer(((leftBits * rightBits) >> numberType.width) & mask);
+		immutable long product = signedOf(leftBits, numberType.width) * signedOf(rightBits, numberType.width);
+		return Answer((cast(ulong) (product >> numberType.width)) & mask);
+	}
+	immutable ulong aLo = leftBits & 0xFFFF_FFFF, aHi = leftBits >> 32;
+	immutable ulong bLo = rightBits & 0xFFFF_FFFF, bHi = rightBits >> 32;
+	immutable ulong p0 = aLo * bLo, p1 = aHi * bLo, p2 = aLo * bHi, p3 = aHi * bHi;
+	immutable ulong middle = (p0 >> 32) + (p1 & 0xFFFF_FFFF) + (p2 & 0xFFFF_FFFF);
+	ulong high = p3 + (p1 >> 32) + (p2 >> 32) + (middle >> 32);
+	if (numberType.signed) {
+		if (cast(long) leftBits < 0) high -= rightBits;
+		if (cast(long) rightBits < 0) high -= leftBits;
+	}
+	return Answer(high);
+}
+
+/// Incoming carry or borrow bit for `evaluateAddWithCarry` and `evaluateSubtractWithBorrow`.
+enum CarryFlag : ubyte {
+	clear = 0, /// No incoming carry or borrow.
+	set = 1, /// Incoming carry or borrow of 1.
+}
+
+/// Result of a carry/borrow arithmetic step: low `width` bits plus outgoing flag.
+struct CarryAnswer {
+	Answer answer; /// Low `width` bits and definedness status.
+	bool carry; /// Outgoing unsigned carry or borrow bit.
+}
+
+/// Evaluates `a + b + carryIn` at `numberType.width`, returning the low bits and outgoing unsigned carry (`std.integer.add_with_carry`).
+///
+/// Params:
+///   numberType = Integer type descriptor (`1..64` bits).
+///   leftBits = First addend bits.
+///   rightBits = Second addend bits.
+///   carryIn = Incoming carry bit.
+///
+/// Returns: Low `width` bits and outgoing carry in a `CarryAnswer`.
+/// Examples:
+/// ---
+/// immutable sum = evaluateAddWithCarry(Number(8, false, false), 200, 100, CarryFlag.set);
+/// assert(sum.answer == Answer(45));
+/// assert(sum.carry);
+/// ---
+CarryAnswer evaluateAddWithCarry(Number numberType, ulong leftBits, ulong rightBits, CarryFlag carryIn) {
+	if (numberType.float_ || numberType.width == 0 || numberType.width > 64)
+		return CarryAnswer(Answer(0, Status.unsupported), false);
+	immutable mask = maskOf(numberType.width);
+	immutable aVal = leftBits & mask;
+	immutable bVal = rightBits & mask;
+	immutable ulong cVal = carryIn == CarryFlag.set ? 1UL : 0UL;
+	if (numberType.width < 64) {
+		immutable sum = aVal + bVal + cVal;
+		return CarryAnswer(Answer(sum & mask), (sum >> numberType.width) != 0);
+	}
+	immutable sum1 = aVal + bVal;
+	immutable sum2 = sum1 + cVal;
+	return CarryAnswer(Answer(sum2), sum1 < aVal || sum2 < sum1);
+}
+
+/// Evaluates `a - b - borrowIn` at `numberType.width`, returning the low bits and outgoing unsigned borrow (`std.integer.subtract_with_borrow`).
+///
+/// Params:
+///   numberType = Integer type descriptor (`1..64` bits).
+///   leftBits = Minuend bits.
+///   rightBits = Subtrahend bits.
+///   borrowIn = Incoming borrow bit.
+///
+/// Returns: Low `width` bits and outgoing borrow in a `CarryAnswer`.
+/// Examples:
+/// ---
+/// immutable diff = evaluateSubtractWithBorrow(Number(8, false, false), 10, 20, CarryFlag.clear);
+/// assert(diff.answer == Answer(246));
+/// assert(diff.carry);
+/// ---
+CarryAnswer evaluateSubtractWithBorrow(Number numberType, ulong leftBits, ulong rightBits, CarryFlag borrowIn) {
+	if (numberType.float_ || numberType.width == 0 || numberType.width > 64)
+		return CarryAnswer(Answer(0, Status.unsupported), false);
+	immutable mask = maskOf(numberType.width);
+	immutable aVal = leftBits & mask;
+	immutable bVal = rightBits & mask;
+	immutable ulong cVal = borrowIn == CarryFlag.set ? 1UL : 0UL;
+	immutable diff1 = aVal - bVal;
+	immutable diff2 = diff1 - cVal;
+	return CarryAnswer(Answer(diff2 & mask), aVal < bVal || diff1 < cVal);
+}
+
+/// Extended IEEE 754 floating-point operations (`std.float.*`).
+enum FloatExtraOp : ubyte {
+	abs, /// Clears the sign bit.
+	copysign, /// Combines magnitude of `a` with sign of `b`.
+	floor, /// Rounds toward negative infinity.
+	ceil, /// Rounds toward positive infinity.
+	trunc, /// Rounds toward zero.
+	round, /// Rounds to nearest integer, ties away from zero.
+	fma, /// Single-rounding fused multiply-add `a * b + c`.
+}
+
+private ulong ieeeRoundBits(ulong bits, ulong width, ulong expBits, ulong mantBits, FloatExtraOp mode) {
+	immutable ulong signMask = 1UL << (width - 1);
+	immutable ulong signBit = bits & signMask;
+	immutable ulong absBits = bits & ~signMask;
+	immutable ulong expMask = (1UL << expBits) - 1;
+	immutable long bias = cast(long) ((1UL << (expBits - 1)) - 1);
+	immutable ulong rawExp = (absBits >> mantBits) & expMask;
+	if (rawExp == expMask) return bits;
+	immutable long unbiased = cast(long) rawExp - bias;
+	if (unbiased >= cast(long) mantBits) return bits;
+	immutable ulong oneBits = (cast(ulong) bias) << mantBits;
+	if (unbiased < 0) {
+		if (absBits == 0) return signBit;
+		if (mode == FloatExtraOp.floor) return signBit != 0 ? (signBit | oneBits) : signBit;
+		if (mode == FloatExtraOp.ceil) return signBit == 0 ? oneBits : signBit;
+		if (mode == FloatExtraOp.round) return unbiased == -1 ? (signBit | oneBits) : signBit;
+		return signBit;
+	}
+	immutable ulong fracBits = mantBits - cast(ulong) unbiased;
+	immutable ulong fracMask = (1UL << fracBits) - 1;
+	immutable ulong frac = bits & fracMask;
+	immutable ulong truncated = bits & ~fracMask;
+	if (mode == FloatExtraOp.trunc) return truncated;
+	if (mode == FloatExtraOp.floor) return (signBit != 0 && frac != 0) ? (truncated + (1UL << fracBits)) : truncated;
+	if (mode == FloatExtraOp.ceil) return (signBit == 0 && frac != 0) ? (truncated + (1UL << fracBits)) : truncated;
+	immutable ulong halfBit = 1UL << (fracBits - 1);
+	return (frac & halfBit) != 0 ? (truncated + (1UL << fracBits)) : truncated;
+}
+
+private double fmaDoubleExact(double aVal, double bVal, double cVal) {
+	if (aVal != aVal || bVal != bVal || cVal != cVal) return aVal * bVal + cVal;
+	immutable double prod = aVal * bVal;
+	immutable bool infProd = prod == double.infinity || prod == -double.infinity;
+	immutable bool infC = cVal == double.infinity || cVal == -double.infinity;
+	if (infProd || infC || prod == 0.0 || cVal == 0.0) return prod + cVal;
+	// Dekker exact 2-product (`a * b = pHi + pLo`) + Knuth TwoSum (`pHi + c = sHi + sLo`).
+	enum double splitFactor = 134_217_729.0; // 2^27 + 1
+	immutable double aTemp = splitFactor * aVal;
+	immutable double aHi = aTemp - (aTemp - aVal);
+	immutable double aLo = aVal - aHi;
+	immutable double bTemp = splitFactor * bVal;
+	immutable double bHi = bTemp - (bTemp - bVal);
+	immutable double bLo = bVal - bHi;
+	if (aHi != aHi || bHi != bHi) return prod + cVal;
+	immutable double pLo = ((aHi * bHi - prod) + aHi * bLo + aLo * bHi) + aLo * bLo;
+	immutable double sHi = prod + cVal;
+	immutable double vTerm = sHi - prod;
+	immutable double sLo = (prod - (sHi - vTerm)) + (cVal - vTerm);
+	return sHi + (pLo + sLo);
+}
+
+/// Evaluates an extended IEEE 754 floating-point primitive on `f16`, `bf16`, `f32`, or `f64` (`std.float.*`).
+///
+/// Params:
+///   operation = Which floating-point operation to evaluate.
+///   numberType = Float type descriptor (`f16`, `bf16`, `f32`, `f64`).
+///   aBits = First operand bits.
+///   bBits = Second operand bits (`copysign`, `fma`).
+///   cBits = Third operand bits (`fma`).
+///
+/// Returns: Result `Answer` (`Status.unsupported` on non-float or unsupported float format).
+/// Examples:
+/// ---
+/// immutable f64 = Number(64, false, true);
+/// immutable ulong negTwo = 0xC000_0000_0000_0000;
+/// assert(evaluateFloatExtra(FloatExtraOp.abs, f64, negTwo) == Answer(0x4000_0000_0000_0000));
+/// ---
+Answer evaluateFloatExtra(FloatExtraOp operation, Number numberType, ulong aBits, ulong bBits = 0, ulong cBits = 0) {
+	if (!numberType.float_ || !isSupportedFloat(numberType) || numberType.extendedFloat)
+		return Answer(0, Status.unsupported);
+	immutable mask = maskOf(numberType.width);
+	immutable ulong signMask = 1UL << (numberType.width - 1);
+	aBits &= mask;
+	bBits &= mask;
+	cBits &= mask;
+	if (operation == FloatExtraOp.abs) return Answer(aBits & ~signMask);
+	if (operation == FloatExtraOp.copysign) return Answer((aBits & ~signMask) | (bBits & signMask));
+	if (operation == FloatExtraOp.fma) {
+		immutable double aVal = decodeFloat64(numberType, aBits);
+		immutable double bVal = decodeFloat64(numberType, bBits);
+		immutable double cVal = decodeFloat64(numberType, cBits);
+		immutable double result = fmaDoubleExact(aVal, bVal, cVal);
+		return Answer(encodeFloatBits(numberType, result));
+	}
+	immutable ulong expBits = numberType.width == 64 ? 11 : (numberType.width == 32 ? 8 : (numberType.bfloat ? 8 : 5));
+	immutable ulong mantBits = numberType.width - 1 - expBits;
+	return Answer(ieeeRoundBits(aBits, numberType.width, expBits, mantBits, operation) & mask);
+}
+
+
 @system unittest { // seeded: integer primitives at every width against an exact model in wide arithmetic
 	auto random = fp.algorithms.createRandom(0x0BE2);
 	foreach (round; 0 .. 20_000) {
@@ -512,4 +776,43 @@ Answer wouldOverflow(Operation operation, Number numberType, ulong leftBits, ulo
 	assert(evaluate(Operation.add, Number(65, false, false), 1, 2).status == Status.unsupported, "over-wide integer is unsupported");
 	assert(convert(Number(0, false, false), Number(8, false, false), 1).status == Status.unsupported, "converting from zero-width integer is unsupported");
 	assert(wouldOverflow(Operation.add, Number(65, false, false), 1, 2).status == Status.unsupported, "overflow check on over-wide integer is unsupported");
+
+	// Extended bit-manipulation, widening multiply, carry/borrow, and IEEE 754 float math.
+	immutable u64 = Number(64, false, false), i64 = Number(64, true, false), u16 = Number(16, false, false);
+	assert(evaluateBitOp(BitOp.leadingZeros, u64, 0) == Answer(64), "clz(0) == width");
+	assert(evaluateBitOp(BitOp.trailingZeros, u64, 0) == Answer(64), "ctz(0) == width");
+	assert(evaluateBitOp(BitOp.leadingZeros, u64, 1UL << 63) == Answer(0), "clz(MSB) == 0");
+	assert(evaluateBitOp(BitOp.trailingZeros, u64, 1UL << 12) == Answer(12), "ctz(1<<12) == 12");
+	assert(evaluateBitOp(BitOp.countOnes, u64, 0xAAAA_5555_FFFF_0000UL) == Answer(32), "popcount");
+	assert(evaluateBitOp(BitOp.byteSwap, u16, 0x1234) == Answer(0x3412), "bswap16");
+	assert(evaluateBitOp(BitOp.byteSwap, u64, 0x0102_0304_0506_0708UL) == Answer(0x0807_0605_0403_0201UL), "bswap64");
+	assert(evaluateBitOp(BitOp.rotateLeft, u16, 0x8001, 1) == Answer(0x0003), "rol16");
+	assert(evaluateBitOp(BitOp.rotateRight, u16, 0x8001, 1) == Answer(0xC000), "ror16");
+	assert(evaluateBitOp(BitOp.multiplyHigh, u64, ulong.max, ulong.max) == Answer(ulong.max - 1), "unsigned mulhi64");
+	assert(evaluateBitOp(BitOp.multiplyHigh, i64, cast(ulong) -2L, 3) == Answer(ulong.max), "signed mulhi64");
+	immutable adc = evaluateAddWithCarry(u64, ulong.max, 0, CarryFlag.set);
+	assert(adc.answer == Answer(0), "adc64 wraps with carry-in");
+	assert(adc.carry, "adc64 sets carry-out");
+	immutable sbb = evaluateSubtractWithBorrow(u64, 0, 0, CarryFlag.set);
+	assert(sbb.answer == Answer(ulong.max), "sbb64 wraps with borrow-in");
+	assert(sbb.carry, "sbb64 sets borrow-out");
+
+	immutable double neg25 = -2.5, pos25 = 2.5, neg3 = -3.0, neg2 = -2.0, pos3 = 3.0, pos2 = 2.0;
+	immutable ulong n25b = *(() @trusted => cast(ulong*) &neg25)(), p25b = *(() @trusted => cast(ulong*) &pos25)();
+	immutable ulong n3b = *(() @trusted => cast(ulong*) &neg3)(), n2b = *(() @trusted => cast(ulong*) &neg2)();
+	immutable ulong p3b = *(() @trusted => cast(ulong*) &pos3)(), p2b = *(() @trusted => cast(ulong*) &pos2)();
+	assert(evaluateFloatExtra(FloatExtraOp.abs, f64, n25b) == Answer(p25b), "fabs(-2.5) == 2.5");
+	assert(evaluateFloatExtra(FloatExtraOp.copysign, f64, p25b, n25b) == Answer(n25b), "copysign(2.5, -2.5) == -2.5");
+	assert(evaluateFloatExtra(FloatExtraOp.floor, f64, n25b) == Answer(n3b), "floor(-2.5) == -3.0");
+	assert(evaluateFloatExtra(FloatExtraOp.ceil, f64, n25b) == Answer(n2b), "ceil(-2.5) == -2.0");
+	assert(evaluateFloatExtra(FloatExtraOp.trunc, f64, n25b) == Answer(n2b), "trunc(-2.5) == -2.0");
+	assert(evaluateFloatExtra(FloatExtraOp.round, f64, n25b) == Answer(n3b), "round(-2.5) == -3.0");
+	assert(evaluateFloatExtra(FloatExtraOp.floor, f64, p25b) == Answer(p2b), "floor(2.5) == 2.0");
+	assert(evaluateFloatExtra(FloatExtraOp.ceil, f64, p25b) == Answer(p3b), "ceil(2.5) == 3.0");
+	assert(evaluateFloatExtra(FloatExtraOp.round, f64, p25b) == Answer(p3b), "round(2.5) == 3.0");
+	immutable double bigA = 1.0 + 2.220446049250313e-16, cancelC = -(1.0 + 4.440892098500626e-16); // (1 + 2^-52)^2 - (1 + 2^-51) == 2^-104
+	immutable ulong bigAb = *(() @trusted => cast(ulong*) &bigA)(), cancelCb = *(() @trusted => cast(ulong*) &cancelC)();
+	immutable fmaAns = evaluateFloatExtra(FloatExtraOp.fma, f64, bigAb, bigAb, cancelCb);
+	assert(fmaAns.status == Status.defined, "fma succeeds");
+	assert(floatOf!double(fmaAns.bits) == 4.9303806576313238e-32, "fma preserves exact low product bits");
 }

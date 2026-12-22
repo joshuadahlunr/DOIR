@@ -1,0 +1,256 @@
+// backends: backends.linux_elf.doir
+// End-to-end test for `C-Compiles` (`std.compiles`, `compiler.compiles`):
+// concrete probes, full side-effect rollback, generic comptime and runtime specializations, and `std.if` splicing.
+
+OuterPair : type = {
+	tag : std.u8
+	value : std.u64
+}
+
+// 1. Concrete top-level probes (valid, invalid, domain mismatch, assert, div-by-zero, nested).
+p_ok : block = {
+	a : std.u64 = 10
+	b : std.u64 = 20
+	sum : std.u64 = std.integer.add(a, b)
+}
+p_undef : block = {
+	bad : std.u64 = nonexistent_symbol
+}
+p_overflow : block = {
+	bad : std.u8 = 300
+}
+p_kind : block = {
+	a : std.f64 = 1.0
+	b : std.f64 = 2.0
+	bad : std.f64 = std.integer.add(a, b)
+}
+p_assert : block = {
+	z : std.u1 = 0
+	m : std.null_terminated_string = "fail inside probe"
+	_ : void = std.diagnostics.assert(z, m)
+}
+p_div0 : block = {
+	a : std.u64 = 10
+	b : std.u64 = 0
+	bad : std.u64 = std.integer.divide(a, b)
+}
+p_nested_ok : block = {
+	inner : block = {
+		bad : std.u8 = 999
+	}
+	r : std.u1 = std.compiles(inner)
+	inv : std.u1 = std.logical_not(r)
+	m : std.null_terminated_string = "inner must fail"
+	_ : void = std.diagnostics.assert(inv, m)
+}
+p_nested_fail : block = {
+	inner : block = {
+		bad : std.u8 = 999
+	}
+	r : std.u1 = std.compiles(inner)
+	m : std.null_terminated_string = "inner failed"
+	_ : void = std.diagnostics.assert(r, m)
+}
+
+r_ok : std.u1 = std.compiles(p_ok)
+r_compiler : compiler.bit = compiler.compiles(p_ok)
+r_undef : std.u1 = std.compiles(p_undef)
+r_overflow : std.u1 = std.compiles(p_overflow)
+r_kind : std.u1 = std.compiles(p_kind)
+r_assert : std.u1 = std.compiles(p_assert)
+r_div0 : std.u1 = std.compiles(p_div0)
+r_nested_ok : std.u1 = std.compiles(p_nested_ok)
+r_nested_fail : std.u1 = std.compiles(p_nested_fail)
+
+m_ok : std.null_terminated_string = "p_ok compiles"
+m_comp : std.null_terminated_string = "compiler.compiles(p_ok)"
+m_undef : std.null_terminated_string = "p_undef fails"
+m_ovf : std.null_terminated_string = "p_overflow fails"
+m_kind : std.null_terminated_string = "p_kind fails"
+m_assert : std.null_terminated_string = "p_assert fails"
+m_div0 : std.null_terminated_string = "p_div0 fails"
+m_nok : std.null_terminated_string = "p_nested_ok compiles"
+m_nfail : std.null_terminated_string = "p_nested_fail fails"
+
+not_undef : std.u1 = std.logical_not(r_undef)
+not_ovf : std.u1 = std.logical_not(r_overflow)
+not_kind : std.u1 = std.logical_not(r_kind)
+not_assert : std.u1 = std.logical_not(r_assert)
+not_div0 : std.u1 = std.logical_not(r_div0)
+not_nfail : std.u1 = std.logical_not(r_nested_fail)
+
+_ : void = std.diagnostics.assert(r_ok, m_ok)
+_ : void = std.diagnostics.assert(r_compiler, m_comp)
+_ : void = std.diagnostics.assert(not_undef, m_undef)
+_ : void = std.diagnostics.assert(not_ovf, m_ovf)
+_ : void = std.diagnostics.assert(not_kind, m_kind)
+_ : void = std.diagnostics.assert(not_assert, m_assert)
+_ : void = std.diagnostics.assert(not_div0, m_div0)
+_ : void = std.diagnostics.assert(r_nested_ok, m_nok)
+_ : void = std.diagnostics.assert(not_nfail, m_nfail)
+
+// 2. Full side-effect rollback: packing `OuterPair` inside a probe must not affect outer `OuterPair`.
+p_pack : block = {
+	_ : type = std.types.packed(OuterPair)
+	packed_bits : std.pointer_sized = std.types.size_bits(OuterPair)
+	c72 : std.pointer_sized = 72
+	is72 : std.u1 = std.integer.is_equal(packed_bits, c72)
+	m72 : std.null_terminated_string = "packed inside probe is 72 bits"
+	_ : void = std.diagnostics.assert(is72, m72)
+}
+r_pack : std.u1 = std.compiles(p_pack)
+outer_bits : std.pointer_sized = std.types.size_bits(OuterPair)
+c128 : std.pointer_sized = 128
+outer_unpacked : std.u1 = std.integer.is_equal(outer_bits, c128)
+m_pack : std.null_terminated_string = "p_pack compiles"
+m_rollback : std.null_terminated_string = "OuterPair stays unpacked (128 bits)"
+_ : void = std.diagnostics.assert(r_pack, m_pack)
+_ : void = std.diagnostics.assert(outer_unpacked, m_rollback)
+
+// 3. Generic comptime function using `std.compiles`.
+supports_bit_and_t : type = (T: type) -> std.u1
+supports_bit_and : supports_bit_and_t = {
+	probe : block = {
+		a : T = 3
+		b : T = 5
+		c : T = std.bitwise_and(a, b)
+	}
+	ok : std.u1 = std.compiles(probe)
+	_ : _ = std.return(ok)
+}
+ct_and_u64 : std.u1 = supports_bit_and(std.u64)
+ct_and_f64 : std.u1 = supports_bit_and(std.f64)
+ct_and_pair : std.u1 = supports_bit_and(OuterPair)
+not_ct_f64 : std.u1 = std.logical_not(ct_and_f64)
+not_ct_pair : std.u1 = std.logical_not(ct_and_pair)
+m_ct_u64 : std.null_terminated_string = "u64 supports bit_and"
+m_ct_f64 : std.null_terminated_string = "f64 rejects bit_and"
+m_ct_pair : std.null_terminated_string = "OuterPair rejects bit_and"
+_ : void = std.diagnostics.assert(ct_and_u64, m_ct_u64)
+_ : void = std.diagnostics.assert(not_ct_f64, m_ct_f64)
+_ : void = std.diagnostics.assert(not_ct_pair, m_ct_pair)
+
+// 4. Runtime generic function dispatching per specialization via `std.compiles` + `std.if`.
+classify_t : type = (T: deduced type, a: T, b: T) -> std.u64
+_ : type = std.types.never_comptime(classify_t)
+classify : classify_t = {
+	p_int : block = {
+		s : T = std.bitwise_and(a, b)
+	}
+	p_flt : block = {
+		s : T = std.float.add(a, b)
+	}
+	is_int : std.u1 = std.compiles(p_int)
+	is_flt : std.u1 = std.compiles(p_flt)
+
+	on_int : block = {
+		anded : T = std.bitwise_and(a, b)
+		sum : T = std.integer.add(a, b)
+		combined : T = std.integer.add(anded, sum)
+		_ : _ = std.block_result(combined)
+	}
+	on_flt : block = {
+		sum : T = std.float.add(a, b)
+		as_u64 : std.u64 = std.numbers.float_convert(sum)
+		_ : _ = std.block_result(as_u64)
+	}
+	on_other : block = {
+		k99 : std.u64 = 99
+		rt99 : std.u64 = std.comptime_to_runtime(k99)
+		_ : _ = std.block_result(rt99)
+	}
+	non_int : block = {
+		r : std.u64 = std.if(is_flt, on_flt, on_other)
+		_ : _ = std.block_result(r)
+	}
+	ans : std.u64 = std.if(is_int, on_int, non_int)
+	_ : _ = std.return(ans)
+}
+
+// 5. Non-generic runtime function using `std.compiles` + `std.if` where untaken branch is invalid.
+guard_runtime_t : type = (x: std.u64) -> std.u64
+_ : type = std.types.never_comptime(guard_runtime_t)
+guard_runtime : guard_runtime_t = {
+	p_bad : block = {
+		_ : std.u64 = no_such_runtime_helper(x)
+	}
+	has_helper : std.u1 = std.compiles(p_bad)
+	use_helper : block = {
+		v : std.u64 = no_such_runtime_helper(x)
+		_ : _ = std.block_result(v)
+	}
+	fallback : block = {
+		c7 : std.u64 = 7
+		rt7 : std.u64 = std.comptime_to_runtime(c7)
+		v : std.u64 = std.integer.add(x, rt7)
+		_ : _ = std.block_result(v)
+	}
+	out : std.u64 = std.if(has_helper, use_helper, fallback)
+	_ : _ = std.return(out)
+}
+
+k6 : std.u64 = 6
+k3 : std.u64 = 3
+rt6 : std.u64 = std.comptime_to_runtime(k6)
+rt3 : std.u64 = std.comptime_to_runtime(k3)
+res_int : std.u64 = classify(rt6, rt3)
+
+f12 : std.f64 = 12.0
+f30 : std.f64 = 30.0
+rtf12 : std.f64 = std.comptime_to_runtime(f12)
+rtf30 : std.f64 = std.comptime_to_runtime(f30)
+res_flt : std.u64 = classify(rtf12, rtf30)
+
+pair_ptr_t : type = std.types.pointer(OuterPair)
+p1_slot : pair_ptr_t = std.stack.allocate(OuterPair)
+p2_slot : pair_ptr_t = std.stack.allocate(OuterPair)
+p1_val : OuterPair = std.pointers.load(p1_slot)
+p2_val : OuterPair = std.pointers.load(p2_slot)
+res_pair : std.u64 = classify(p1_val, p2_val)
+
+res_guard : std.u64 = guard_runtime(rt6)
+
+// Expected: res_int = (6 & 3) + (6 + 3) = 2 + 9 = 11; res_flt = 42; res_pair = 99; res_guard = 13.
+k11 : std.u64 = 11
+k42 : std.u64 = 42
+k99 : std.u64 = 99
+k13 : std.u64 = 13
+e11 : std.u64 = std.comptime_to_runtime(k11)
+e42 : std.u64 = std.comptime_to_runtime(k42)
+e99 : std.u64 = std.comptime_to_runtime(k99)
+e13 : std.u64 = std.comptime_to_runtime(k13)
+
+ok1 : std.u1 = std.integer.is_equal(res_int, e11)
+ok2 : std.u1 = std.integer.is_equal(res_flt, e42)
+ok3 : std.u1 = std.integer.is_equal(res_pair, e99)
+ok4 : std.u1 = std.integer.is_equal(res_guard, e13)
+ok12 : std.u1 = std.logical_and(ok1, ok2)
+ok34 : std.u1 = std.logical_and(ok3, ok4)
+all_ok : std.u1 = std.logical_and(ok12, ok34)
+
+ok_msg : std.byte_pointer = "compiles ok\n"
+bad_msg : std.byte_pointer = "compiles fail\n"
+ro_ok : std.byte_pointer = std.static.allocate_read_only(ok_msg)
+ro_bad : std.byte_pointer = std.static.allocate_read_only(bad_msg)
+len_ok_c : std.pointer_sized = 12
+len_bad_c : std.pointer_sized = 14
+code_ok_c : std.u8 = 0
+code_bad_c : std.u8 = 1
+stdout : std.pointer_difference = std.os.files.standard_output()
+
+b_ok : block = {
+	p : std.byte_pointer = std.comptime_to_runtime(ro_ok)
+	n : std.pointer_sized = std.comptime_to_runtime(len_ok_c)
+	_ : std.pointer_difference = std.os.files.write(stdout, p, n)
+	code : std.u8 = std.comptime_to_runtime(code_ok_c)
+	_ : _ = std.block_result(code)
+}
+b_bad : block = {
+	p : std.byte_pointer = std.comptime_to_runtime(ro_bad)
+	n : std.pointer_sized = std.comptime_to_runtime(len_bad_c)
+	_ : std.pointer_difference = std.os.files.write(stdout, p, n)
+	code : std.u8 = std.comptime_to_runtime(code_bad_c)
+	_ : _ = std.block_result(code)
+}
+exit_code : std.u8 = std.if(all_ok, b_ok, b_bad)
+_ : void = std.os.process.exit(exit_code)

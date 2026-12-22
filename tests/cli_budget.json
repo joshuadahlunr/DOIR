@@ -1,0 +1,30 @@
+{
+	"schema_version": 1,
+	"headroom_note": "CI budget = max(baseline * mult, baseline + floor) (2.0x latency, 1.15x binary .text size)",
+	"metrics": {
+		"hello_warm_ms": {
+			"baseline": 103.05,
+			"budget_max": 206.1
+		},
+		"hello_check_warm_ms": {
+			"baseline": 84.67,
+			"budget_max": 169.34
+		},
+		"hello_cold_ms": {
+			"baseline": 478.73,
+			"budget_max": 957.46
+		},
+		"simd_warm_ms": {
+			"baseline": 213.63,
+			"budget_max": 427.26
+		},
+		"calls_warm_ms": {
+			"baseline": 38.96,
+			"budget_max": 77.92
+		},
+		"binary_text_kb": {
+			"baseline": 4064.82,
+			"budget_max": 4674.54
+		}
+	}
+}

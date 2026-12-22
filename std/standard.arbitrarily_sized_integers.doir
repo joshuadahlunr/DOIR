@@ -1,0 +1,2537 @@
+// Portable arbitrary-width two's-complement integers (`std.arbitrarily_sized_integers`), pasted into `std` by `std/standard.doir`.
+// Supports 1..4096 signed or unsigned bits using target-adaptive limbs (`u64` when available, else `u32`).
+// Narrow widths store a `distinct_copy` of the smallest fitting machine scalar (`u8`/`i8`..`u64`/`i64`); wide widths store a `distinct_copy` of a little-endian limb struct.
+// Canonical invariant: unused bits above `bits - 1` are sign-extended when `is_signed` is true and zero-extended otherwise.
+
+export arbitrarily_sized_integers : namespace = {
+	// ECRS metadata component attached to every constructed arbitrary-width integer type (`AT-Type`, `AT-Set`).
+	export info : type = {
+		// Exact semantic bit width in `[1, max_bits]`.
+		export bits : std.pointer_sized
+		// Non-zero for signed two's-complement types, zero for unsigned types.
+		export is_signed : std.u1
+		// Limb bit width used by the target (`64` or `32`).
+		export limb_bits : std.pointer_sized
+		// Number of limbs stored (`1` for narrow scalar widths, `ceil(bits / limb_bits)` for wide structs).
+		export limb_count : std.pointer_sized
+	}
+
+	// Eagerly register `info`'s attribute ID while `std` is unfrozen so user builds never mutate frozen `std` entities (`M-Freeze`).
+	info_entity : std.meta.entity = std.meta.entity_of(info)
+	info_id : compiler.pointer_sized = compiler.attributes.id_of_type(info_entity)
+	fld_bits : std.meta.entity = std.meta.entity_of(info.bits)
+	fld_is_signed : std.meta.entity = std.meta.entity_of(info.is_signed)
+	fld_limb_count : std.meta.entity = std.meta.entity_of(info.limb_count)
+
+	b8_c : std.pointer_sized = 8
+	b16_c : std.pointer_sized = 16
+	b32_c : std.pointer_sized = 32
+	b64_c : std.pointer_sized = 64
+	u0_c : std.u1 = 0
+	u1_c : std.u1 = 1
+	has_i8 : std.u1 = std.numbers.integer_available(b8_c, u1_c)
+	has_u16 : std.u1 = std.numbers.integer_available(b16_c, u0_c)
+	has_i16 : std.u1 = std.numbers.integer_available(b16_c, u1_c)
+	has_u32 : std.u1 = std.numbers.integer_available(b32_c, u0_c)
+	has_i32 : std.u1 = std.numbers.integer_available(b32_c, u1_c)
+	has_u64 : std.u1 = std.numbers.integer_available(b64_c, u0_c)
+	has_i64 : std.u1 = std.numbers.integer_available(b64_c, u1_c)
+	use_64_limbs : std.u1 = std.logical_and(has_u64, has_i64)
+	use_32_limbs : std.u1 = std.logical_and(has_u32, has_i32)
+
+	select_type_t : type = () -> type
+	_ : type = std.types.always_comptime(select_type_t)
+	select_limb_type : select_type_t = {
+		b64 : block = { _ : _ = std.block_result(std.u64) ; }
+		b_other : block = {
+			b32 : block = { _ : _ = std.block_result(std.u32) ; }
+			b_ps : block = { _ : _ = std.block_result(std.pointer_sized) ; }
+			r : type = std.if(use_32_limbs, b32, b_ps)
+			_ : _ = std.block_result(r)
+		}
+		out : type = std.if(use_64_limbs, b64, b_other)
+		_ : _ = std.return(out)
+	}
+	select_signed_limb_type : select_type_t = {
+		b64 : block = { _ : _ = std.block_result(std.i64) ; }
+		b_other : block = {
+			b32 : block = { _ : _ = std.block_result(std.i32) ; }
+			b_pd : block = { _ : _ = std.block_result(std.pointer_difference) ; }
+			r : type = std.if(use_32_limbs, b32, b_pd)
+			_ : _ = std.block_result(r)
+		}
+		out : type = std.if(use_64_limbs, b64, b_other)
+		_ : _ = std.return(out)
+	}
+
+	// Unsigned limb word type selected for the active target (`u64` when available, otherwise `u32`).
+	export limb_type : type = select_limb_type()
+	// Signed limb word type matching `limb_type` (`i64` when available, otherwise `i32`).
+	export signed_limb_type : type = select_signed_limb_type()
+
+	select_u32_backing : select_type_t = {
+		b_yes : block = { _ : _ = std.block_result(std.u32) ; }
+		b_no : block = { _ : _ = std.block_result(limb_type) ; }
+		out : type = std.if(has_u32, b_yes, b_no)
+		_ : _ = std.return(out)
+	}
+	narrow_u32_type : type = select_u32_backing()
+
+	select_u16_backing : select_type_t = {
+		b_yes : block = { _ : _ = std.block_result(std.u16) ; }
+		b_no : block = { _ : _ = std.block_result(narrow_u32_type) ; }
+		out : type = std.if(has_u16, b_yes, b_no)
+		_ : _ = std.return(out)
+	}
+	narrow_u16_type : type = select_u16_backing()
+
+	select_i32_backing : select_type_t = {
+		b_yes : block = { _ : _ = std.block_result(std.i32) ; }
+		b_no : block = { _ : _ = std.block_result(signed_limb_type) ; }
+		out : type = std.if(has_i32, b_yes, b_no)
+		_ : _ = std.return(out)
+	}
+	narrow_i32_type : type = select_i32_backing()
+
+	select_i16_backing : select_type_t = {
+		b_yes : block = { _ : _ = std.block_result(std.i16) ; }
+		b_no : block = { _ : _ = std.block_result(narrow_i32_type) ; }
+		out : type = std.if(has_i16, b_yes, b_no)
+		_ : _ = std.return(out)
+	}
+	narrow_i16_type : type = select_i16_backing()
+
+	select_i8_backing : select_type_t = {
+		b_yes : block = { _ : _ = std.block_result(std.i8) ; }
+		b_no : block = { _ : _ = std.block_result(narrow_i16_type) ; }
+		out : type = std.if(has_i8, b_yes, b_no)
+		_ : _ = std.return(out)
+	}
+	narrow_i8_type : type = select_i8_backing()
+
+	pick_ps_t : type = (when_64: std.pointer_sized, when_32: std.pointer_sized) -> std.pointer_sized
+	_ : type = std.types.always_comptime(pick_ps_t)
+	pick_ps : pick_ps_t = {
+		b64 : block = { _ : _ = std.block_result(when_64) ; }
+		b32 : block = { _ : _ = std.block_result(when_32) ; }
+		out : std.pointer_sized = std.if(use_64_limbs, b64, b32)
+		_ : _ = std.return(out)
+	}
+
+	pick_limb_t : type = (when_64: limb_type, when_32: limb_type) -> limb_type
+	_ : type = std.types.always_comptime(pick_limb_t)
+	pick_limb : pick_limb_t = {
+		b64 : block = { _ : _ = std.block_result(when_64) ; }
+		b32 : block = { _ : _ = std.block_result(when_32) ; }
+		out : limb_type = std.if(use_64_limbs, b64, b32)
+		_ : _ = std.return(out)
+	}
+
+	ps32_c : std.pointer_sized = 32
+	ps128_c : std.pointer_sized = 128
+	// Bit width of one limb on the active target (`64` or `32`).
+	export limb_bits : std.pointer_sized = pick_ps(b64_c, ps32_c)
+	// Maximum supported semantic bit width (`4096`).
+	export max_bits : std.pointer_sized = 4096
+	// Maximum limb count needed to represent `max_bits` (`64` on 64-bit limbs, `128` on 32-bit limbs).
+	export max_limbs : std.pointer_sized = pick_ps(b64_c, ps128_c)
+
+	l64_c : limb_type = 64
+	l32_c : limb_type = 32
+	l63_c : limb_type = 63
+	l31_c : limb_type = 31
+	l6_c : limb_type = 6
+	l5_c : limb_type = 5
+	l16_c : limb_type = 16
+	l_m32_c : limb_type = 4294967295
+	l_m16_c : limb_type = 65535
+
+	limb_bits_l : limb_type = pick_limb(l64_c, l32_c)
+	limb_mask_l : limb_type = pick_limb(l63_c, l31_c)
+	limb_log2_l : limb_type = pick_limb(l6_c, l5_c)
+	half_bits_l : limb_type = pick_limb(l32_c, l16_c)
+	half_mask_l : limb_type = pick_limb(l_m32_c, l_m16_c)
+
+	limb_ptr_t : type = std.types.pointer(limb_type)
+	ps_ptr_t : type = std.types.pointer(std.pointer_sized)
+	buf_t : type = std.types.array(limb_type, max_limbs)
+	buf_ptr_t : type = std.types.pointer(buf_t)
+
+	// Resizes any scalar integer `v` to scalar integer `Tdst` by width (`reinterpret_bits`, `widen`, or `truncate`).
+	resize_scalar_t : type = (Tdst: deduced type, Tsrc: deduced type, v: Tsrc) -> Tdst
+	_ : type = std.functions.always_inline(resize_scalar_t)
+	resize_scalar : resize_scalar_t = {
+		sb : std.pointer_sized = std.types.size_bits(Tsrc)
+		db : std.pointer_sized = std.types.size_bits(Tdst)
+		same_w : std.u1 = std.integer.is_equal(sb, db)
+		same_b : block = {
+			r : Tdst = std.reinterpret_bits(v)
+			_ : _ = std.block_result(r)
+		}
+		diff_b : block = {
+			smaller : std.u1 = std.integer.is_less(sb, db)
+			widen_b : block = {
+				r : Tdst = std.numbers.widen(v)
+				_ : _ = std.block_result(r)
+			}
+			trunc_b : block = {
+				r : Tdst = std.numbers.truncate(v)
+				_ : _ = std.block_result(r)
+			}
+			r : Tdst = std.if(smaller, widen_b, trunc_b)
+			_ : _ = std.block_result(r)
+		}
+		out : Tdst = std.if(same_w, same_b, diff_b)
+		_ : _ = std.return(out)
+	}
+
+	ps_to_limb_t : type = (v: std.pointer_sized) -> limb_type
+	_ : type = std.functions.always_inline(ps_to_limb_t)
+	ps_to_limb : ps_to_limb_t = {
+		out : limb_type = resize_scalar(v)
+		_ : _ = std.return(out)
+	}
+
+	limb_to_ps_t : type = (v: limb_type) -> std.pointer_sized
+	_ : type = std.functions.always_inline(limb_to_ps_t)
+	limb_to_ps : limb_to_ps_t = {
+		out : std.pointer_sized = resize_scalar(v)
+		_ : _ = std.return(out)
+	}
+
+	// Selects the underlying scalar machine integer for narrow width `bits <= limb_bits`.
+	narrow_backing_t : type = (bits: std.pointer_sized, signed: std.u1) -> type
+	_ : type = std.types.always_comptime(narrow_backing_t)
+	_ : type = std.functions.always_inline(narrow_backing_t)
+	narrow_backing : narrow_backing_t = {
+		c8 : std.pointer_sized = 8
+		c16 : std.pointer_sized = 16
+		c32 : std.pointer_sized = 32
+		le8 : std.u1 = std.integer.is_less_equal(bits, c8)
+		b8 : block = {
+			s_b : block = { _ : _ = std.block_result(narrow_i8_type) ; }
+			u_b : block = { _ : _ = std.block_result(std.u8) ; }
+			r : type = std.if(signed, s_b, u_b)
+			_ : _ = std.block_result(r)
+		}
+		gt8 : block = {
+			le16 : std.u1 = std.integer.is_less_equal(bits, c16)
+			b16 : block = {
+				s_b : block = { _ : _ = std.block_result(narrow_i16_type) ; }
+				u_b : block = { _ : _ = std.block_result(narrow_u16_type) ; }
+				r : type = std.if(signed, s_b, u_b)
+				_ : _ = std.block_result(r)
+			}
+			gt16 : block = {
+				le32 : std.u1 = std.integer.is_less_equal(bits, c32)
+				b32 : block = {
+					s_b : block = { _ : _ = std.block_result(narrow_i32_type) ; }
+					u_b : block = { _ : _ = std.block_result(narrow_u32_type) ; }
+					r : type = std.if(signed, s_b, u_b)
+					_ : _ = std.block_result(r)
+				}
+				b64 : block = {
+					s_b : block = { _ : _ = std.block_result(signed_limb_type) ; }
+					u_b : block = { _ : _ = std.block_result(limb_type) ; }
+					r : type = std.if(signed, s_b, u_b)
+					_ : _ = std.block_result(r)
+				}
+				r : type = std.if(le32, b32, b64)
+				_ : _ = std.block_result(r)
+			}
+			r : type = std.if(le16, b16, gt16)
+			_ : _ = std.block_result(r)
+		}
+		out : type = std.if(le8, b8, gt8)
+		_ : _ = std.return(out)
+	}
+
+	// Memoized arbitrary-width integer type constructor (`TF-Memo`, `M-Distinct`).
+	integer_t : type = (bits: std.pointer_sized, is_signed: std.u1) -> type
+	_ : type = std.types.always_comptime(integer_t)
+	export integer : integer_t = {
+		one : std.pointer_sized = 1
+		ge_min : std.u1 = std.integer.is_greater_equal(bits, one)
+		le_max : std.u1 = std.integer.is_less_equal(bits, max_bits)
+		valid : std.u1 = std.logical_and(ge_min, le_max)
+		msg : std.null_terminated_string = "arbitrarily_sized_integers.integer requires bit width in 1..4096"
+		_ : void = std.diagnostics.assert(valid, msg)
+		narrow : std.u1 = std.integer.is_less_equal(bits, limb_bits)
+		narrow_b : block = {
+			Backing : type = narrow_backing(bits, is_signed)
+			res : type = std.types.distinct_copy(Backing)
+			res_e : std.meta.entity = std.meta.entity_of(res)
+			meta_val : info = info(bits, is_signed, limb_bits, one)
+			_ : info = compiler.attributes.set(res_e, info_id, meta_val)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			lm1 : std.pointer_sized = std.integer.subtract(limb_bits, one)
+			num : std.pointer_sized = std.integer.add(bits, lm1)
+			count : std.pointer_sized = std.integer.divide(num, limb_bits)
+			limbs_arr : type = std.types.array(limb_type, count)
+			raw : type = {
+				_limbs : limbs_arr
+			}
+			res : type = std.types.distinct_copy(raw)
+			res_e : std.meta.entity = std.meta.entity_of(res)
+			meta_val : info = info(bits, is_signed, limb_bits, count)
+			_ : info = compiler.attributes.set(res_e, info_id, meta_val)
+			_ : _ = std.block_result(res)
+		}
+		out : type = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Entity-level and type-level metadata queries backed by the ECRS `info` attribute.
+	entity_pred_t : type = (e: std.meta.entity) -> std.u1
+	_ : type = std.types.always_comptime(entity_pred_t)
+	export is_arbitrarily_sized_integer_entity : entity_pred_t = {
+		out : std.u1 = compiler.attributes.has(e, info_id)
+		_ : _ = std.return(out)
+	}
+
+	type_pred_t : type = (T: type) -> std.u1
+	_ : type = std.types.always_comptime(type_pred_t)
+	_ : type = std.functions.always_inline(type_pred_t)
+	export is_arbitrarily_sized_integer : type_pred_t = {
+		te : std.meta.entity = std.meta.entity_of(T)
+		out : std.u1 = is_arbitrarily_sized_integer_entity(te)
+		_ : _ = std.return(out)
+	}
+
+	entity_size_t : type = (e: std.meta.entity) -> std.pointer_sized
+	_ : type = std.types.always_comptime(entity_size_t)
+	export bits_of_entity : entity_size_t = {
+		meta_val : info = compiler.attributes.get(e, info_id)
+		out : std.pointer_sized = std.meta.field_of(meta_val, fld_bits)
+		_ : _ = std.return(out)
+	}
+
+	export is_signed_entity : entity_pred_t = {
+		meta_val : info = compiler.attributes.get(e, info_id)
+		out : std.u1 = std.meta.field_of(meta_val, fld_is_signed)
+		_ : _ = std.return(out)
+	}
+
+	export limb_count_of_entity : entity_size_t = {
+		meta_val : info = compiler.attributes.get(e, info_id)
+		out : std.pointer_sized = std.meta.field_of(meta_val, fld_limb_count)
+		_ : _ = std.return(out)
+	}
+
+	type_size_t : type = (T: type) -> std.pointer_sized
+	_ : type = std.types.always_comptime(type_size_t)
+	_ : type = std.functions.always_inline(type_size_t)
+	export bits : type_size_t = {
+		te : std.meta.entity = std.meta.entity_of(T)
+		out : std.pointer_sized = bits_of_entity(te)
+		_ : _ = std.return(out)
+	}
+
+	export is_signed : type_pred_t = {
+		te : std.meta.entity = std.meta.entity_of(T)
+		out : std.u1 = is_signed_entity(te)
+		_ : _ = std.return(out)
+	}
+
+	export limb_count : type_size_t = {
+		te : std.meta.entity = std.meta.entity_of(T)
+		out : std.pointer_sized = limb_count_of_entity(te)
+		_ : _ = std.return(out)
+	}
+
+	export is_narrow : type_pred_t = {
+		w : std.pointer_sized = bits(T)
+		out : std.u1 = std.integer.is_less_equal(w, limb_bits)
+		_ : _ = std.return(out)
+	}
+
+	backing_type_t : type = (T: type) -> type
+	_ : type = std.types.always_comptime(backing_type_t)
+	_ : type = std.functions.always_inline(backing_type_t)
+	export backing_type : backing_type_t = {
+		w : std.pointer_sized = bits(T)
+		s : std.u1 = is_signed(T)
+		out : type = narrow_backing(w, s)
+		_ : _ = std.return(out)
+	}
+
+	// Shared out-of-line limb-pointer routines for wide integers; usable at both runtime and comptime.
+	limb_norm_top_t : type = (top: limb_type, bit_width: limb_type, signed: std.u1) -> limb_type
+	_ : type = std.functions.never_inline(limb_norm_top_t)
+	limb_norm_top : limb_norm_top_t = {
+		c0 : limb_type = 0
+		z : limb_type = std.comptime_to_runtime_if_needed(c0)
+		m : limb_type = std.comptime_to_runtime_if_needed(limb_mask_l)
+		w : limb_type = std.comptime_to_runtime_if_needed(limb_bits_l)
+		rem : limb_type = std.integer.bitwise_and(bit_width, m)
+		is_full : std.u1 = std.integer.is_equal(rem, z)
+		full_b : block = { _ : _ = std.block_result(top) ; }
+		part_b : block = {
+			sh : limb_type = std.integer.subtract(w, rem)
+			shifted : limb_type = std.integer.shift_left(top, sh)
+			s_b : block = {
+				si : signed_limb_type = std.reinterpret_bits(shifted)
+				sh_i : signed_limb_type = std.reinterpret_bits(sh)
+				se : signed_limb_type = std.integer.shift_right(si, sh_i)
+				sr : limb_type = std.reinterpret_bits(se)
+				_ : _ = std.block_result(sr)
+			}
+			u_b : block = {
+				ur : limb_type = std.integer.shift_right(shifted, sh)
+				_ : _ = std.block_result(ur)
+			}
+			r : limb_type = std.if(signed, s_b, u_b)
+			_ : _ = std.block_result(r)
+		}
+		out : limb_type = std.if(is_full, full_b, part_b)
+		_ : _ = std.return(out)
+	}
+
+	limb_normalize_t : type = (dst: limb_ptr_t, limbs: std.pointer_sized, bit_width: limb_type, signed: std.u1) -> void
+	_ : type = std.functions.never_inline(limb_normalize_t)
+	limb_normalize : limb_normalize_t = {
+		c1 : std.pointer_sized = 1
+		one : std.pointer_sized = std.comptime_to_runtime_if_needed(c1)
+		last_i : std.pointer_sized = std.integer.subtract(limbs, one)
+		last_p : limb_ptr_t = std.pointers.element_pointer(dst, last_i)
+		top : limb_type = std.pointers.load(last_p)
+		fixed : limb_type = limb_norm_top(top, bit_width, signed)
+		_ : limb_type = std.pointers.store(last_p, fixed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_is_negative_t : type = (src: limb_ptr_t, limbs: std.pointer_sized) -> std.u1
+	_ : type = std.functions.never_inline(limb_is_negative_t)
+	limb_is_negative : limb_is_negative_t = {
+		c1 : std.pointer_sized = 1
+		one : std.pointer_sized = std.comptime_to_runtime_if_needed(c1)
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		sm : limb_type = std.comptime_to_runtime_if_needed(limb_mask_l)
+		last_i : std.pointer_sized = std.integer.subtract(limbs, one)
+		last_p : limb_ptr_t = std.pointers.element_pointer(src, last_i)
+		top : limb_type = std.pointers.load(last_p)
+		sign_bit : limb_type = std.integer.shift_right(top, sm)
+		out : std.u1 = std.integer.is_not_equal(sign_bit, zl)
+		_ : _ = std.return(out)
+	}
+
+	limb_from_limb_t : type = (dst: limb_ptr_t, limbs: std.pointer_sized, bit_width: limb_type, signed: std.u1, val: limb_type, src_signed: std.u1) -> void
+	_ : type = std.functions.never_inline(limb_from_limb_t)
+	limb_from_limb : limb_from_limb_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		sm : limb_type = std.comptime_to_runtime_if_needed(limb_mask_l)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		all1 : limb_type = std.integer.bitwise_not(zl)
+		_ : limb_type = std.pointers.store(dst, val)
+		sb : limb_type = std.integer.shift_right(val, sm)
+		v_neg : std.u1 = std.integer.is_not_equal(sb, zl)
+		fill_neg : std.u1 = std.logical_and(src_signed, v_neg)
+		neg_b : block = { _ : _ = std.block_result(all1) ; }
+		pos_b : block = { _ : _ = std.block_result(zl) ; }
+		fill : limb_type = std.if(fill_neg, neg_b, pos_b)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(i_slot, one_p)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			_ : limb_type = std.pointers.store(dp, fill)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : void = limb_normalize(dst, limbs, bit_width, signed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_convert_t : type = (dst: limb_ptr_t, d_limbs: std.pointer_sized, d_bits: limb_type, d_signed: std.u1, src: limb_ptr_t, s_limbs: std.pointer_sized, s_signed: std.u1) -> void
+	_ : type = std.functions.never_inline(limb_convert_t)
+	limb_convert : limb_convert_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		all1 : limb_type = std.integer.bitwise_not(zl)
+		s_neg : std.u1 = limb_is_negative(src, s_limbs)
+		fill_neg : std.u1 = std.logical_and(s_signed, s_neg)
+		neg_b : block = { _ : _ = std.block_result(all1) ; }
+		pos_b : block = { _ : _ = std.block_result(zl) ; }
+		fill : limb_type = std.if(fill_neg, neg_b, pos_b)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, d_limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			in_src : std.u1 = std.integer.is_less(cur, s_limbs)
+			copy_b : block = {
+				sp : limb_ptr_t = std.pointers.element_pointer(src, cur)
+				sv : limb_type = std.pointers.load(sp)
+				_ : _ = std.block_result(sv)
+			}
+			ext_b : block = { _ : _ = std.block_result(fill) ; }
+			word : limb_type = std.if(in_src, copy_b, ext_b)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			_ : limb_type = std.pointers.store(dp, word)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : void = limb_normalize(dst, d_limbs, d_bits, d_signed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_min_max_t : type = (dst: limb_ptr_t, limbs: std.pointer_sized, bit_width: limb_type, signed: std.u1, want_max: std.u1) -> void
+	_ : type = std.functions.never_inline(limb_min_max_t)
+	limb_min_max : limb_min_max_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		c1l : limb_type = 1
+		ol : limb_type = std.comptime_to_runtime_if_needed(c1l)
+		sm : limb_type = std.comptime_to_runtime_if_needed(limb_mask_l)
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		all1 : limb_type = std.integer.bitwise_not(zl)
+		low_fill_b : block = { _ : _ = std.block_result(all1) ; }
+		low_zero_b : block = { _ : _ = std.block_result(zl) ; }
+		low_word : limb_type = std.if(want_max, low_fill_b, low_zero_b)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			_ : limb_type = std.pointers.store(dp, low_word)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		signed_b : block = {
+			bm1 : limb_type = std.integer.subtract(bit_width, ol)
+			rem_m1 : limb_type = std.integer.bitwise_and(bm1, sm)
+			min_top : limb_type = std.integer.shift_left(all1, rem_m1)
+			max_top : limb_type = std.integer.bitwise_not(min_top)
+			max_b : block = { _ : _ = std.block_result(max_top) ; }
+			min_b : block = { _ : _ = std.block_result(min_top) ; }
+			top_word : limb_type = std.if(want_max, max_b, min_b)
+			last_i : std.pointer_sized = std.integer.subtract(limbs, one_p)
+			last_p : limb_ptr_t = std.pointers.element_pointer(dst, last_i)
+			_ : limb_type = std.pointers.store(last_p, top_word)
+			_ : _ = std.block_result(std.nothing)
+		}
+		unsigned_b : block = {
+			_ : void = limb_normalize(dst, limbs, bit_width, signed)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(signed, signed_b, unsigned_b)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_bin_t : type = (dst: limb_ptr_t, a: limb_ptr_t, b: limb_ptr_t, limbs: std.pointer_sized, bit_width: limb_type, signed: std.u1) -> void
+	_ : type = std.functions.never_inline(limb_bin_t)
+
+	limb_add : limb_bin_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		c_slot : limb_ptr_t = std.stack.allocate(limb_type)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		_ : limb_type = std.pointers.store(c_slot, zl)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			ap : limb_ptr_t = std.pointers.element_pointer(a, cur)
+			bp : limb_ptr_t = std.pointers.element_pointer(b, cur)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			av : limb_type = std.pointers.load(ap)
+			bv : limb_type = std.pointers.load(bp)
+			cin : limb_type = std.pointers.load(c_slot)
+			s0 : limb_type = std.integer.add(av, bv)
+			ov0 : std.u1 = std.integer.is_less(s0, av)
+			c0w : limb_type = std.numbers.widen(ov0)
+			s1 : limb_type = std.integer.add(s0, cin)
+			ov1 : std.u1 = std.integer.is_less(s1, s0)
+			c1w : limb_type = std.numbers.widen(ov1)
+			cout : limb_type = std.integer.add(c0w, c1w)
+			_ : limb_type = std.pointers.store(dp, s1)
+			_ : limb_type = std.pointers.store(c_slot, cout)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : void = limb_normalize(dst, limbs, bit_width, signed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_subtract : limb_bin_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		b_slot : limb_ptr_t = std.stack.allocate(limb_type)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		_ : limb_type = std.pointers.store(b_slot, zl)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			ap : limb_ptr_t = std.pointers.element_pointer(a, cur)
+			bp : limb_ptr_t = std.pointers.element_pointer(b, cur)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			av : limb_type = std.pointers.load(ap)
+			bv : limb_type = std.pointers.load(bp)
+			bin : limb_type = std.pointers.load(b_slot)
+			d0 : limb_type = std.integer.subtract(av, bv)
+			br0 : std.u1 = std.integer.is_less(av, bv)
+			b0w : limb_type = std.numbers.widen(br0)
+			d1 : limb_type = std.integer.subtract(d0, bin)
+			br1 : std.u1 = std.integer.is_less(d0, bin)
+			b1w : limb_type = std.numbers.widen(br1)
+			bout : limb_type = std.integer.add(b0w, b1w)
+			_ : limb_type = std.pointers.store(dp, d1)
+			_ : limb_type = std.pointers.store(b_slot, bout)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : void = limb_normalize(dst, limbs, bit_width, signed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_un_t : type = (dst: limb_ptr_t, a: limb_ptr_t, limbs: std.pointer_sized, bit_width: limb_type, signed: std.u1) -> void
+	_ : type = std.functions.never_inline(limb_un_t)
+
+	limb_negate : limb_un_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		b_slot : limb_ptr_t = std.stack.allocate(limb_type)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		_ : limb_type = std.pointers.store(b_slot, zl)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			ap : limb_ptr_t = std.pointers.element_pointer(a, cur)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			av : limb_type = std.pointers.load(ap)
+			bin : limb_type = std.pointers.load(b_slot)
+			d0 : limb_type = std.integer.subtract(zl, av)
+			br0 : std.u1 = std.integer.is_less(zl, av)
+			b0w : limb_type = std.numbers.widen(br0)
+			d1 : limb_type = std.integer.subtract(d0, bin)
+			br1 : std.u1 = std.integer.is_less(d0, bin)
+			b1w : limb_type = std.numbers.widen(br1)
+			bout : limb_type = std.integer.add(b0w, b1w)
+			_ : limb_type = std.pointers.store(dp, d1)
+			_ : limb_type = std.pointers.store(b_slot, bout)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : void = limb_normalize(dst, limbs, bit_width, signed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_bitwise_not : limb_un_t = {
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			ap : limb_ptr_t = std.pointers.element_pointer(a, cur)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			av : limb_type = std.pointers.load(ap)
+			nv : limb_type = std.integer.bitwise_not(av)
+			_ : limb_type = std.pointers.store(dp, nv)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : void = limb_normalize(dst, limbs, bit_width, signed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_bitwise_bin_t : type = (dst: limb_ptr_t, a: limb_ptr_t, b: limb_ptr_t, limbs: std.pointer_sized, bit_width: limb_type, signed: std.u1, op: limb_type) -> void
+	_ : type = std.functions.never_inline(limb_bitwise_bin_t)
+	limb_bitwise_binary : limb_bitwise_bin_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		c1 : limb_type = 1
+		ol : limb_type = std.comptime_to_runtime_if_needed(c1)
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			ap : limb_ptr_t = std.pointers.element_pointer(a, cur)
+			bp : limb_ptr_t = std.pointers.element_pointer(b, cur)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			av : limb_type = std.pointers.load(ap)
+			bv : limb_type = std.pointers.load(bp)
+			is_and : std.u1 = std.integer.is_equal(op, zl)
+			and_b : block = {
+				rv : limb_type = std.integer.bitwise_and(av, bv)
+				_ : _ = std.block_result(rv)
+			}
+			not_and_b : block = {
+				is_or : std.u1 = std.integer.is_equal(op, ol)
+				or_b : block = {
+					rv : limb_type = std.integer.bitwise_or(av, bv)
+					_ : _ = std.block_result(rv)
+				}
+				xor_b : block = {
+					rv : limb_type = std.integer.bitwise_xor(av, bv)
+					_ : _ = std.block_result(rv)
+				}
+				rv2 : limb_type = std.if(is_or, or_b, xor_b)
+				_ : _ = std.block_result(rv2)
+			}
+			res : limb_type = std.if(is_and, and_b, not_and_b)
+			_ : limb_type = std.pointers.store(dp, res)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : void = limb_normalize(dst, limbs, bit_width, signed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Schoolbook half-limb multiply into a temporary buffer so `dst` may alias `a` or `b`.
+	limb_multiply : limb_bin_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		sh_half : limb_type = std.comptime_to_runtime_if_needed(half_bits_l)
+		mask_half : limb_type = std.comptime_to_runtime_if_needed(half_mask_l)
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		acc_arr : buf_ptr_t = std.stack.allocate(buf_t)
+		acc : limb_ptr_t = std.reinterpret_bits(acc_arr)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		j_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		carry_slot : limb_ptr_t = std.stack.allocate(limb_type)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		zcond : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		zstep : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			p : limb_ptr_t = std.pointers.element_pointer(acc, cur)
+			_ : limb_type = std.pointers.store(p, zl)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(zcond, zstep)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		ocond : block = {
+			ci : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(ci, limbs)
+			_ : _ = std.block_result(more)
+		}
+		ostep : block = {
+			ci : std.pointer_sized = std.pointers.load(i_slot)
+			ap : limb_ptr_t = std.pointers.element_pointer(a, ci)
+			av : limb_type = std.pointers.load(ap)
+			a_lo : limb_type = std.integer.bitwise_and(av, mask_half)
+			a_hi : limb_type = std.integer.shift_right(av, sh_half)
+			_ : std.pointer_sized = std.pointers.store(j_slot, z_p)
+			_ : limb_type = std.pointers.store(carry_slot, zl)
+			lim_j : std.pointer_sized = std.integer.subtract(limbs, ci)
+			icond : block = {
+				cj : std.pointer_sized = std.pointers.load(j_slot)
+				more : std.u1 = std.integer.is_less(cj, lim_j)
+				_ : _ = std.block_result(more)
+			}
+			istep : block = {
+				cj : std.pointer_sized = std.pointers.load(j_slot)
+				bp : limb_ptr_t = std.pointers.element_pointer(b, cj)
+				bv : limb_type = std.pointers.load(bp)
+				b_lo : limb_type = std.integer.bitwise_and(bv, mask_half)
+				b_hi : limb_type = std.integer.shift_right(bv, sh_half)
+				p00 : limb_type = std.integer.multiply(a_lo, b_lo)
+				p01 : limb_type = std.integer.multiply(a_lo, b_hi)
+				p10 : limb_type = std.integer.multiply(a_hi, b_lo)
+				p11 : limb_type = std.integer.multiply(a_hi, b_hi)
+				p00_hi : limb_type = std.integer.shift_right(p00, sh_half)
+				p01_lo : limb_type = std.integer.bitwise_and(p01, mask_half)
+				p10_lo : limb_type = std.integer.bitwise_and(p10, mask_half)
+				mid0 : limb_type = std.integer.add(p00_hi, p01_lo)
+				mid1 : limb_type = std.integer.add(mid0, p10_lo)
+				mid_lo_sh : limb_type = std.integer.shift_left(mid1, sh_half)
+				p00_lo : limb_type = std.integer.bitwise_and(p00, mask_half)
+				prod_lo : limb_type = std.integer.bitwise_or(mid_lo_sh, p00_lo)
+				p01_hi : limb_type = std.integer.shift_right(p01, sh_half)
+				p10_hi : limb_type = std.integer.shift_right(p10, sh_half)
+				mid_hi : limb_type = std.integer.shift_right(mid1, sh_half)
+				hi0 : limb_type = std.integer.add(p11, p01_hi)
+				hi1 : limb_type = std.integer.add(hi0, p10_hi)
+				prod_hi : limb_type = std.integer.add(hi1, mid_hi)
+				k_idx : std.pointer_sized = std.integer.add(ci, cj)
+				kp : limb_ptr_t = std.pointers.element_pointer(acc, k_idx)
+				cur_k : limb_type = std.pointers.load(kp)
+				cin : limb_type = std.pointers.load(carry_slot)
+				t0 : limb_type = std.integer.add(cur_k, prod_lo)
+				ov0 : std.u1 = std.integer.is_less(t0, cur_k)
+				c0w : limb_type = std.numbers.widen(ov0)
+				t1 : limb_type = std.integer.add(t0, cin)
+				ov1 : std.u1 = std.integer.is_less(t1, t0)
+				c1w : limb_type = std.numbers.widen(ov1)
+				_ : limb_type = std.pointers.store(kp, t1)
+				nc0 : limb_type = std.integer.add(prod_hi, c0w)
+				nc1 : limb_type = std.integer.add(nc0, c1w)
+				_ : limb_type = std.pointers.store(carry_slot, nc1)
+				nj : std.pointer_sized = std.integer.add(cj, one_p)
+				_ : std.pointer_sized = std.pointers.store(j_slot, nj)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(icond, istep)
+			ni : std.pointer_sized = std.integer.add(ci, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, ni)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(ocond, ostep)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		ccond : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		cstep : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			sp : limb_ptr_t = std.pointers.element_pointer(acc, cur)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			sv : limb_type = std.pointers.load(sp)
+			_ : limb_type = std.pointers.store(dp, sv)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(ccond, cstep)
+		_ : void = limb_normalize(dst, limbs, bit_width, signed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_shift_t : type = (dst: limb_ptr_t, a: limb_ptr_t, amount: limb_type, limbs: std.pointer_sized, bit_width: limb_type, signed: std.u1) -> void
+	_ : type = std.functions.never_inline(limb_shift_t)
+
+	limb_shift_left : limb_shift_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		log2_l : limb_type = std.comptime_to_runtime_if_needed(limb_log2_l)
+		mask_l : limb_type = std.comptime_to_runtime_if_needed(limb_mask_l)
+		width_l : limb_type = std.comptime_to_runtime_if_needed(limb_bits_l)
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		over : std.u1 = std.integer.is_greater_equal(amount, bit_width)
+		over_b : block = {
+			i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+			zc : block = {
+				cur : std.pointer_sized = std.pointers.load(i_slot)
+				more : std.u1 = std.integer.is_less(cur, limbs)
+				_ : _ = std.block_result(more)
+			}
+			zs : block = {
+				cur : std.pointer_sized = std.pointers.load(i_slot)
+				dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+				_ : limb_type = std.pointers.store(dp, zl)
+				nxt : std.pointer_sized = std.integer.add(cur, one_p)
+				_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(zc, zs)
+			_ : _ = std.return(std.nothing)
+		}
+		in_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(over, over_b, in_b)
+		word_sh_l : limb_type = std.integer.shift_right(amount, log2_l)
+		bit_sh : limb_type = std.integer.bitwise_and(amount, mask_l)
+		inv_sh : limb_type = std.integer.subtract(width_l, bit_sh)
+		has_bit : std.u1 = std.integer.is_not_equal(bit_sh, zl)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(i_slot, limbs)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_greater(cur, z_p)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur_hi : std.pointer_sized = std.pointers.load(i_slot)
+			cur : std.pointer_sized = std.integer.subtract(cur_hi, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, cur)
+			cur_l : limb_type = ps_to_limb(cur)
+			in_range : std.u1 = std.integer.is_greater_equal(cur_l, word_sh_l)
+			act_b : block = {
+				src_l : limb_type = std.integer.subtract(cur_l, word_sh_l)
+				src_i : std.pointer_sized = limb_to_ps(src_l)
+				sp : limb_ptr_t = std.pointers.element_pointer(a, src_i)
+				sv : limb_type = std.pointers.load(sp)
+				lo_part : limb_type = std.integer.shift_left(sv, bit_sh)
+				has_prev : std.u1 = std.integer.is_greater(src_i, z_p)
+				need_prev : std.u1 = std.logical_and(has_bit, has_prev)
+				prev_b : block = {
+					pi : std.pointer_sized = std.integer.subtract(src_i, one_p)
+					pp : limb_ptr_t = std.pointers.element_pointer(a, pi)
+					pv : limb_type = std.pointers.load(pp)
+					hi_part : limb_type = std.integer.shift_right(pv, inv_sh)
+					comb : limb_type = std.integer.bitwise_or(lo_part, hi_part)
+					_ : _ = std.block_result(comb)
+				}
+				no_prev_b : block = { _ : _ = std.block_result(lo_part) ; }
+				rv : limb_type = std.if(need_prev, prev_b, no_prev_b)
+				_ : _ = std.block_result(rv)
+			}
+			zero_b : block = { _ : _ = std.block_result(zl) ; }
+			out_w : limb_type = std.if(in_range, act_b, zero_b)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			_ : limb_type = std.pointers.store(dp, out_w)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : void = limb_normalize(dst, limbs, bit_width, signed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_shift_right : limb_shift_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		log2_l : limb_type = std.comptime_to_runtime_if_needed(limb_log2_l)
+		mask_l : limb_type = std.comptime_to_runtime_if_needed(limb_mask_l)
+		width_l : limb_type = std.comptime_to_runtime_if_needed(limb_bits_l)
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		all1 : limb_type = std.integer.bitwise_not(zl)
+		a_neg : std.u1 = limb_is_negative(a, limbs)
+		fill_neg : std.u1 = std.logical_and(signed, a_neg)
+		fn_b : block = { _ : _ = std.block_result(all1) ; }
+		fp_b : block = { _ : _ = std.block_result(zl) ; }
+		fill : limb_type = std.if(fill_neg, fn_b, fp_b)
+		over : std.u1 = std.integer.is_greater_equal(amount, bit_width)
+		over_b : block = {
+			i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+			fc : block = {
+				cur : std.pointer_sized = std.pointers.load(i_slot)
+				more : std.u1 = std.integer.is_less(cur, limbs)
+				_ : _ = std.block_result(more)
+			}
+			fs : block = {
+				cur : std.pointer_sized = std.pointers.load(i_slot)
+				dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+				_ : limb_type = std.pointers.store(dp, fill)
+				nxt : std.pointer_sized = std.integer.add(cur, one_p)
+				_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(fc, fs)
+			_ : _ = std.return(std.nothing)
+		}
+		in_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(over, over_b, in_b)
+		word_sh_l : limb_type = std.integer.shift_right(amount, log2_l)
+		bit_sh : limb_type = std.integer.bitwise_and(amount, mask_l)
+		inv_sh : limb_type = std.integer.subtract(width_l, bit_sh)
+		has_bit : std.u1 = std.integer.is_not_equal(bit_sh, zl)
+		limbs_l : limb_type = ps_to_limb(limbs)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			cur_l : limb_type = ps_to_limb(cur)
+			src_l : limb_type = std.integer.add(cur_l, word_sh_l)
+			in_range : std.u1 = std.integer.is_less(src_l, limbs_l)
+			act_b : block = {
+				src_i : std.pointer_sized = limb_to_ps(src_l)
+				sp : limb_ptr_t = std.pointers.element_pointer(a, src_i)
+				sv : limb_type = std.pointers.load(sp)
+				lo_part : limb_type = std.integer.shift_right(sv, bit_sh)
+				nxt_i : std.pointer_sized = std.integer.add(src_i, one_p)
+				has_nxt : std.u1 = std.integer.is_less(nxt_i, limbs)
+				hi_src_b : block = {
+					np : limb_ptr_t = std.pointers.element_pointer(a, nxt_i)
+					nv : limb_type = std.pointers.load(np)
+					_ : _ = std.block_result(nv)
+				}
+				hi_fill_b : block = { _ : _ = std.block_result(fill) ; }
+				hi_word : limb_type = std.if(has_nxt, hi_src_b, hi_fill_b)
+				comb_b : block = {
+					hi_sh : limb_type = std.integer.shift_left(hi_word, inv_sh)
+					comb : limb_type = std.integer.bitwise_or(lo_part, hi_sh)
+					_ : _ = std.block_result(comb)
+				}
+				keep_b : block = { _ : _ = std.block_result(lo_part) ; }
+				rv : limb_type = std.if(has_bit, comb_b, keep_b)
+				_ : _ = std.block_result(rv)
+			}
+			fill_b : block = { _ : _ = std.block_result(fill) ; }
+			out_w : limb_type = std.if(in_range, act_b, fill_b)
+			dp : limb_ptr_t = std.pointers.element_pointer(dst, cur)
+			_ : limb_type = std.pointers.store(dp, out_w)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : void = limb_normalize(dst, limbs, bit_width, signed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	limb_extract_shift_t : type = (src: limb_ptr_t, limbs: std.pointer_sized, bit_width: limb_type) -> limb_type
+	_ : type = std.functions.never_inline(limb_extract_shift_t)
+	limb_extract_shift : limb_extract_shift_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		lo : limb_type = std.pointers.load(src)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(i_slot, one_p)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			p : limb_ptr_t = std.pointers.element_pointer(src, cur)
+			v : limb_type = std.pointers.load(p)
+			nz : std.u1 = std.integer.is_not_equal(v, zl)
+			hit_b : block = { _ : _ = std.return(bit_width) ; }
+			skip_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(nz, hit_b, skip_b)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : _ = std.return(lo)
+	}
+
+	limb_compare_t : type = (a: limb_ptr_t, b: limb_ptr_t, limbs: std.pointer_sized, signed: std.u1) -> std.pointer_difference
+	_ : type = std.functions.never_inline(limb_compare_t)
+	limb_compare : limb_compare_t = {
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		cz : std.pointer_difference = 0
+		z_d : std.pointer_difference = std.comptime_to_runtime_if_needed(cz)
+		cp : std.pointer_difference = 1
+		p_d : std.pointer_difference = std.comptime_to_runtime_if_needed(cp)
+		cm : std.pointer_difference = -1
+		m_d : std.pointer_difference = std.comptime_to_runtime_if_needed(cm)
+		last_i : std.pointer_sized = std.integer.subtract(limbs, one_p)
+		top_a_p : limb_ptr_t = std.pointers.element_pointer(a, last_i)
+		top_b_p : limb_ptr_t = std.pointers.element_pointer(b, last_i)
+		top_a : limb_type = std.pointers.load(top_a_p)
+		top_b : limb_type = std.pointers.load(top_b_p)
+		top_diff : std.u1 = std.integer.is_not_equal(top_a, top_b)
+		top_diff_b : block = {
+			s_cmp_b : block = {
+				sa : signed_limb_type = std.reinterpret_bits(top_a)
+				sb : signed_limb_type = std.reinterpret_bits(top_b)
+				lt : std.u1 = std.integer.is_less(sa, sb)
+				_ : _ = std.block_result(lt)
+			}
+			u_cmp_b : block = {
+				lt : std.u1 = std.integer.is_less(top_a, top_b)
+				_ : _ = std.block_result(lt)
+			}
+			is_lt : std.u1 = std.if(signed, s_cmp_b, u_cmp_b)
+			lt_b : block = { _ : _ = std.block_result(m_d) ; }
+			gt_b : block = { _ : _ = std.block_result(p_d) ; }
+			ans : std.pointer_difference = std.if(is_lt, lt_b, gt_b)
+			_ : _ = std.return(ans)
+		}
+		top_same_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(top_diff, top_diff_b, top_same_b)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(i_slot, last_i)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_greater(cur, z_p)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			idx : std.pointer_sized = std.integer.subtract(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, idx)
+			ap : limb_ptr_t = std.pointers.element_pointer(a, idx)
+			bp : limb_ptr_t = std.pointers.element_pointer(b, idx)
+			av : limb_type = std.pointers.load(ap)
+			bv : limb_type = std.pointers.load(bp)
+			diff : std.u1 = std.integer.is_not_equal(av, bv)
+			diff_b : block = {
+				lt : std.u1 = std.integer.is_less(av, bv)
+				lt_b : block = { _ : _ = std.block_result(m_d) ; }
+				gt_b : block = { _ : _ = std.block_result(p_d) ; }
+				ans : std.pointer_difference = std.if(lt, lt_b, gt_b)
+				_ : _ = std.return(ans)
+			}
+			same_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(diff, diff_b, same_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : _ = std.return(z_d)
+	}
+
+	limb_is_nonzero_t : type = (a: limb_ptr_t, limbs: std.pointer_sized) -> std.u1
+	_ : type = std.functions.never_inline(limb_is_nonzero_t)
+	limb_is_nonzero : limb_is_nonzero_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		c0p : std.pointer_sized = 0
+		z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c0p)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		t_r : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+		f_r : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+		i_slot : ps_ptr_t = std.stack.allocate(std.pointer_sized)
+		_ : std.pointer_sized = std.pointers.store(i_slot, z_p)
+		cond_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			more : std.u1 = std.integer.is_less(cur, limbs)
+			_ : _ = std.block_result(more)
+		}
+		step_b : block = {
+			cur : std.pointer_sized = std.pointers.load(i_slot)
+			ap : limb_ptr_t = std.pointers.element_pointer(a, cur)
+			av : limb_type = std.pointers.load(ap)
+			nz : std.u1 = std.integer.is_not_equal(av, zl)
+			hit_b : block = { _ : _ = std.return(t_r) ; }
+			skip_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(nz, hit_b, skip_b)
+			nxt : std.pointer_sized = std.integer.add(cur, one_p)
+			_ : std.pointer_sized = std.pointers.store(i_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_b, step_b)
+		_ : _ = std.return(f_r)
+	}
+
+	limb_div_rem_t : type = (dst: limb_ptr_t, a: limb_ptr_t, b: limb_ptr_t, limbs: std.pointer_sized, bit_width: limb_type, signed: std.u1, want_rem: std.u1) -> void
+	_ : type = std.functions.never_inline(limb_div_rem_t)
+	limb_divide_remainder : limb_div_rem_t = {
+		c0 : limb_type = 0
+		zl : limb_type = std.comptime_to_runtime_if_needed(c0)
+		c1 : limb_type = 1
+		ol : limb_type = std.comptime_to_runtime_if_needed(c1)
+		log2_l : limb_type = std.comptime_to_runtime_if_needed(limb_log2_l)
+		mask_l : limb_type = std.comptime_to_runtime_if_needed(limb_mask_l)
+		c1p : std.pointer_sized = 1
+		one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+		cz_d : std.pointer_difference = 0
+		z_d : std.pointer_difference = std.comptime_to_runtime_if_needed(cz_d)
+		f_r : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+		a_arr : buf_ptr_t = std.stack.allocate(buf_t)
+		am : limb_ptr_t = std.reinterpret_bits(a_arr)
+		b_arr : buf_ptr_t = std.stack.allocate(buf_t)
+		bm : limb_ptr_t = std.reinterpret_bits(b_arr)
+		q_arr : buf_ptr_t = std.stack.allocate(buf_t)
+		qm : limb_ptr_t = std.reinterpret_bits(q_arr)
+		r_arr : buf_ptr_t = std.stack.allocate(buf_t)
+		rm : limb_ptr_t = std.reinterpret_bits(r_arr)
+		a_raw_neg : std.u1 = limb_is_negative(a, limbs)
+		b_raw_neg : std.u1 = limb_is_negative(b, limbs)
+		a_neg : std.u1 = std.logical_and(signed, a_raw_neg)
+		b_neg : std.u1 = std.logical_and(signed, b_raw_neg)
+		an_b : block = {
+			_ : void = limb_negate(am, a, limbs, bit_width, f_r)
+			_ : _ = std.block_result(std.nothing)
+		}
+		ap_b : block = {
+			_ : void = limb_convert(am, limbs, bit_width, f_r, a, limbs, f_r)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(a_neg, an_b, ap_b)
+		bn_b : block = {
+			_ : void = limb_negate(bm, b, limbs, bit_width, f_r)
+			_ : _ = std.block_result(std.nothing)
+		}
+		bp_b : block = {
+			_ : void = limb_convert(bm, limbs, bit_width, f_r, b, limbs, f_r)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(b_neg, bn_b, bp_b)
+		_ : void = limb_from_limb(qm, limbs, bit_width, f_r, zl, f_r)
+		_ : void = limb_from_limb(rm, limbs, bit_width, f_r, zl, f_r)
+		step_slot : limb_ptr_t = std.stack.allocate(limb_type)
+		_ : limb_type = std.pointers.store(step_slot, bit_width)
+		l_cond : block = {
+			st : limb_type = std.pointers.load(step_slot)
+			more : std.u1 = std.integer.is_greater(st, zl)
+			_ : _ = std.block_result(more)
+		}
+		l_body : block = {
+			st : limb_type = std.pointers.load(step_slot)
+			bi : limb_type = std.integer.subtract(st, ol)
+			_ : limb_type = std.pointers.store(step_slot, bi)
+			w_l : limb_type = std.integer.shift_right(bi, log2_l)
+			wi : std.pointer_sized = limb_to_ps(w_l)
+			bp_in : limb_type = std.integer.bitwise_and(bi, mask_l)
+			amp : limb_ptr_t = std.pointers.element_pointer(am, wi)
+			aw : limb_type = std.pointers.load(amp)
+			sh_aw : limb_type = std.integer.shift_right(aw, bp_in)
+			in_bit : limb_type = std.integer.bitwise_and(sh_aw, ol)
+			top_bi : limb_type = std.integer.subtract(bit_width, ol)
+			top_wi : std.pointer_sized = std.integer.subtract(limbs, one_p)
+			top_bp : limb_type = std.integer.bitwise_and(top_bi, mask_l)
+			rm_top_p : limb_ptr_t = std.pointers.element_pointer(rm, top_wi)
+			rm_top_w : limb_type = std.pointers.load(rm_top_p)
+			rm_top_sh : limb_type = std.integer.shift_right(rm_top_w, top_bp)
+			rm_top_b : limb_type = std.integer.bitwise_and(rm_top_sh, ol)
+			carried : std.u1 = std.integer.is_not_equal(rm_top_b, zl)
+			_ : void = limb_shift_left(rm, rm, ol, limbs, bit_width, f_r)
+			r0 : limb_type = std.pointers.load(rm)
+			r0_or : limb_type = std.integer.bitwise_or(r0, in_bit)
+			_ : limb_type = std.pointers.store(rm, r0_or)
+			ge_cmp : std.pointer_difference = limb_compare(rm, bm, limbs, f_r)
+			ge_val : std.u1 = std.integer.is_greater_equal(ge_cmp, z_d)
+			ge : std.u1 = std.logical_or(carried, ge_val)
+			take_b : block = {
+				_ : void = limb_subtract(rm, rm, bm, limbs, bit_width, f_r)
+				qmp : limb_ptr_t = std.pointers.element_pointer(qm, wi)
+				qw : limb_type = std.pointers.load(qmp)
+				bit_m : limb_type = std.integer.shift_left(ol, bp_in)
+				qw_new : limb_type = std.integer.bitwise_or(qw, bit_m)
+				_ : limb_type = std.pointers.store(qmp, qw_new)
+				_ : _ = std.block_result(std.nothing)
+			}
+			skip_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(ge, take_b, skip_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(l_cond, l_body)
+		rem_b : block = {
+			rn_b : block = {
+				_ : void = limb_negate(dst, rm, limbs, bit_width, signed)
+				_ : _ = std.block_result(std.nothing)
+			}
+			rp_b : block = {
+				_ : void = limb_convert(dst, limbs, bit_width, signed, rm, limbs, f_r)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(a_neg, rn_b, rp_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		quo_b : block = {
+			q_neg : std.u1 = std.integer.is_not_equal(a_neg, b_neg)
+			qn_b : block = {
+				_ : void = limb_negate(dst, qm, limbs, bit_width, signed)
+				_ : _ = std.block_result(std.nothing)
+			}
+			qp_b : block = {
+				_ : void = limb_convert(dst, limbs, bit_width, signed, qm, limbs, f_r)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(q_neg, qn_b, qp_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(want_rem, rem_b, quo_b)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Normalizes a narrow backing scalar value to the semantic width and signedness of `T`.
+	normalize_narrow_t : type = (T: type, Backing: deduced type, raw: Backing) -> Backing
+	_ : type = std.functions.always_inline(normalize_narrow_t)
+	normalize_narrow : normalize_narrow_t = {
+		w : std.pointer_sized = bits(T)
+		sb : std.pointer_sized = std.types.size_bits(Backing)
+		exact : std.u1 = std.integer.is_equal(w, sb)
+		exact_b : block = { _ : _ = std.block_result(raw) ; }
+		part_b : block = {
+			sh_ps : std.pointer_sized = std.integer.subtract(sb, w)
+			sh_c : Backing = resize_scalar(sh_ps)
+			sh : Backing = std.comptime_to_runtime_if_needed(sh_c)
+			shifted : Backing = std.integer.shift_left(raw, sh)
+			fixed : Backing = std.integer.shift_right(shifted, sh)
+			_ : _ = std.block_result(fixed)
+		}
+		out : Backing = std.if(exact, exact_b, part_b)
+		_ : _ = std.return(out)
+	}
+
+	// Polymorphic `always_inline` value-level operations dispatched by `std.*` and available directly.
+	unary_t : type = (T: deduced type, v: T) -> T
+	binary_t : type = (T: deduced type, a: T, b: T) -> T
+	compare_t : type = (T: deduced type, a: T, b: T) -> std.u1
+	three_way_t : type = (T: deduced type, a: T, b: T) -> std.pointer_difference
+	test_t : type = (T: deduced type, v: T) -> std.u1
+	shift_by_t : type = (T: deduced type, a: T, amount: std.pointer_sized) -> T
+	limit_t : type = (T: type) -> T
+	_ : type = std.functions.always_inline(unary_t)
+	_ : type = std.functions.always_inline(binary_t)
+	_ : type = std.functions.always_inline(compare_t)
+	_ : type = std.functions.always_inline(three_way_t)
+	_ : type = std.functions.always_inline(test_t)
+	_ : type = std.functions.always_inline(shift_by_t)
+	_ : type = std.functions.always_inline(limit_t)
+
+	// Enforces canonical top-bit sign/zero extension on `v`.
+	export normalize : unary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			raw : Backing = std.reinterpret_bits(v)
+			fixed : Backing = normalize_narrow(T, raw)
+			res : T = std.reinterpret_bits(fixed)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			slot : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(slot, v)
+			lp : limb_ptr_t = std.reinterpret_bits(slot)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			_ : void = limb_normalize(lp, lc, bw, sg)
+			res : T = std.pointers.load(slot)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Returns zero of arbitrary-width integer type `T`.
+	export zero : limit_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			z : Backing = 0
+			res : T = std.reinterpret_bits(z)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			slot : TPtr = std.stack.allocate(T)
+			lp : limb_ptr_t = std.reinterpret_bits(slot)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			z0 : limb_type = 0
+			zl : limb_type = std.comptime_to_runtime_if_needed(z0)
+			f_r : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+			_ : void = limb_from_limb(lp, lc, bw, sg, zl, f_r)
+			res : T = std.pointers.load(slot)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Returns the minimum representable value of arbitrary-width integer type `T`.
+	export min_value : limit_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			sg : std.u1 = is_signed(T)
+			s_b : block = {
+				one_ps : std.pointer_sized = 1
+				w_ps : std.pointer_sized = bits(T)
+				bm1_ps : std.pointer_sized = std.integer.subtract(w_ps, one_ps)
+				sh_c : Backing = resize_scalar(bm1_ps)
+				z : Backing = 0
+				all1 : Backing = std.integer.bitwise_not(z)
+				lo : Backing = std.integer.shift_left(all1, sh_c)
+				res : T = std.reinterpret_bits(lo)
+				_ : _ = std.block_result(res)
+			}
+			u_b : block = {
+				z : Backing = 0
+				res : T = std.reinterpret_bits(z)
+				_ : _ = std.block_result(res)
+			}
+			res : T = std.if(sg, s_b, u_b)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			slot : TPtr = std.stack.allocate(T)
+			lp : limb_ptr_t = std.reinterpret_bits(slot)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			f_r : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+			_ : void = limb_min_max(lp, lc, bw, sg, f_r)
+			res : T = std.pointers.load(slot)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Returns the maximum representable value of arbitrary-width integer type `T`.
+	export max_value : limit_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			sg : std.u1 = is_signed(T)
+			s_b : block = {
+				one_ps : std.pointer_sized = 1
+				w_ps : std.pointer_sized = bits(T)
+				bm1_ps : std.pointer_sized = std.integer.subtract(w_ps, one_ps)
+				sh_c : Backing = resize_scalar(bm1_ps)
+				z : Backing = 0
+				all1 : Backing = std.integer.bitwise_not(z)
+				lo : Backing = std.integer.shift_left(all1, sh_c)
+				hi : Backing = std.integer.bitwise_not(lo)
+				res : T = std.reinterpret_bits(hi)
+				_ : _ = std.block_result(res)
+			}
+			u_b : block = {
+				sb : std.pointer_sized = std.types.size_bits(Backing)
+				w_ps : std.pointer_sized = bits(T)
+				sh_ps : std.pointer_sized = std.integer.subtract(sb, w_ps)
+				sh_c : Backing = resize_scalar(sh_ps)
+				z : Backing = 0
+				all1 : Backing = std.integer.bitwise_not(z)
+				hi : Backing = std.integer.shift_right(all1, sh_c)
+				res : T = std.reinterpret_bits(hi)
+				_ : _ = std.block_result(res)
+			}
+			res : T = std.if(sg, s_b, u_b)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			slot : TPtr = std.stack.allocate(T)
+			lp : limb_ptr_t = std.reinterpret_bits(slot)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			t_r : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+			_ : void = limb_min_max(lp, lc, bw, sg, t_r)
+			res : T = std.pointers.load(slot)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Wrapping addition (`a + b`) modulo `2^bits`.
+	export add : binary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			rs : Backing = std.integer.add(ra, rb)
+			rn : Backing = normalize_narrow(T, rs)
+			res : T = std.reinterpret_bits(rn)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			_ : void = limb_add(pd, pa, pb, lc, bw, sg)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Wrapping subtraction (`a - b`) modulo `2^bits`.
+	export subtract : binary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			rs : Backing = std.integer.subtract(ra, rb)
+			rn : Backing = normalize_narrow(T, rs)
+			res : T = std.reinterpret_bits(rn)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			_ : void = limb_subtract(pd, pa, pb, lc, bw, sg)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Wrapping multiplication (`a * b`) modulo `2^bits`.
+	export multiply : binary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			rs : Backing = std.integer.multiply(ra, rb)
+			rn : Backing = normalize_narrow(T, rs)
+			res : T = std.reinterpret_bits(rn)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			_ : void = limb_multiply(pd, pa, pb, lc, bw, sg)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Truncating division (`a / b`).
+	export divide : binary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			rs : Backing = std.integer.divide(ra, rb)
+			rn : Backing = normalize_narrow(T, rs)
+			res : T = std.reinterpret_bits(rn)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			f_r : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+			_ : void = limb_divide_remainder(pd, pa, pb, lc, bw, sg, f_r)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Truncating remainder (`a % b`).
+	export remainder : binary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			rs : Backing = std.integer.remainder(ra, rb)
+			rn : Backing = normalize_narrow(T, rs)
+			res : T = std.reinterpret_bits(rn)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			t_r : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+			_ : void = limb_divide_remainder(pd, pa, pb, lc, bw, sg, t_r)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Wrapping two's-complement negation (`-v`) modulo `2^bits`.
+	export negate : unary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			rv : Backing = std.reinterpret_bits(v)
+			rs : Backing = std.integer.negate(rv)
+			rn : Backing = normalize_narrow(T, rs)
+			res : T = std.reinterpret_bits(rn)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sv : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sv, v)
+			pv : limb_ptr_t = std.reinterpret_bits(sv)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			_ : void = limb_negate(pd, pv, lc, bw, sg)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Bitwise complement (`~v`) normalized to `bits`.
+	export bitwise_not : unary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			rv : Backing = std.reinterpret_bits(v)
+			rs : Backing = std.integer.bitwise_not(rv)
+			rn : Backing = normalize_narrow(T, rs)
+			res : T = std.reinterpret_bits(rn)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sv : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sv, v)
+			pv : limb_ptr_t = std.reinterpret_bits(sv)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			_ : void = limb_bitwise_not(pd, pv, lc, bw, sg)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Bitwise conjunction (`a & b`).
+	export bitwise_and : binary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			rs : Backing = std.integer.bitwise_and(ra, rb)
+			res : T = std.reinterpret_bits(rs)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			op_c : limb_type = 0
+			op : limb_type = std.comptime_to_runtime_if_needed(op_c)
+			_ : void = limb_bitwise_binary(pd, pa, pb, lc, bw, sg, op)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Bitwise disjunction (`a | b`).
+	export bitwise_or : binary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			rs : Backing = std.integer.bitwise_or(ra, rb)
+			res : T = std.reinterpret_bits(rs)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			op_c : limb_type = 1
+			op : limb_type = std.comptime_to_runtime_if_needed(op_c)
+			_ : void = limb_bitwise_binary(pd, pa, pb, lc, bw, sg, op)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Bitwise exclusive disjunction (`a ^ b`).
+	export bitwise_xor : binary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			rs : Backing = std.integer.bitwise_xor(ra, rb)
+			res : T = std.reinterpret_bits(rs)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			op_c : limb_type = 2
+			op : limb_type = std.comptime_to_runtime_if_needed(op_c)
+			_ : void = limb_bitwise_binary(pd, pa, pb, lc, bw, sg, op)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Left shift by a `pointer_sized` bit count (`a << amount`).
+	export shift_left_by : shift_by_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			sh : Backing = resize_scalar(amount)
+			rs : Backing = std.integer.shift_left(ra, sh)
+			rn : Backing = normalize_narrow(T, rs)
+			res : T = std.reinterpret_bits(rn)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			amt_l : limb_type = ps_to_limb(amount)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			_ : void = limb_shift_left(pd, pa, amt_l, lc, bw, sg)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Right shift by a `pointer_sized` bit count (arithmetic for signed types, logical for unsigned types).
+	export shift_right_by : shift_by_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			sh : Backing = resize_scalar(amount)
+			rs : Backing = std.integer.shift_right(ra, sh)
+			res : T = std.reinterpret_bits(rs)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			amt_l : limb_type = ps_to_limb(amount)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			_ : void = limb_shift_right(pd, pa, amt_l, lc, bw, sg)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Same-type left shift (`std.shift_left` target for arbitrary-width integers).
+	export shift_left : binary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			rs : Backing = std.integer.shift_left(ra, rb)
+			rn : Backing = normalize_narrow(T, rs)
+			res : T = std.reinterpret_bits(rn)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			amt_l : limb_type = limb_extract_shift(pb, lc, bw)
+			_ : void = limb_shift_left(pd, pa, amt_l, lc, bw, sg)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Same-type right shift (`std.shift_right` target for arbitrary-width integers).
+	export shift_right : binary_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			rs : Backing = std.integer.shift_right(ra, rb)
+			res : T = std.reinterpret_bits(rs)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			sd : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(T)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			amt_l : limb_type = limb_extract_shift(pb, lc, bw)
+			_ : void = limb_shift_right(pd, pa, amt_l, lc, bw, sg)
+			res : T = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : T = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Three-way comparison returning `-1`, `0`, or `+1` as `pointer_difference`.
+	export compare : three_way_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			lt : std.u1 = std.integer.is_less(ra, rb)
+			lt_b : block = {
+				cm : std.pointer_difference = -1
+				r : std.pointer_difference = std.comptime_to_runtime_if_needed(cm)
+				_ : _ = std.block_result(r)
+			}
+			ge_b : block = {
+				gt : std.u1 = std.integer.is_greater(ra, rb)
+				gt_b : block = {
+					cp : std.pointer_difference = 1
+					r : std.pointer_difference = std.comptime_to_runtime_if_needed(cp)
+					_ : _ = std.block_result(r)
+				}
+				eq_b : block = {
+					cz : std.pointer_difference = 0
+					r : std.pointer_difference = std.comptime_to_runtime_if_needed(cz)
+					_ : _ = std.block_result(r)
+				}
+				r : std.pointer_difference = std.if(gt, gt_b, eq_b)
+				_ : _ = std.block_result(r)
+			}
+			res : std.pointer_difference = std.if(lt, lt_b, ge_b)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sa : TPtr = std.stack.allocate(T)
+			sb : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sa, a)
+			_ : T = std.pointers.store(sb, b)
+			pa : limb_ptr_t = std.reinterpret_bits(sa)
+			pb : limb_ptr_t = std.reinterpret_bits(sb)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			sg_c : std.u1 = is_signed(T)
+			sg : std.u1 = std.comptime_to_runtime_if_needed(sg_c)
+			res : std.pointer_difference = limb_compare(pa, pb, lc, sg)
+			_ : _ = std.block_result(res)
+		}
+		out : std.pointer_difference = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Equality comparison (`a == b`).
+	export is_equal : compare_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			r : std.u1 = std.integer.is_equal(ra, rb)
+			_ : _ = std.block_result(r)
+		}
+		wide_b : block = {
+			ord : std.pointer_difference = compare(a, b)
+			cz : std.pointer_difference = 0
+			zd : std.pointer_difference = std.comptime_to_runtime_if_needed(cz)
+			r : std.u1 = std.integer.is_equal(ord, zd)
+			_ : _ = std.block_result(r)
+		}
+		out : std.u1 = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Inequality comparison (`a != b`).
+	export is_not_equal : compare_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			r : std.u1 = std.integer.is_not_equal(ra, rb)
+			_ : _ = std.block_result(r)
+		}
+		wide_b : block = {
+			ord : std.pointer_difference = compare(a, b)
+			cz : std.pointer_difference = 0
+			zd : std.pointer_difference = std.comptime_to_runtime_if_needed(cz)
+			r : std.u1 = std.integer.is_not_equal(ord, zd)
+			_ : _ = std.block_result(r)
+		}
+		out : std.u1 = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Strict less-than comparison (`a < b`).
+	export is_less : compare_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			r : std.u1 = std.integer.is_less(ra, rb)
+			_ : _ = std.block_result(r)
+		}
+		wide_b : block = {
+			ord : std.pointer_difference = compare(a, b)
+			cz : std.pointer_difference = 0
+			zd : std.pointer_difference = std.comptime_to_runtime_if_needed(cz)
+			r : std.u1 = std.integer.is_less(ord, zd)
+			_ : _ = std.block_result(r)
+		}
+		out : std.u1 = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Less-than-or-equal comparison (`a <= b`).
+	export is_less_equal : compare_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			r : std.u1 = std.integer.is_less_equal(ra, rb)
+			_ : _ = std.block_result(r)
+		}
+		wide_b : block = {
+			ord : std.pointer_difference = compare(a, b)
+			cz : std.pointer_difference = 0
+			zd : std.pointer_difference = std.comptime_to_runtime_if_needed(cz)
+			r : std.u1 = std.integer.is_less_equal(ord, zd)
+			_ : _ = std.block_result(r)
+		}
+		out : std.u1 = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Strict greater-than comparison (`a > b`).
+	export is_greater : compare_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			r : std.u1 = std.integer.is_greater(ra, rb)
+			_ : _ = std.block_result(r)
+		}
+		wide_b : block = {
+			ord : std.pointer_difference = compare(a, b)
+			cz : std.pointer_difference = 0
+			zd : std.pointer_difference = std.comptime_to_runtime_if_needed(cz)
+			r : std.u1 = std.integer.is_greater(ord, zd)
+			_ : _ = std.block_result(r)
+		}
+		out : std.u1 = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Greater-than-or-equal comparison (`a >= b`).
+	export is_greater_equal : compare_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			ra : Backing = std.reinterpret_bits(a)
+			rb : Backing = std.reinterpret_bits(b)
+			r : std.u1 = std.integer.is_greater_equal(ra, rb)
+			_ : _ = std.block_result(r)
+		}
+		wide_b : block = {
+			ord : std.pointer_difference = compare(a, b)
+			cz : std.pointer_difference = 0
+			zd : std.pointer_difference = std.comptime_to_runtime_if_needed(cz)
+			r : std.u1 = std.integer.is_greater_equal(ord, zd)
+			_ : _ = std.block_result(r)
+		}
+		out : std.u1 = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Returns the smaller of `a` and `b`.
+	export minimum : binary_t = {
+		lt : std.u1 = is_less(a, b)
+		a_b : block = { _ : _ = std.block_result(a) ; }
+		b_b : block = { _ : _ = std.block_result(b) ; }
+		out : T = std.if(lt, a_b, b_b)
+		_ : _ = std.return(out)
+	}
+
+	// Returns the larger of `a` and `b`.
+	export maximum : binary_t = {
+		lt : std.u1 = is_less(a, b)
+		b_b : block = { _ : _ = std.block_result(b) ; }
+		a_b : block = { _ : _ = std.block_result(a) ; }
+		out : T = std.if(lt, b_b, a_b)
+		_ : _ = std.return(out)
+	}
+
+	// Reports whether `v != 0`.
+	export is_nonzero : test_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			Backing : type = backing_type(T)
+			rv : Backing = std.reinterpret_bits(v)
+			z_c : Backing = 0
+			z : Backing = std.comptime_to_runtime_if_needed(z_c)
+			r : std.u1 = std.integer.is_not_equal(rv, z)
+			_ : _ = std.block_result(r)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			sv : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(sv, v)
+			pv : limb_ptr_t = std.reinterpret_bits(sv)
+			lc_c : std.pointer_sized = limb_count(T)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			r : std.u1 = limb_is_nonzero(pv, lc)
+			_ : _ = std.block_result(r)
+		}
+		out : std.u1 = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Reports whether `v < 0` (always false for unsigned types).
+	export is_negative : test_t = {
+		sg : std.u1 = is_signed(T)
+		unsigned_b : block = {
+			r : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+			_ : _ = std.block_result(r)
+		}
+		signed_b : block = {
+			narrow : std.u1 = is_narrow(T)
+			narrow_b : block = {
+				Backing : type = backing_type(T)
+				rv : Backing = std.reinterpret_bits(v)
+				r : std.u1 = std.integer.is_negative(rv)
+				_ : _ = std.block_result(r)
+			}
+			wide_b : block = {
+				TPtr : type = std.types.pointer(T)
+				sv : TPtr = std.stack.allocate(T)
+				_ : T = std.pointers.store(sv, v)
+				pv : limb_ptr_t = std.reinterpret_bits(sv)
+				lc_c : std.pointer_sized = limb_count(T)
+				lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+				r : std.u1 = limb_is_negative(pv, lc)
+				_ : _ = std.block_result(r)
+			}
+			r : std.u1 = std.if(narrow, narrow_b, wide_b)
+			_ : _ = std.block_result(r)
+		}
+		out : std.u1 = std.if(sg, signed_b, unsigned_b)
+		_ : _ = std.return(out)
+	}
+
+	// Reports whether `v > 0`.
+	is_positive_t : type = (T: deduced type, v: T) -> std.u1
+	_ : type = std.functions.always_inline(is_positive_t)
+	export is_positive : is_positive_t = {
+		sg : std.u1 = is_signed(T)
+		unsigned_b : block = {
+			r : std.u1 = is_nonzero(v)
+			_ : _ = std.block_result(r)
+		}
+		signed_b : block = {
+			narrow : std.u1 = is_narrow(T)
+			narrow_b : block = {
+				Backing : type = backing_type(T)
+				rv : Backing = std.reinterpret_bits(v)
+				r : std.u1 = std.integer.is_positive(rv)
+				_ : _ = std.block_result(r)
+			}
+			wide_b : block = {
+				TPtr : type = std.types.pointer(T)
+				sv : TPtr = std.stack.allocate(T)
+				_ : T = std.pointers.store(sv, v)
+				pv : limb_ptr_t = std.reinterpret_bits(sv)
+				lc_c : std.pointer_sized = limb_count(T)
+				lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+				neg : std.u1 = limb_is_negative(pv, lc)
+				not_neg : std.u1 = std.logical_not(neg)
+				nz : std.u1 = limb_is_nonzero(pv, lc)
+				r : std.u1 = std.logical_and(not_neg, nz)
+				_ : _ = std.block_result(r)
+			}
+			r : std.u1 = std.if(narrow, narrow_b, wide_b)
+			_ : _ = std.block_result(r)
+		}
+		out : std.u1 = std.if(sg, signed_b, unsigned_b)
+		_ : _ = std.return(out)
+	}
+
+	// Reads the `index`-th little-endian limb of `value` (`0` when `index` exceeds a narrow value's single limb).
+	limb_at_t : type = (T: deduced type, value: T, index: std.pointer_sized) -> limb_type
+	_ : type = std.functions.always_inline(limb_at_t)
+	export limb_at : limb_at_t = {
+		narrow : std.u1 = is_narrow(T)
+		narrow_b : block = {
+			z_p_c : std.pointer_sized = 0
+			z_p : std.pointer_sized = std.comptime_to_runtime_if_needed(z_p_c)
+			is_z : std.u1 = std.integer.is_equal(index, z_p)
+			first_b : block = {
+				Backing : type = backing_type(T)
+				raw : Backing = std.reinterpret_bits(value)
+				w : limb_type = resize_scalar(raw)
+				_ : _ = std.block_result(w)
+			}
+			hi_b : block = {
+				z_l_c : limb_type = 0
+				z_l : limb_type = std.comptime_to_runtime_if_needed(z_l_c)
+				_ : _ = std.block_result(z_l)
+			}
+			res : limb_type = std.if(is_z, first_b, hi_b)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(T)
+			slot : TPtr = std.stack.allocate(T)
+			_ : T = std.pointers.store(slot, value)
+			lp : limb_ptr_t = std.reinterpret_bits(slot)
+			ep : limb_ptr_t = std.pointers.element_pointer(lp, index)
+			res : limb_type = std.pointers.load(ep)
+			_ : _ = std.block_result(res)
+		}
+		out : limb_type = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Converts any machine integer `value` into arbitrary-width integer type `Tdst`.
+	from_integer_t : type = (Tdst: deduced type, Tsrc: deduced type, value: Tsrc) -> Tdst
+	_ : type = std.functions.always_inline(from_integer_t)
+	export from_integer : from_integer_t = {
+		narrow : std.u1 = is_narrow(Tdst)
+		narrow_b : block = {
+			Backing : type = backing_type(Tdst)
+			raw : Backing = resize_scalar(value)
+			fixed : Backing = normalize_narrow(Tdst, raw)
+			res : Tdst = std.reinterpret_bits(fixed)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(Tdst)
+			sd : TPtr = std.stack.allocate(Tdst)
+			pd : limb_ptr_t = std.reinterpret_bits(sd)
+			lc_c : std.pointer_sized = limb_count(Tdst)
+			lc : std.pointer_sized = std.comptime_to_runtime_if_needed(lc_c)
+			bw_c_ps : std.pointer_sized = bits(Tdst)
+			bw_c : limb_type = ps_to_limb(bw_c_ps)
+			bw : limb_type = std.comptime_to_runtime_if_needed(bw_c)
+			dst_sg_c : std.u1 = is_signed(Tdst)
+			dst_sg : std.u1 = std.comptime_to_runtime_if_needed(dst_sg_c)
+			src_sg_c : std.u1 = std.numbers.is_signed(Tsrc)
+			src_sg : std.u1 = std.comptime_to_runtime_if_needed(src_sg_c)
+			src_bits : std.pointer_sized = std.types.size_bits(Tsrc)
+			fits_limb : std.u1 = std.integer.is_less_equal(src_bits, limb_bits)
+			single_b : block = {
+				val_l : limb_type = resize_scalar(value)
+				_ : void = limb_from_limb(pd, lc, bw, dst_sg, val_l, src_sg)
+				_ : _ = std.block_result(std.nothing)
+			}
+			multi_b : block = {
+				// Wide machine scalar such as `u128`/`i128` on 64-bit limbs splits into two limbs.
+				c2p : std.pointer_sized = 2
+				pair_t : type = std.types.array(limb_type, c2p)
+				pair_ptr_t : type = std.types.pointer(pair_t)
+				pair_s : pair_ptr_t = std.stack.allocate(pair_t)
+				pair_p : limb_ptr_t = std.reinterpret_bits(pair_s)
+				lo : limb_type = std.numbers.truncate(value)
+				sh_c : Tsrc = resize_scalar(limb_bits)
+				sh_v : Tsrc = std.comptime_to_runtime_if_needed(sh_c)
+				hi_s : Tsrc = std.integer.shift_right(value, sh_v)
+				hi : limb_type = std.numbers.truncate(hi_s)
+				c1p : std.pointer_sized = 1
+				one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+				two_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c2p)
+				_ : limb_type = std.pointers.store(pair_p, lo)
+				p1 : limb_ptr_t = std.pointers.element_pointer(pair_p, one_p)
+				_ : limb_type = std.pointers.store(p1, hi)
+				_ : void = limb_convert(pd, lc, bw, dst_sg, pair_p, two_p, src_sg)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(fits_limb, single_b, multi_b)
+			res : Tdst = std.pointers.load(sd)
+			_ : _ = std.block_result(res)
+		}
+		out : Tdst = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Converts an arbitrary-width integer `value` into machine integer type `Tdst`.
+	to_integer_t : type = (Tdst: deduced type, Tsrc: deduced type, value: Tsrc) -> Tdst
+	_ : type = std.functions.always_inline(to_integer_t)
+	export to_integer : to_integer_t = {
+		narrow : std.u1 = is_narrow(Tsrc)
+		narrow_b : block = {
+			Backing : type = backing_type(Tsrc)
+			raw : Backing = std.reinterpret_bits(value)
+			res : Tdst = resize_scalar(raw)
+			_ : _ = std.block_result(res)
+		}
+		wide_b : block = {
+			TPtr : type = std.types.pointer(Tsrc)
+			sv : TPtr = std.stack.allocate(Tsrc)
+			_ : Tsrc = std.pointers.store(sv, value)
+			pv : limb_ptr_t = std.reinterpret_bits(sv)
+			dst_bits : std.pointer_sized = std.types.size_bits(Tdst)
+			fits_limb : std.u1 = std.integer.is_less_equal(dst_bits, limb_bits)
+			single_b : block = {
+				lo : limb_type = std.pointers.load(pv)
+				res : Tdst = resize_scalar(lo)
+				_ : _ = std.block_result(res)
+			}
+			multi_b : block = {
+				// Reassemble a two-limb wide machine scalar (`u128`/`i128` on 64-bit limbs).
+				c1p : std.pointer_sized = 1
+				one_p : std.pointer_sized = std.comptime_to_runtime_if_needed(c1p)
+				lo : limb_type = std.pointers.load(pv)
+				p1 : limb_ptr_t = std.pointers.element_pointer(pv, one_p)
+				hi : limb_type = std.pointers.load(p1)
+				lo_w : Tdst = std.numbers.widen(lo)
+				hi_w : Tdst = std.numbers.widen(hi)
+				sh_c : Tdst = resize_scalar(limb_bits)
+				sh_v : Tdst = std.comptime_to_runtime_if_needed(sh_c)
+				hi_sh : Tdst = std.integer.shift_left(hi_w, sh_v)
+				res : Tdst = std.integer.bitwise_or(lo_w, hi_sh)
+				_ : _ = std.block_result(res)
+			}
+			res : Tdst = std.if(fits_limb, single_b, multi_b)
+			_ : _ = std.block_result(res)
+		}
+		out : Tdst = std.if(narrow, narrow_b, wide_b)
+		_ : _ = std.return(out)
+	}
+
+	// Converts between any combination of arbitrary-width integers and machine integers.
+	convert_t : type = (Tdst: deduced type, Tsrc: deduced type, value: Tsrc) -> Tdst
+	_ : type = std.functions.always_inline(convert_t)
+	export convert : convert_t = {
+		dst_asi : std.u1 = is_arbitrarily_sized_integer(Tdst)
+		src_asi : std.u1 = is_arbitrarily_sized_integer(Tsrc)
+		dst_is_b : block = {
+			both_b : block = {
+				dst_narrow : std.u1 = is_narrow(Tdst)
+				src_narrow : std.u1 = is_narrow(Tsrc)
+				dn_b : block = {
+					sn_b : block = {
+						SrcBack : type = backing_type(Tsrc)
+						DstBack : type = backing_type(Tdst)
+						raw_s : SrcBack = std.reinterpret_bits(value)
+						raw_d : DstBack = resize_scalar(raw_s)
+						fixed : DstBack = normalize_narrow(Tdst, raw_d)
+						res : Tdst = std.reinterpret_bits(fixed)
+						_ : _ = std.block_result(res)
+					}
+					sw_b : block = {
+						DstBack : type = backing_type(Tdst)
+						low_b : DstBack = to_integer(value)
+						fixed : DstBack = normalize_narrow(Tdst, low_b)
+						res : Tdst = std.reinterpret_bits(fixed)
+						_ : _ = std.block_result(res)
+					}
+					res : Tdst = std.if(src_narrow, sn_b, sw_b)
+					_ : _ = std.block_result(res)
+				}
+				dw_b : block = {
+					sn_b : block = {
+						SrcBack : type = backing_type(Tsrc)
+						raw_s : SrcBack = std.reinterpret_bits(value)
+						res : Tdst = from_integer(raw_s)
+						_ : _ = std.block_result(res)
+					}
+					sw_b : block = {
+						SrcPtr : type = std.types.pointer(Tsrc)
+						DstPtr : type = std.types.pointer(Tdst)
+						sv : SrcPtr = std.stack.allocate(Tsrc)
+						sd : DstPtr = std.stack.allocate(Tdst)
+						_ : Tsrc = std.pointers.store(sv, value)
+						ps : limb_ptr_t = std.reinterpret_bits(sv)
+						pd : limb_ptr_t = std.reinterpret_bits(sd)
+						d_lc_c : std.pointer_sized = limb_count(Tdst)
+						d_lc : std.pointer_sized = std.comptime_to_runtime_if_needed(d_lc_c)
+						s_lc_c : std.pointer_sized = limb_count(Tsrc)
+						s_lc : std.pointer_sized = std.comptime_to_runtime_if_needed(s_lc_c)
+						d_bw_c_ps : std.pointer_sized = bits(Tdst)
+						d_bw_c : limb_type = ps_to_limb(d_bw_c_ps)
+						d_bw : limb_type = std.comptime_to_runtime_if_needed(d_bw_c)
+						d_sg_c : std.u1 = is_signed(Tdst)
+						d_sg : std.u1 = std.comptime_to_runtime_if_needed(d_sg_c)
+						s_sg_c : std.u1 = is_signed(Tsrc)
+						s_sg : std.u1 = std.comptime_to_runtime_if_needed(s_sg_c)
+						_ : void = limb_convert(pd, d_lc, d_bw, d_sg, ps, s_lc, s_sg)
+						res : Tdst = std.pointers.load(sd)
+						_ : _ = std.block_result(res)
+					}
+					res : Tdst = std.if(src_narrow, sn_b, sw_b)
+					_ : _ = std.block_result(res)
+				}
+				res : Tdst = std.if(dst_narrow, dn_b, dw_b)
+				_ : _ = std.block_result(res)
+			}
+			from_int_b : block = {
+				res : Tdst = from_integer(value)
+				_ : _ = std.block_result(res)
+			}
+			res : Tdst = std.if(src_asi, both_b, from_int_b)
+			_ : _ = std.block_result(res)
+		}
+		dst_not_b : block = {
+			to_int_b : block = {
+				res : Tdst = to_integer(value)
+				_ : _ = std.block_result(res)
+			}
+			plain_b : block = {
+				res : Tdst = resize_scalar(value)
+				_ : _ = std.block_result(res)
+			}
+			res : Tdst = std.if(src_asi, to_int_b, plain_b)
+			_ : _ = std.block_result(res)
+		}
+		out : Tdst = std.if(dst_asi, dst_is_b, dst_not_b)
+		_ : _ = std.return(out)
+	}
+}

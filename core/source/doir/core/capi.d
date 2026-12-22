@@ -1530,7 +1530,13 @@ private int coreRegisterHostFn(DoirContext* raw, const(char)[] name, DoirHostFn 
 	binding.name = cast(fp.string.String) clonedName.get;
 	binding.callback = callback;
 	binding.userdata = userdata;
-	if (!fp.dynarray.pushBack(context.hostBindings, binding) || !doir.core.jit.registerHostFunction(context.jit, name, &hostExternalTrampoline, binding)) {
+	if (!fp.dynarray.pushBack(context.hostBindings, binding)) {
+		fp.string.free(binding.name);
+		cast(void) fp.pointer.allocator(binding, 0);
+		return DoirStatus.DOIR_ERR_OOM;
+	}
+	if (!doir.core.jit.registerHostFunction(context.jit, name, &hostExternalTrampoline, binding)) {
+		cast(void) fp.dynarray.removeLast(context.hostBindings, 1);
 		fp.string.free(binding.name);
 		cast(void) fp.pointer.allocator(binding, 0);
 		return DoirStatus.DOIR_ERR_OOM;
@@ -1842,11 +1848,7 @@ private void pushCachedDiagnostic(ref fp.dynarray.DynamicArray!CachedDiagnostic 
 	if (message.length != 0) entry.message = fp.string.clone(message).get(fp.string.String.init);
 	if (hint.length != 0) entry.hint = fp.string.clone(hint).get(fp.string.String.init);
 	if (filePath.length != 0) entry.file = fp.string.clone(filePath).get(fp.string.String.init);
-	if (!fp.dynarray.pushBack(items, entry)) {
-		fp.string.free(entry.message);
-		fp.string.free(entry.hint);
-		fp.string.free(entry.file);
-	}
+	cast(void) fp.dynarray.pushBack(items, entry);
 }
 
 private void collectFileSyntaxErrors(ref const ecrs.context.Context store, ref const doir.core.evaluation.File file, ref fp.dynarray.DynamicArray!CachedDiagnostic items) {
@@ -1987,14 +1989,14 @@ version(unittest) {
 		assert(doir_register_host_fn(context, "c_scale", &capiHostCallback, &scale) == DoirStatus.DOIR_OK, "registers host fn");
 
 		static immutable string script =
-			"c_add : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64\n"
-			~ "c_scale : (x: std.numbers.u64) -> std.numbers.u64\n"
-			~ "compute : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tsum : std.numbers.u64 = c_add(a, b)\n"
-			~ "\tscaled : std.numbers.u64 = c_scale(sum)\n"
+			"c_add : (a: std.u64, b: std.u64) -> std.u64\n"
+			~ "c_scale : (x: std.u64) -> std.u64\n"
+			~ "compute : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+			~ "\tsum : std.u64 = c_add(a, b)\n"
+			~ "\tscaled : std.u64 = c_scale(sum)\n"
 			~ "\t_ : _ = std.return(scaled)\n}\n"
-			~ "div_fn : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
-			~ "\tq : std.numbers.u64 = std.integer.divide(a, b)\n\t_ : _ = std.return(q)\n}\n"
+			~ "div_fn : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+			~ "\tq : std.u64 = std.integer.divide(a, b)\n\t_ : _ = std.return(q)\n}\n"
 			~ "try_stdout : () -> std.os.result = {\n"
 			~ "\th : std.os.result = std.os.files.standard_output()\n"
 			~ "\t_ : _ = std.return(h)\n}\n";

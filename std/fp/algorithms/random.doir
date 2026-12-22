@@ -1,0 +1,194 @@
+// Opt-in freestanding deterministic pseudo-random generator (`fp.algorithms.random`): SplitMix64 seeding + xoshiro256** + Fisher-Yates shuffle.
+// Matches `libfp`'s `fp.algorithms.random` output sequences bit-for-bit across all platforms.
+
+export fp : namespace = {
+	export algorithms : namespace = {
+		export random : namespace = {
+			// 256-bit xoshiro256** state created by `create_random`.
+			export random_state : type = {
+				s0 : std.u64
+				s1 : std.u64
+				s2 : std.u64
+				s3 : std.u64
+			}
+			export random_state_pointer : type = std.types.pointer(random_state)
+
+			internal f_s0 : std.meta.entity = std.meta.entity_of(random_state.s0)
+			internal f_s1 : std.meta.entity = std.meta.entity_of(random_state.s1)
+			internal f_s2 : std.meta.entity = std.meta.entity_of(random_state.s2)
+			internal f_s3 : std.meta.entity = std.meta.entity_of(random_state.s3)
+			internal u64_ptr : type = std.types.pointer(std.u64)
+			internal ps_ptr : type = std.types.pointer(std.pointer_sized)
+
+			// One SplitMix64 mixing step used to expand a 64-bit seed.
+			internal splitmix_step : (value: std.u64) -> std.u64 = {
+				s30_c : std.u64 = 30
+				s27_c : std.u64 = 27
+				s31_c : std.u64 = 31
+				m1_c : std.u64 = 0xBF58476D1CE4E5B9
+				m2_c : std.u64 = 0x94D049BB133111EB
+				s30 : std.u64 = std.comptime_to_runtime_if_needed(s30_c)
+				s27 : std.u64 = std.comptime_to_runtime_if_needed(s27_c)
+				s31 : std.u64 = std.comptime_to_runtime_if_needed(s31_c)
+				m1 : std.u64 = std.comptime_to_runtime_if_needed(m1_c)
+				m2 : std.u64 = std.comptime_to_runtime_if_needed(m2_c)
+				r1 : std.u64 = std.shift_right(value, s30)
+				x1 : std.u64 = std.bitwise_xor(value, r1)
+				p1 : std.u64 = std.integer.multiply(x1, m1)
+				r2 : std.u64 = std.shift_right(p1, s27)
+				x2 : std.u64 = std.bitwise_xor(p1, r2)
+				p2 : std.u64 = std.integer.multiply(x2, m2)
+				r3 : std.u64 = std.shift_right(p2, s31)
+				out : std.u64 = std.bitwise_xor(p2, r3)
+				_ : _ = std.return(out)
+			}
+
+			// Builds a deterministically seeded `random_state` via SplitMix64.
+			export create_random : (seed: std.u64) -> random_state = {
+				inc_c : std.u64 = 0x9E3779B97F4A7C15
+				inc : std.u64 = std.comptime_to_runtime_if_needed(inc_c)
+				z0 : std.u64 = std.integer.add(seed, inc)
+				w0 : std.u64 = splitmix_step(z0)
+				z1 : std.u64 = std.integer.add(z0, inc)
+				w1 : std.u64 = splitmix_step(z1)
+				z2 : std.u64 = std.integer.add(z1, inc)
+				w2 : std.u64 = splitmix_step(z2)
+				z3 : std.u64 = std.integer.add(z2, inc)
+				w3 : std.u64 = splitmix_step(z3)
+				out : random_state = random_state(w0, w1, w2, w3)
+				_ : _ = std.return(out)
+			}
+
+			// Advances `state` and returns the next 64-bit xoshiro256** output.
+			export next_random : (state: random_state_pointer) -> std.u64 = {
+				c5_c : std.u64 = 5
+				c7_c : std.u64 = 7
+				c9_c : std.u64 = 9
+				c17_c : std.u64 = 17
+				c45_c : std.u64 = 45
+				c5 : std.u64 = std.comptime_to_runtime_if_needed(c5_c)
+				c7 : std.u64 = std.comptime_to_runtime_if_needed(c7_c)
+				c9 : std.u64 = std.comptime_to_runtime_if_needed(c9_c)
+				c17 : std.u64 = std.comptime_to_runtime_if_needed(c17_c)
+				c45 : std.u64 = std.comptime_to_runtime_if_needed(c45_c)
+
+				s0 : std.u64 = std.pointers.load_field(state, f_s0)
+				s1 : std.u64 = std.pointers.load_field(state, f_s1)
+				s2 : std.u64 = std.pointers.load_field(state, f_s2)
+				s3 : std.u64 = std.pointers.load_field(state, f_s3)
+
+				t0 : std.u64 = std.integer.multiply(s1, c5)
+				t1 : std.u64 = std.integer.rotate_left(t0, c7)
+				res : std.u64 = std.integer.multiply(t1, c9)
+				shifted : std.u64 = std.shift_left(s1, c17)
+
+				n2_a : std.u64 = std.bitwise_xor(s2, s0)
+				n3_a : std.u64 = std.bitwise_xor(s3, s1)
+				n1 : std.u64 = std.bitwise_xor(s1, n2_a)
+				n0 : std.u64 = std.bitwise_xor(s0, n3_a)
+				n2 : std.u64 = std.bitwise_xor(n2_a, shifted)
+				n3 : std.u64 = std.integer.rotate_left(n3_a, c45)
+
+				_ : std.u64 = std.pointers.store_field(state, f_s0, n0)
+				_ : std.u64 = std.pointers.store_field(state, f_s1, n1)
+				_ : std.u64 = std.pointers.store_field(state, f_s2, n2)
+				_ : std.u64 = std.pointers.store_field(state, f_s3, n3)
+				_ : _ = std.return(res)
+			}
+
+			// Returns a uniformly distributed integer in `[0, bound)` via unbiased rejection sampling.
+			export random_below : (state: random_state_pointer, bound: std.u64) -> std.u64 = {
+				z_c : std.u64 = 0
+				zero : std.u64 = std.comptime_to_runtime_if_needed(z_c)
+				ok_bound : std.u1 = std.integer.is_greater(bound, zero)
+				ok_b : block = { _ : _ = std.block_result(std.nothing) }
+				bad_b : block = {
+					is_ct : std.u1 = std.is_comptime_evaluation()
+					ct_b : block = {
+						msg : std.null_terminated_string = "fp.algorithms.random.random_below: bound must be non-zero"
+						_ : _ = std.diagnostics.assert(ok_bound, msg)
+						_ : _ = std.block_result(std.nothing)
+					}
+					rt_b : block = {
+						_ : void = std.halt()
+					}
+					_ : void = std.if(is_ct, ct_b, rt_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(ok_bound, ok_b, bad_b)
+
+				// Threshold = (-bound) % bound = (0 - bound) % bound.
+				neg_b : std.u64 = std.integer.subtract(zero, bound)
+				threshold : std.u64 = std.integer.remainder(neg_b, bound)
+				u1_ptr : type = std.types.pointer(std.u1)
+				sample_cell : u64_ptr = std.stack.allocate(std.u64)
+				done_cell : u1_ptr = std.stack.allocate(std.u1)
+				f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+				t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+				_ : std.u1 = std.pointers.store(done_cell, f_rt)
+				cond : block = {
+					done : std.u1 = std.pointers.load(done_cell)
+					keep : std.u1 = std.logical_not(done)
+					_ : _ = std.block_result(keep)
+				}
+				body : block = {
+					v : std.u64 = next_random(state)
+					good : std.u1 = std.integer.is_greater_equal(v, threshold)
+					yes_b : block = {
+						rem : std.u64 = std.integer.remainder(v, bound)
+						_ : std.u64 = std.pointers.store(sample_cell, rem)
+						_ : std.u1 = std.pointers.store(done_cell, t_rt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					no_b : block = { _ : _ = std.block_result(std.nothing) }
+					_ : void = std.if(good, yes_b, no_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				out : std.u64 = std.pointers.load(sample_cell)
+				_ : _ = std.return(out)
+			}
+
+			// Shuffles `count` elements at `data` in place via Fisher-Yates using `state`.
+			export shuffle : (Tptr: deduced type, state: random_state_pointer, data: Tptr, count: std.pointer_sized) -> void = {
+				Element : type = std.types.element_type(Tptr)
+				one_c : std.pointer_sized = 1
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				has_work : std.u1 = std.integer.is_greater(count, one)
+				skip_b : block = { _ : _ = std.block_result(std.nothing) }
+				run_b : block = {
+					i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+					last : std.pointer_sized = std.integer.subtract(count, one)
+					_ : std.pointer_sized = std.pointers.store(i_cell, last)
+					z_c : std.pointer_sized = 0
+					zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+					cond : block = {
+						idx : std.pointer_sized = std.pointers.load(i_cell)
+						more : std.u1 = std.integer.is_greater(idx, zero)
+						_ : _ = std.block_result(more)
+					}
+					body : block = {
+						idx : std.pointer_sized = std.pointers.load(i_cell)
+						bound_ps : std.pointer_sized = std.integer.add(idx, one)
+						bound64 : std.u64 = std.numbers.widen(bound_ps)
+						j64 : std.u64 = random_below(state, bound64)
+						j_ps : std.pointer_sized = std.numbers.truncate(j64)
+						pi : Tptr = std.pointers.element_pointer(data, idx)
+						pj : Tptr = std.pointers.element_pointer(data, j_ps)
+						vi : Element = std.pointers.load(pi)
+						vj : Element = std.pointers.load(pj)
+						_ : Element = std.pointers.store(pi, vj)
+						_ : Element = std.pointers.store(pj, vi)
+						nxt : std.pointer_sized = std.integer.subtract(idx, one)
+						_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(cond, body)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(has_work, run_b, skip_b)
+				_ : _ = std.return(std.nothing)
+			}
+		}
+	}
+}

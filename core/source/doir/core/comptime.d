@@ -351,6 +351,8 @@ private doir.core.host.HookResult executeInJit(
 	scope(exit) if (ownLocalJit) doir.core.jit.free(localJit);
 	session.activeJit = activeJit;
 
+	doir.core.jit.JitComptimeConfig savedComptimeConfig;
+	savedComptimeConfig = activeJit.comptimeConfig;
 	doir.core.jit.JitComptimeConfig config;
 	config.comptimeMode = true;
 	config.deadlineNs = deadlineNs;
@@ -359,6 +361,7 @@ private doir.core.host.HookResult executeInJit(
 	config.statementCallback = &dispatchStatementHook;
 	config.statementContext = &session;
 	doir.core.jit.setComptimeConfig(*activeJit, config);
+	scope(exit) doir.core.jit.setComptimeConfig(*activeJit, savedComptimeConfig);
 
 	ulong[doir.core.lowering.maxArguments] resolvedArgs;
 	foreach (i; 0 .. split.runtimeArgCount) {
@@ -443,6 +446,7 @@ private extern(C) bool dispatchStatementHook(
 ) @trusted {
 	auto session = cast(HookSession*) rawSession;
 	if (session is null || resultBits is null || isPending is null) return false;
+	immutable destFrameAddr = *resultBits;
 	*resultBits = 0;
 	*isPending = false;
 	auto evaluation = session.evaluation;
@@ -479,6 +483,15 @@ private extern(C) bool dispatchStatementHook(
 	doir.core.components.semantics.Comptime folded;
 	final switch (doir.core.folding.foldCallWith(*evaluation, realSite, callTarget, arguments[0 .. argCount], folded)) {
 		case doir.core.folding.Folding.folded:
+			if (destFrameAddr != 0 && folded.kind == doir.core.components.semantics.ComptimeKind.entity
+				&& ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, folded.entity)) {
+				if (!writeComptimeAggregateBytes(*evaluation, session.memory, session.activeJit, resultType, folded.entity, cast(ubyte*) cast(size_t) destFrameAddr, 0)) {
+					*isPending = true;
+					session.hookPending = true;
+					return false;
+				}
+				return true;
+			}
 			if (folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
 				if (session.memory is null || !resolveComptimeArgBits(*evaluation, *session.memory, session.activeJit, folded, *resultBits)) {
 					*isPending = true;
@@ -560,16 +573,27 @@ private ulong encodeComptimeRegisterBits(ref const doir.core.components.semantic
 	return value.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) value.entity : value.bits;
 }
 
-private doir.core.components.semantics.Comptime reconstructOperand(
+private ulong readLittleEndianWord(const(ubyte)* source, size_t byteWidth) @trusted {
+	ulong word = 0;
+	immutable capped = byteWidth > 8 ? 8 : byteWidth;
+	foreach (offset; 0 .. capped)
+		word |= cast(ulong) source[offset] << (offset * 8);
+	return word;
+}
+
+private void writeLittleEndianWord(ubyte* destination, size_t byteWidth, ulong bits) @trusted {
+	immutable capped = byteWidth > 8 ? 8 : byteWidth;
+	foreach (offset; 0 .. capped)
+		destination[offset] = cast(ubyte) ((bits >> (offset * 8)) & 0xFFUL);
+}
+
+private doir.core.components.semantics.Comptime decodeScalarOrPointerBits(
 	ref doir.core.evaluation.Evaluation evaluation,
 	const(doir.core.std.memory.ComptimeMemory)* memory,
-	ecrs.registry.EntityId operand,
+	ecrs.registry.EntityId type,
 	ulong bits,
 ) @trusted {
 	auto store = evaluation.store;
-	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand))
-		return *constant;
-	immutable type = declaredTypeOf(evaluation, operand);
 	if (isCoreAttributeStructType(evaluation, type)) {
 		immutable meta = bits >> 32;
 		if (meta != 0)
@@ -590,6 +614,140 @@ private doir.core.components.semantics.Comptime reconstructOperand(
 	immutable kind = kindOf(evaluation, type);
 	immutable masked = kind == doir.core.components.semantics.ComptimeKind.float_ ? bits : bits & maskOf(evaluation, type);
 	return doir.core.components.semantics.Comptime([type], masked, kind);
+}
+
+// bounded: 16, reconstructing nested comptime aggregates passed from Mizu frame slots to `statementCallback`
+private doir.core.components.semantics.Comptime reconstructAggregateFromBytes(
+	ref doir.core.evaluation.Evaluation evaluation,
+	const(doir.core.std.memory.ComptimeMemory)* memory,
+	ecrs.registry.EntityId site,
+	ecrs.registry.EntityId aggType,
+	const(ubyte)* base,
+	size_t depth,
+) @trusted {
+	if (depth >= 16) return doir.core.components.semantics.Comptime.init;
+	auto store = evaluation.store;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	fp.dynarray.DynamicArray!ulong offsets;
+	scope(exit) {
+		fp.dynarray.free(fields);
+		fp.dynarray.free(offsets);
+	}
+	if (!doir.core.types.fieldsOf(evaluation, aggType, fields))
+		return doir.core.components.semantics.Comptime.init;
+	immutable fieldCount = fp.dynarray.size(fields);
+	if (fieldCount > 0 && (!fp.dynarray.resize(offsets, fieldCount) || !doir.core.types.offsetsOf(evaluation, aggType, fp.dynarray.slice(offsets))))
+		return doir.core.components.semantics.Comptime.init;
+	doir.core.components.semantics.ComptimeAggregate built;
+	bool ownsBuilt = true;
+	scope(exit) if (ownsBuilt) built.finalize();
+	foreach (fieldIndex, fieldEntity; fp.dynarray.slice(fields)) {
+		immutable fieldType = declaredTypeOf(evaluation, fieldEntity);
+		immutable byteOffset = cast(size_t) (offsets[fieldIndex] / 8);
+		doir.core.components.semantics.Comptime fieldValue;
+		if (base !is null && doir.core.types.shapeOf(*store, fieldType) == doir.core.types.Shape.aggregate && !isCoreAttributeStructType(evaluation, fieldType)) {
+			fieldValue = reconstructAggregateFromBytes(evaluation, memory, site, fieldType, base + byteOffset, depth + 1);
+		} else {
+			immutable fieldLayout = doir.core.types.layoutOf(evaluation, fieldType, doir.core.positions.end);
+			immutable fieldBytes = fieldLayout.isNull ? 8 : cast(size_t) ((fieldLayout.get.size + 7) / 8);
+			immutable rawBits = base is null ? 0UL : readLittleEndianWord(base + byteOffset, fieldBytes);
+			fieldValue = decodeScalarOrPointerBits(evaluation, memory, fieldType, rawBits);
+		}
+		if (!fp.dynarray.pushBack(built.items, fieldValue)) {
+			evaluation.refused = true;
+			return doir.core.components.semantics.Comptime.init;
+		}
+	}
+	immutable holder = doir.core.evaluation.createEntity(evaluation, site);
+	if (holder == ecrs.registry.invalidEntity
+		|| !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, holder, doir.core.components.ast.TypeOf([aggType]))
+		|| !ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, holder, doir.core.components.semantics.MadeFor([site]))
+		|| !ecrs.context.setComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, holder, built)) {
+		evaluation.refused = true;
+		return doir.core.components.semantics.Comptime.init;
+	}
+	ownsBuilt = false;
+	if (!doir.core.evaluation.wrote!(doir.core.components.semantics.ComptimeAggregate)(evaluation, holder)) {
+		evaluation.refused = true;
+		return doir.core.components.semantics.Comptime.init;
+	}
+	return doir.core.components.semantics.Comptime([holder], 0, doir.core.components.semantics.ComptimeKind.entity);
+}
+
+// bounded: 16, materializing `ComptimeAggregate` values returned by `statementCallback` into a Mizu frame slot
+private bool writeComptimeAggregateBytes(
+	ref doir.core.evaluation.Evaluation evaluation,
+	doir.core.std.memory.ComptimeMemory* memory,
+	doir.core.jit.Jit* activeJit,
+	ecrs.registry.EntityId aggType,
+	ecrs.registry.EntityId aggHolder,
+	ubyte* destination,
+	size_t depth,
+) @trusted {
+	if (depth >= 16 || destination is null) return false;
+	auto store = evaluation.store;
+	const aggComp = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, aggHolder);
+	if (aggComp is null) return false;
+	fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) itemsCopy;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	fp.dynarray.DynamicArray!ulong offsets;
+	scope(exit) {
+		fp.dynarray.free(itemsCopy);
+		fp.dynarray.free(fields);
+		fp.dynarray.free(offsets);
+	}
+	foreach (item; fp.dynarray.slice(aggComp.items))
+		if (!fp.dynarray.pushBack(itemsCopy, item)) return false;
+	immutable aggLayout = doir.core.types.layoutOf(evaluation, aggType, doir.core.positions.end);
+	if (aggLayout.isNull) return false;
+	immutable aggBytes = cast(size_t) ((aggLayout.get.size + 7) / 8);
+	foreach (index; 0 .. aggBytes) destination[index] = 0;
+	if (!doir.core.types.fieldsOf(evaluation, aggType, fields)) return false;
+	immutable fieldCount = fp.dynarray.size(fields);
+	if (fieldCount > 0 && (!fp.dynarray.resize(offsets, fieldCount) || !doir.core.types.offsetsOf(evaluation, aggType, fp.dynarray.slice(offsets))))
+		return false;
+	immutable itemCount = fp.dynarray.size(itemsCopy);
+	foreach (fieldIndex, fieldEntity; fp.dynarray.slice(fields)) {
+		if (fieldIndex >= itemCount) break;
+		immutable item = itemsCopy[fieldIndex];
+		if (item.kind == doir.core.components.semantics.ComptimeKind.none) continue;
+		immutable fieldType = declaredTypeOf(evaluation, fieldEntity);
+		immutable byteOffset = cast(size_t) (offsets[fieldIndex] / 8);
+		if (item.kind == doir.core.components.semantics.ComptimeKind.entity
+			&& ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, item.entity)) {
+			if (!writeComptimeAggregateBytes(evaluation, memory, activeJit, fieldType, item.entity, destination + byteOffset, depth + 1))
+				return false;
+			continue;
+		}
+		ulong fieldBits = 0;
+		if (item.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
+			if (memory is null || !resolveComptimeArgBits(evaluation, *memory, activeJit, item, fieldBits))
+				return false;
+		} else {
+			fieldBits = encodeComptimeRegisterBits(item);
+		}
+		immutable fieldLayout = doir.core.types.layoutOf(evaluation, fieldType, doir.core.positions.end);
+		immutable fieldBytes = fieldLayout.isNull ? 8 : cast(size_t) ((fieldLayout.get.size + 7) / 8);
+		writeLittleEndianWord(destination + byteOffset, fieldBytes, fieldBits);
+	}
+	return true;
+}
+
+private doir.core.components.semantics.Comptime reconstructOperand(
+	ref doir.core.evaluation.Evaluation evaluation,
+	const(doir.core.std.memory.ComptimeMemory)* memory,
+	ecrs.registry.EntityId operand,
+	ulong bits,
+) @trusted {
+	auto store = evaluation.store;
+	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand))
+		return *constant;
+	immutable type = declaredTypeOf(evaluation, operand);
+	if (doir.core.types.shapeOf(*store, type) == doir.core.types.Shape.aggregate && !isCoreAttributeStructType(evaluation, type)) {
+		immutable built = reconstructAggregateFromBytes(evaluation, memory, operand, type, cast(const(ubyte)*) cast(size_t) bits, 0);
+		if (built.kind != doir.core.components.semantics.ComptimeKind.none) return built;
+	}
+	return decodeScalarOrPointerBits(evaluation, memory, type, bits);
 }
 
 
@@ -624,7 +782,7 @@ private bool splitCallArguments(
 			boundValue = defaultValue.get;
 		}
 		if (i < boundTypes.length) boundTypes[i] = valueTypeOf(evaluation, boundValue, paramType);
-		if (mustSpecializeTopParam(evaluation, paramType)) {
+		if (mustSpecializeTopParam(evaluation, parameter, paramType)) {
 			if (output.specCount >= output.specKeys.length) return false;
 			output.specKeys[output.specCount++] = doir.core.lowering.KeyEntry([parameter], boundValue);
 		} else {
@@ -668,12 +826,12 @@ private bool bindDeducedParams(
 	return true;
 }
 
-private bool mustSpecializeTopParam(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId paramType) {
+private bool mustSpecializeTopParam(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parameter, ecrs.registry.EntityId paramType) {
 	if (paramType == ecrs.registry.invalidEntity) return false;
 	if (doir.core.types.shapeOf(*evaluation.store, paramType) == doir.core.types.Shape.function_) return true;
 	if (paramType != doir.core.resolution.builtinNamed(evaluation, "type") && isEntityType(evaluation, paramType))
 		return false;
-	return (doir.core.types.flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
+	return doir.core.types.isComptimeParameter(evaluation, parameter, paramType);
 }
 
 private ReturnKind returnKindOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId routine) {
@@ -772,7 +930,7 @@ private bool isCoreAttributeStructType(ref doir.core.evaluation.Evaluation evalu
 	if (type == ecrs.registry.invalidEntity) return false;
 	const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(*evaluation.store, type);
 	return attrId !is null && attrId.value >= doir.core.components.types.CoreAttributeId.location
-		&& attrId.value <= doir.core.components.types.CoreAttributeId.unwindLsda;
+		&& attrId.value <= doir.core.components.types.CoreAttributeId.mangler;
 }
 
 private bool isEntityType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
@@ -1244,4 +1402,95 @@ version(unittest) {
 	const gotTotal = doir.core.folding.valueOf(evaluation, decls[$ - 1]);
 	assert(!gotTotal.isNull, "check() folded");
 	assert(gotTotal.get.bits == 74, "field_of (32) + sum_pair via field_of & stack load_field (10 + 32) == 74");
+}
+
+@system unittest { // Mizu statementHook marshals multi-field (>8B) user aggregates across compiler.attributes.set/get and folding field_of
+	enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
+		~ "compiler : namespace = {\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\textended_float_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
+		~ "\tentity : type = comptime_base_type(%64, %64)\n\tpointer : (T: type) -> type\n"
+		~ "\tnever_comptime : (T: type) -> type\n\talways_comptime : (T: type) -> type\n\tnever_inline : (T: type) -> type\n"
+		~ "\tentity_of : (T: deduced type, binding: T) -> entity\n\tfield_of : (Tagg: deduced type, agg: Tagg, field: entity) -> _\n"
+		~ "\tattributes : namespace = {\n"
+		~ "\t\tid_of_type : (ty: entity) -> pointer_sized\n"
+		~ "\t\tset : (Tval: deduced type, target: entity, id: pointer_sized, value: Tval) -> Tval\n"
+		~ "\t\tget : (target: entity, id: pointer_sized) -> _\n"
+		~ "\t}\n}\n";
+	enum testStd = "std : namespace = {\n"
+		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu64 : alias = machine.u64\n\tpointer_sized : alias = machine.pointer_sized\n"
+		~ "\treturn : (T: deduced type, v: T) -> T\n\tblock_result : (T: deduced type, v: T) -> T\n"
+		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
+		~ "\tpointers : namespace = {\n\t\tload : (Tptr: deduced type, Tvalue: deduced type, p: Tptr) -> Tvalue\n"
+		~ "\t\tstore : (Tptr: deduced type, Tvalue: deduced type, p: Tptr, v: Tvalue) -> Tvalue\n"
+		~ "\t\tload_field : (Tptr: deduced type, p: Tptr, field: compiler.entity) -> _\n"
+		~ "\t\tstore_field : (Tptr: deduced type, Tvalue: deduced type, p: Tptr, field: compiler.entity, v: Tvalue) -> Tvalue\n\t}\n"
+		~ "\tinteger : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
+
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable source = "triple_t : type = {\n\ta : std.u64\n\tb : std.u64\n\tc : std.u64\n}\n"
+		~ "u64_ptr : type = compiler.pointer(std.u64)\n"
+		~ "target_sym : type = {}\n"
+		~ "attach_t : type = (tgt: compiler.entity, base: std.u64) -> std.u64\n"
+		~ "_ : type = compiler.always_comptime(attach_t)\n"
+		~ "attach : attach_t = {\n"
+		~ "\tslot : u64_ptr = std.stack.allocate(std.u64)\n"
+		~ "\t_ : std.u64 = std.pointers.store(slot, base)\n"
+		~ "\ta_v : std.u64 = std.pointers.load(slot)\n"
+		~ "\tten : std.u64 = 10\n"
+		~ "\tb_v : std.u64 = std.integer.add(a_v, ten)\n"
+		~ "\tc_v : std.u64 = std.integer.add(b_v, ten)\n"
+		~ "\trec : triple_t = triple_t(a_v, b_v, c_v)\n"
+		~ "\tty_e : compiler.entity = compiler.entity_of(triple_t)\n"
+		~ "\taid : compiler.pointer_sized = compiler.attributes.id_of_type(ty_e)\n"
+		~ "\t_ : triple_t = compiler.attributes.set(tgt, aid, rec)\n"
+		~ "\tgot : triple_t = compiler.attributes.get(tgt, aid)\n"
+		~ "\tfc : compiler.entity = compiler.entity_of(triple_t.c)\n"
+		~ "\trc : std.u64 = compiler.field_of(got, fc)\n"
+		~ "\t_ : _ = std.return(rc)\n"
+		~ "}\n"
+		~ "tgt_e : compiler.entity = compiler.entity_of(target_sym)\n"
+		~ "seed : std.u64 = 7\n"
+		~ "from_mizu : std.u64 = attach(tgt_e, seed)\n"
+		~ "ty_e2 : compiler.entity = compiler.entity_of(triple_t)\n"
+		~ "aid2 : compiler.pointer_sized = compiler.attributes.id_of_type(ty_e2)\n"
+		~ "folded_got : triple_t = compiler.attributes.get(tgt_e, aid2)\n"
+		~ "fa2 : compiler.entity = compiler.entity_of(triple_t.a)\n"
+		~ "fb2 : compiler.entity = compiler.entity_of(triple_t.b)\n"
+		~ "fc2 : compiler.entity = compiler.entity_of(triple_t.c)\n"
+		~ "out_a : std.u64 = compiler.field_of(folded_got, fa2)\n"
+		~ "out_b : std.u64 = compiler.field_of(folded_got, fb2)\n"
+		~ "out_c : std.u64 = compiler.field_of(folded_got, fc2)\n";
+
+	immutable program = doir.core.parse.parse(store, strings, positions, source).get.root;
+	immutable stdRoot = doir.core.parse.parse(store, strings, positions, testStd).get.root;
+	immutable machineRoot = doir.core.parse.parse(store, strings, positions, doir.core.machine.source).get.root;
+	immutable builtinRoot = doir.core.parse.parse(store, strings, positions, testBuiltin).get.root;
+	assert(doir.core.evaluation.addLevel(evaluation, program), "adds program");
+	assert(doir.core.evaluation.addLevel(evaluation, stdRoot), "adds std");
+	assert(doir.core.evaluation.addLevel(evaluation, machineRoot), "adds machine");
+	assert(doir.core.evaluation.addLevel(evaluation, builtinRoot), "adds builtin");
+
+	ComptimeRunner runner;
+	scope(exit) free(runner);
+	runner.host = ComptimeHost.mizu;
+	installComptimeHook(evaluation, runner);
+
+	foreach_reverse (level; fp.dynarray.slice(evaluation.levels))
+		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(evaluation, level), "evaluates cleanly");
+	assert(fp.dynarray.size(evaluation.diagnostics) == 0, "zero diagnostics");
+
+	const decls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, program).related);
+	assert(doir.core.folding.valueOf(evaluation, decls[$ - 10]).get.bits == 27, "Mizu get+field_of returns c == 27");
+	assert(doir.core.folding.valueOf(evaluation, decls[$ - 3]).get.bits == 7, "folded field_of returns a == 7");
+	assert(doir.core.folding.valueOf(evaluation, decls[$ - 2]).get.bits == 17, "folded field_of returns b == 17");
+	assert(doir.core.folding.valueOf(evaluation, decls[$ - 1]).get.bits == 27, "folded field_of returns c == 27");
 }

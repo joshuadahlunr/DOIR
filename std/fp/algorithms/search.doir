@@ -1,0 +1,170 @@
+// Opt-in freestanding search algorithms (`fp.algorithms.search`): `linear_find`, `lower_bound`, `upper_bound`, and `binary_search`.
+// Uses `std.fat_pointers.not_found` as the absent-index sentinel.
+
+export fp : namespace = {
+	export algorithms : namespace = {
+		export search : namespace = {
+			internal ps_ptr : type = std.types.pointer(std.pointer_sized)
+
+			// Scans `data[0..count]` for the first element comparing equal to `needle`, or returns `std.fat_pointers.not_found`.
+			export linear_find : (Tptr: deduced type, Tcmp: deduced type, data: Tptr, count: std.pointer_sized, needle: Tptr, cmp: Tcmp) -> std.pointer_sized = {
+				z_c : std.pointer_sized = 0
+				one_c : std.pointer_sized = 1
+				z32_c : std.i32 = 0
+				zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				z32 : std.i32 = std.comptime_to_runtime_if_needed(z32_c)
+				nf : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.not_found)
+
+				i_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				res_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(i_cell, zero)
+				_ : std.pointer_sized = std.pointers.store(res_cell, nf)
+
+				cond : block = {
+					cur : std.pointer_sized = std.pointers.load(res_cell)
+					not_yet : std.u1 = std.integer.is_equal(cur, nf)
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					in_b : std.u1 = std.integer.is_less(idx, count)
+					more : std.u1 = std.logical_and(not_yet, in_b)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					idx : std.pointer_sized = std.pointers.load(i_cell)
+					elem : Tptr = std.pointers.element_pointer(data, idx)
+					ord : std.i32 = cmp(elem, needle)
+					hit : std.u1 = std.integer.is_equal(ord, z32)
+					yes_b : block = {
+						_ : std.pointer_sized = std.pointers.store(res_cell, idx)
+						_ : _ = std.block_result(std.nothing)
+					}
+					no_b : block = { _ : _ = std.block_result(std.nothing) }
+					_ : void = std.if(hit, yes_b, no_b)
+					nxt : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_cell, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				out : std.pointer_sized = std.pointers.load(res_cell)
+				_ : _ = std.return(out)
+			}
+
+			// Returns the first index in sorted `data[0..count]` whose element is not less than `needle`.
+			export lower_bound : (Tptr: deduced type, Tcmp: deduced type, data: Tptr, count: std.pointer_sized, needle: Tptr, cmp: Tcmp) -> std.pointer_sized = {
+				z_c : std.pointer_sized = 0
+				one_c : std.pointer_sized = 1
+				two_c : std.pointer_sized = 2
+				z32_c : std.i32 = 0
+				zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				two : std.pointer_sized = std.comptime_to_runtime_if_needed(two_c)
+				z32 : std.i32 = std.comptime_to_runtime_if_needed(z32_c)
+
+				lo_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				hi_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(lo_cell, zero)
+				_ : std.pointer_sized = std.pointers.store(hi_cell, count)
+
+				cond : block = {
+					lo : std.pointer_sized = std.pointers.load(lo_cell)
+					hi : std.pointer_sized = std.pointers.load(hi_cell)
+					more : std.u1 = std.integer.is_less(lo, hi)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					lo : std.pointer_sized = std.pointers.load(lo_cell)
+					hi : std.pointer_sized = std.pointers.load(hi_cell)
+					diff : std.pointer_sized = std.integer.subtract(hi, lo)
+					half : std.pointer_sized = std.integer.divide(diff, two)
+					mid : std.pointer_sized = std.integer.add(lo, half)
+					elem : Tptr = std.pointers.element_pointer(data, mid)
+					ord : std.i32 = cmp(elem, needle)
+					lt : std.u1 = std.integer.is_less(ord, z32)
+					go_right : block = {
+						nlo : std.pointer_sized = std.integer.add(mid, one)
+						_ : std.pointer_sized = std.pointers.store(lo_cell, nlo)
+						_ : _ = std.block_result(std.nothing)
+					}
+					go_left : block = {
+						_ : std.pointer_sized = std.pointers.store(hi_cell, mid)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(lt, go_right, go_left)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				out : std.pointer_sized = std.pointers.load(lo_cell)
+				_ : _ = std.return(out)
+			}
+
+			// Returns the first index in sorted `data[0..count]` whose element is strictly greater than `needle`.
+			export upper_bound : (Tptr: deduced type, Tcmp: deduced type, data: Tptr, count: std.pointer_sized, needle: Tptr, cmp: Tcmp) -> std.pointer_sized = {
+				z_c : std.pointer_sized = 0
+				one_c : std.pointer_sized = 1
+				two_c : std.pointer_sized = 2
+				z32_c : std.i32 = 0
+				zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				two : std.pointer_sized = std.comptime_to_runtime_if_needed(two_c)
+				z32 : std.i32 = std.comptime_to_runtime_if_needed(z32_c)
+
+				lo_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				hi_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(lo_cell, zero)
+				_ : std.pointer_sized = std.pointers.store(hi_cell, count)
+
+				cond : block = {
+					lo : std.pointer_sized = std.pointers.load(lo_cell)
+					hi : std.pointer_sized = std.pointers.load(hi_cell)
+					more : std.u1 = std.integer.is_less(lo, hi)
+					_ : _ = std.block_result(more)
+				}
+				body : block = {
+					lo : std.pointer_sized = std.pointers.load(lo_cell)
+					hi : std.pointer_sized = std.pointers.load(hi_cell)
+					diff : std.pointer_sized = std.integer.subtract(hi, lo)
+					half : std.pointer_sized = std.integer.divide(diff, two)
+					mid : std.pointer_sized = std.integer.add(lo, half)
+					elem : Tptr = std.pointers.element_pointer(data, mid)
+					ord : std.i32 = cmp(elem, needle)
+					le : std.u1 = std.integer.is_less_equal(ord, z32)
+					go_right : block = {
+						nlo : std.pointer_sized = std.integer.add(mid, one)
+						_ : std.pointer_sized = std.pointers.store(lo_cell, nlo)
+						_ : _ = std.block_result(std.nothing)
+					}
+					go_left : block = {
+						_ : std.pointer_sized = std.pointers.store(hi_cell, mid)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(le, go_right, go_left)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				out : std.pointer_sized = std.pointers.load(lo_cell)
+				_ : _ = std.return(out)
+			}
+
+			// Searches sorted `data[0..count]` for `needle`, returning its index or `std.fat_pointers.not_found`.
+			export binary_search : (Tptr: deduced type, Tcmp: deduced type, data: Tptr, count: std.pointer_sized, needle: Tptr, cmp: Tcmp) -> std.pointer_sized = {
+				z32_c : std.i32 = 0
+				z32 : std.i32 = std.comptime_to_runtime_if_needed(z32_c)
+				nf : std.pointer_sized = std.comptime_to_runtime_if_needed(std.fat_pointers.not_found)
+				pos : std.pointer_sized = lower_bound(data, count, needle, cmp)
+				in_b : std.u1 = std.integer.is_less(pos, count)
+				check_b : block = {
+					elem : Tptr = std.pointers.element_pointer(data, pos)
+					ord : std.i32 = cmp(elem, needle)
+					eq : std.u1 = std.integer.is_equal(ord, z32)
+					hit_b : block = { _ : _ = std.block_result(pos) }
+					miss_b : block = { _ : _ = std.block_result(nf) }
+					found : std.pointer_sized = std.if(eq, hit_b, miss_b)
+					_ : _ = std.block_result(found)
+				}
+				miss_o : block = { _ : _ = std.block_result(nf) }
+				out : std.pointer_sized = std.if(in_b, check_b, miss_o)
+				_ : _ = std.return(out)
+			}
+		}
+	}
+}

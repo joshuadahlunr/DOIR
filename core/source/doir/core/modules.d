@@ -19,6 +19,7 @@ static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.imports;
 static import doir.core.limits;
+static import doir.core.locations;
 static import doir.core.modifiers;
 static import doir.core.modules_codec;
 static import doir.core.positions;
@@ -42,8 +43,8 @@ static import std.typecons;
 /// Binary module container magic header (`"DOIM"`).
 immutable char[4] moduleMagic = "DOIM";
 
-/// Current `.bin.doir` binary format version (v2: `PointerInformation`, 64-bit `Flags`, pinned core components, and `ComptimeKind.vector`).
-enum uint moduleFormatVersion = 2;
+/// Current `.bin.doir` binary format version (v8: adds `LinkerMetadata.aliasTarget` and `LinkerMetadata.isUsed`).
+enum uint moduleFormatVersion = 8;
 
 /// Bit flags stored in `ModuleHeader.flags`.
 enum ModuleFlag : uint {
@@ -187,6 +188,25 @@ void free(ref ModuleHeader header) {
 void free(ref SerializedModule serialized) {
 	fp.dynarray.free(serialized.bytes);
 	serialized = SerializedModule.init;
+}
+
+// wrapper: public entry point registering a frontend ECRS component for generic `.bin.doir` staging
+/// Registers an external ECRS component type `T` (POD or implementing `serialize`/`deserialize`/`finalize`) so `.bin.doir` modules stage and splice it automatically without sidecar files.
+/// Registration is thread-safe and idempotent.
+///
+/// Params:
+///   T = Plain-data or custom-serialized ECRS component type to persist in `.bin.doir` files.
+///
+/// Returns: True on success, or false if the fixed-capacity registry is full.
+///
+/// Examples:
+/// ---
+/// static struct SampleTag { uint magic = 7; }
+/// assert(registerPersistentComponent!SampleTag());
+/// assert(registerPersistentComponent!SampleTag());
+/// ---
+bool registerPersistentComponent(T)() {
+	return doir.core.modules_codec.registerPersistentComponent!T();
 }
 
 
@@ -338,10 +358,7 @@ private bool readHeaderDeps(ref const(ubyte)[] cursor, ref ModuleHeader header) 
 			if (cloned.isNull) return false;
 			dep.path = cast(fp.string.String) cloned.get;
 		}
-		if (!fp.dynarray.pushBack(header.pasted, dep)) {
-			fp.string.free(dep.path);
-			return false;
-		}
+		if (!fp.dynarray.pushBack(header.pasted, dep)) return false;
 	}
 	immutable depCount = doir.core.modules_codec.readPod!uint(cursor);
 	if (depCount.isNull) return false;
@@ -357,10 +374,7 @@ private bool readHeaderDeps(ref const(ubyte)[] cursor, ref ModuleHeader header) 
 			if (cloned.isNull) return false;
 			dep.relPath = cast(fp.string.String) cloned.get;
 		}
-		if (!fp.dynarray.pushBack(header.dependencies, dep)) {
-			fp.string.free(dep.relPath);
-			return false;
-		}
+		if (!fp.dynarray.pushBack(header.dependencies, dep)) return false;
 	}
 	return true;
 }
@@ -413,6 +427,13 @@ private struct ByEntityIndex {
 	bool equal(ref const Key first, ref const Key second) const { return first == second; }
 }
 
+private struct FileLineIndex {
+	ecrs.registry.EntityId root = ecrs.registry.invalidEntity;
+	doir.core.strings.StringId pathId = doir.core.strings.unnamed;
+	fp.dynarray.DynamicArray!uint lineStarts;
+	size_t textLength = 0;
+}
+
 private struct WriterState {
 	doir.core.evaluation.Evaluation* evaluation = null;
 	ecrs.registry.EntityId primaryRoot = ecrs.registry.invalidEntity;
@@ -423,6 +444,7 @@ private struct WriterState {
 	fp.dynarray.DynamicArray!LazyFuncEntry lazyFuncs;
 	fp.dynarray.DynamicArray!PendingSlot slots;
 	fp.hashtable.HashTable!EntityIndexEntry privateSlotIndex;
+	fp.dynarray.DynamicArray!FileLineIndex lineIndices;
 	bool includeAll = false;
 	bool eagerBodies = false;
 }
@@ -439,6 +461,9 @@ private void freeWriterState(ref WriterState state) {
 	}
 	fp.dynarray.free(state.slots);
 	fp.hashtable.free(state.privateSlotIndex);
+	foreach (ref entry; fp.dynarray.slice(state.lineIndices))
+		fp.dynarray.free(entry.lineStarts);
+	fp.dynarray.free(state.lineIndices);
 }
 
 /// Serializes an evaluated and frozen module rooted at `root` (and optional `options.extraRoots`) into the two-tier `.bin.doir` binary format (`DOIM`).
@@ -574,6 +599,7 @@ private bool blockHasExport(ref const doir.core.evaluation.Evaluation evaluation
 		if (ecrs.context.hasComponent!(doir.core.components.semantics.ImportedView)(*evaluation.store, entry)
 			|| ecrs.context.hasComponent!(doir.core.components.semantics.ImportProxy)(*evaluation.store, entry))
 			continue;
+		if (isModuleBindingCall(evaluation, entry)) return true;
 		immutable flags = doir.core.types.flagsAt(evaluation, entry, doir.core.positions.end);
 		if ((flags & doir.core.components.ast.Flags.Export) != 0) return true;
 		if ((flags & doir.core.components.ast.Flags.Namespace) != 0 && blockHasExport(evaluation, entry, depth + 1)) return true;
@@ -587,7 +613,9 @@ private bool hasInheritedExport(ref const WriterState state, ecrs.registry.Entit
 	ecrs.registry.EntityId at = block;
 	foreach (climb; 0 .. doir.core.limits.maxNesting + 2) {
 		if (at == state.primaryRoot) return false;
-		if ((doir.core.types.flagsAt(*state.evaluation, at, doir.core.positions.end) & doir.core.components.ast.Flags.Export) != 0)
+		immutable atFlags = doir.core.types.flagsAt(*state.evaluation, at, doir.core.positions.end);
+		if ((atFlags & doir.core.components.ast.Flags.Internal) != 0) return false;
+		if ((atFlags & doir.core.components.ast.Flags.Export) != 0)
 			return true;
 		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
 		if (parent is null) return false;
@@ -609,6 +637,19 @@ private bool enqueueTier1(ref WriterState state, ecrs.registry.EntityId entity) 
 	immutable nextIndex = cast(uint) fp.dynarray.size(state.tier1Entities);
 	return fp.dynarray.pushBack(state.tier1Entities, entity)
 		&& fp.hashtable.insert(ByEntityIndex(), state.tier1Index, EntityIndexEntry(entity, nextIndex)) !is null;
+}
+
+private bool isModuleBindingCall(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (evaluation.strings is null) return false;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*evaluation.store, entity);
+	if (call is null) return false;
+	const text = doir.core.strings.text(*evaluation.strings, call.name);
+	return text == "compiler.levels.bind_pass"
+		|| text == "compiler.levels.bind_query"
+		|| text == "compiler.levels.bind_frontend"
+		|| text == "compiler.levels.bind_peg_frontend"
+		|| text == "compiler.levels.bind_frontend_extension"
+		|| text == "compiler.levels.bind_frontend_formatter";
 }
 
 private bool isTowerCall(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
@@ -636,13 +677,14 @@ private bool collectFilteredBlockChildren(ref const WriterState state, ecrs.regi
 		}
 		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, entry);
 		if (named is null) {
-			if (state.includeAll && isTowerCall(*state.evaluation, entry))
+			if ((state.includeAll && isTowerCall(*state.evaluation, entry)) || isModuleBindingCall(*state.evaluation, entry))
 				if (!fp.dynarray.pushBack(outChildren, entry)) return false;
 			continue;
 		}
 		immutable flags = doir.core.types.flagsAt(*state.evaluation, entry, doir.core.positions.end);
 		immutable isSpace = (flags & doir.core.components.ast.Flags.Namespace) != 0;
-		immutable exported = state.includeAll || inherited || (flags & doir.core.components.ast.Flags.Export) != 0;
+		immutable isInternal = (flags & doir.core.components.ast.Flags.Internal) != 0;
+		immutable exported = state.includeAll || (flags & doir.core.components.ast.Flags.Export) != 0 || (inherited && !isInternal);
 		if (exported || (isSpace && blockHasExport(*state.evaluation, entry, 0)))
 			if (!fp.dynarray.pushBack(outChildren, entry)) return false;
 	}
@@ -728,6 +770,10 @@ private bool enqueueTier1References(ref WriterState state, ecrs.registry.EntityI
 		if (!enqueueTier1(state, ptr.pointee)) return false;
 	if (const personality = ecrs.context.findComponent!(doir.core.components.types.ExceptionPersonality)(*store, entity))
 		if (!enqueueTier1(state, personality.personalityFunction)) return false;
+	if (const abiOv = ecrs.context.findComponent!(doir.core.components.types.AbiOverride)(*store, entity))
+		if (!enqueueTier1(state, abiOv.abiNamespace)) return false;
+	if (const manglerOv = ecrs.context.findComponent!(doir.core.components.types.ManglerOverride)(*store, entity))
+		if (!enqueueTier1(state, manglerOv.mangler)) return false;
 	if (const imp = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*store, entity))
 		if (!enqueueTier1(state, imp.library)) return false;
 	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*store, entity)) {
@@ -774,19 +820,37 @@ private bool stageTier1Entities(ref WriterState state, ref ecrs.context.Context 
 			if (!doir.core.modules_codec.copyBlockComponent(*store, map, entity, staged, fp.dynarray.slice(filtered), doir.core.modules_codec.BlockCopyMode.filteredChildren))
 				return false;
 		}
-		// Keep `ImportedFrom.site` and `StaticSlot.site` / `Library.site` inside Tier 1 (falling back to primaryRoot if site was unexported).
-		sanitizeTier1Sites(staging, staged, stagedRoot, localStagedSet);
+		// Keep `ImportedFrom.site`, `StaticSlot.site`, `Library.site`, and `MadeFor.declaration` inside Tier 1 (falling back to the nearest staged enclosing scope, or primaryRoot).
+		sanitizeTier1Sites(*store, map, staging, staged, stagedRoot, localStagedSet);
 	}
 	return true;
 }
 
-private void sanitizeTier1Sites(ref ecrs.context.Context staging, ecrs.registry.EntityId staged, ecrs.registry.EntityId stagedRoot, ref const fp.hashtable.HashTable!(ecrs.registry.EntityId) localStagedSet) {
+private ecrs.registry.EntityId fallbackStagedSite(ref const ecrs.context.Context hostStore, ref const doir.core.modules_codec.StagingMap map, ref const fp.hashtable.HashTable!(ecrs.registry.EntityId) localStagedSet, ecrs.registry.EntityId stagedSite, ecrs.registry.EntityId stagedRoot) {
+	if (fp.hashtable.contains(fp.hashtable.Set!(ecrs.registry.EntityId)(), localStagedSet, stagedSite))
+		return stagedSite;
+	ecrs.registry.EntityId cursor = doir.core.modules_codec.hostForStaged(map, stagedSite);
+	foreach (_; 0 .. doir.core.limits.maxChain) {
+		if (cursor == ecrs.registry.invalidEntity) break;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(hostStore, cursor);
+		if (parent is null) break;
+		cursor = parent.parent;
+		immutable mapped = doir.core.modules_codec.findStaged(map, cursor);
+		if (mapped != ecrs.registry.invalidEntity && fp.hashtable.contains(fp.hashtable.Set!(ecrs.registry.EntityId)(), localStagedSet, mapped))
+			return mapped;
+	}
+	return stagedRoot;
+}
+
+private void sanitizeTier1Sites(ref const ecrs.context.Context hostStore, ref const doir.core.modules_codec.StagingMap map, ref ecrs.context.Context staging, ecrs.registry.EntityId staged, ecrs.registry.EntityId stagedRoot, ref const fp.hashtable.HashTable!(ecrs.registry.EntityId) localStagedSet) {
 	if (auto imp = ecrs.context.findForWriting!(doir.core.components.types.ImportedFrom)(staging, staged))
-		if (!fp.hashtable.contains(fp.hashtable.Set!(ecrs.registry.EntityId)(), localStagedSet, imp.site)) imp.site = stagedRoot;
+		imp.site = fallbackStagedSite(hostStore, map, localStagedSet, imp.site, stagedRoot);
 	if (auto lib = ecrs.context.findForWriting!(doir.core.components.types.Library)(staging, staged))
-		if (!fp.hashtable.contains(fp.hashtable.Set!(ecrs.registry.EntityId)(), localStagedSet, lib.site)) lib.site = stagedRoot;
+		lib.site = fallbackStagedSite(hostStore, map, localStagedSet, lib.site, stagedRoot);
 	if (auto slot = ecrs.context.findForWriting!(doir.core.components.types.StaticSlot)(staging, staged))
-		if (!fp.hashtable.contains(fp.hashtable.Set!(ecrs.registry.EntityId)(), localStagedSet, slot.site)) slot.site = stagedRoot;
+		slot.site = fallbackStagedSite(hostStore, map, localStagedSet, slot.site, stagedRoot);
+	if (auto made = ecrs.context.findForWriting!(doir.core.components.semantics.MadeFor)(staging, staged))
+		made.declaration = fallbackStagedSite(hostStore, map, localStagedSet, made.declaration, stagedRoot);
 }
 
 private bool encodeTier1Section(ref WriterState state, ref fp.dynarray.DynamicArray!ubyte outBytes, ref ulong outInterfaceHash) {
@@ -855,7 +919,85 @@ private bool encodeLazyFuncTable(const(LazyFuncEntry)[] entries, ref fp.dynarray
 	return true;
 }
 
-private bool encodeTier1Spans(ref const WriterState state, ref fp.dynarray.DynamicArray!ubyte outBytes) {
+private struct LineColumnResult {
+	size_t line = 1;
+	size_t column = 1;
+}
+
+private const(FileLineIndex)* findOrBuildLineIndex(ref WriterState state, ecrs.registry.EntityId fileRoot) {
+	foreach (ref existing; fp.dynarray.slice(state.lineIndices))
+		if (existing.root == fileRoot) return &existing;
+	const file = doir.core.evaluation.fileOf(*state.evaluation, fileRoot);
+	if (file is null || state.evaluation.strings is null) return null;
+	immutable pathId = doir.core.strings.intern(*state.evaluation.strings, fp.string.slice(file.path));
+	if (pathId == doir.core.strings.refused) return null;
+	FileLineIndex built;
+	built.root = fileRoot;
+	built.pathId = pathId;
+	const text = fp.string.slice(file.text);
+	built.textLength = text.length;
+	if (!fp.dynarray.pushBack(built.lineStarts, 0U)) return null;
+	foreach (offset, character; text) {
+		if (character == '\n' && offset + 1 <= uint.max) {
+			if (!fp.dynarray.pushBack(built.lineStarts, cast(uint) (offset + 1))) {
+				fp.dynarray.free(built.lineStarts);
+				return null;
+			}
+		}
+	}
+	if (!fp.dynarray.pushBack(state.lineIndices, built)) return null;
+	return &fp.dynarray.slice(state.lineIndices)[$ - 1];
+}
+
+private LineColumnResult lineColumnOf(ref const FileLineIndex lineIndex, size_t offset) {
+	const starts = fp.dynarray.slice(lineIndex.lineStarts);
+	if (starts.length == 0) return LineColumnResult(1, 1);
+	immutable clamped = offset <= lineIndex.textLength ? offset : lineIndex.textLength;
+	size_t lower = 0;
+	size_t upper = starts.length;
+	while (lower + 1 < upper) {
+		immutable middle = lower + (upper - lower) / 2;
+		if (starts[middle] <= clamped) lower = middle;
+		else upper = middle;
+	}
+	return LineColumnResult(lower + 1, clamped - starts[lower] + 1);
+}
+
+private std.typecons.Nullable!(doir.core.components.types.SourceLocationValue) resolveEntityLocation(ref WriterState state, ecrs.registry.EntityId entity) {
+	auto store = state.evaluation.store;
+	if (const stored = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*store, entity))
+		return typeof(return)(*stored);
+	if (const annotated = ecrs.context.findComponent!(doir.core.components.source.SourceAnnotation)(*store, entity)) {
+		if (state.evaluation.strings is null) return typeof(return).init;
+		immutable fileId = doir.core.strings.intern(*state.evaluation.strings, annotated.location.file);
+		if (fileId == doir.core.strings.refused) return typeof(return).init;
+		return typeof(return)(doir.core.components.types.SourceLocationValue(fileId, 0, 0, annotated.location.start.line, annotated.location.start.column, annotated.location.end.line, annotated.location.end.column));
+	}
+	const range = doir.core.locations.rootRange(*store, entity);
+	if (range.isNull) return typeof(return).init;
+	const lineIndex = findOrBuildLineIndex(state, range.get.root);
+	if (lineIndex is null) return typeof(return).init;
+	LineColumnResult startPair;
+	LineColumnResult endPair;
+	if (range.get.end <= lineIndex.textLength) {
+		startPair = lineColumnOf(*lineIndex, range.get.start);
+		endPair = lineColumnOf(*lineIndex, range.get.end);
+	}
+	return typeof(return)(doir.core.components.types.SourceLocationValue(lineIndex.pathId, range.get.start, range.get.end, startPair.line, startPair.column, endPair.line, endPair.column));
+}
+
+private bool writeLocationRecord(ref fp.dynarray.DynamicArray!ubyte outBytes, ref doir.core.modules_codec.LocalTables tables, ref const doir.core.components.types.SourceLocationValue location) {
+	immutable mappedFile = doir.core.modules_codec.mapString(tables, location.file).value;
+	return doir.core.modules_codec.writePod!uint(outBytes, mappedFile)
+		&& doir.core.modules_codec.writePod!uint(outBytes, cast(uint) location.startByte)
+		&& doir.core.modules_codec.writePod!uint(outBytes, cast(uint) location.endByte)
+		&& doir.core.modules_codec.writePod!uint(outBytes, cast(uint) location.startLine)
+		&& doir.core.modules_codec.writePod!uint(outBytes, cast(uint) location.startColumn)
+		&& doir.core.modules_codec.writePod!uint(outBytes, cast(uint) location.endLine)
+		&& doir.core.modules_codec.writePod!uint(outBytes, cast(uint) location.endColumn);
+}
+
+private bool encodeTier1Spans(ref WriterState state, ref fp.dynarray.DynamicArray!ubyte outBytes) {
 	auto store = state.evaluation.store;
 	auto entities = fp.dynarray.slice(state.tier1Entities);
 	doir.core.modules_codec.LocalTables posTables;
@@ -869,7 +1011,10 @@ private bool encodeTier1Spans(ref const WriterState state, ref fp.dynarray.Dynam
 	foreach (entity; entities) {
 		const span = ecrs.context.findComponent!(doir.core.components.source.SourceSpan)(*store, entity);
 		const pos = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, entity);
-		immutable ubyte mask = (span !is null ? 1 : 0) | (pos !is null ? 2 : 0);
+		const resolvedLocation = ecrs.context.hasComponent!(doir.core.components.types.SourceLocationValue)(*store, entity)
+			? std.typecons.Nullable!(doir.core.components.types.SourceLocationValue).init
+			: resolveEntityLocation(state, entity);
+		immutable ubyte mask = (span !is null ? 1 : 0) | (pos !is null ? 2 : 0) | (!resolvedLocation.isNull ? 4 : 0);
 		if (!doir.core.modules_codec.writePod!ubyte(spanRecords, mask)) return false;
 		if (span !is null)
 			if (!doir.core.modules_codec.writePod!uint(spanRecords, span.offset)
@@ -878,6 +1023,11 @@ private bool encodeTier1Spans(ref const WriterState state, ref fp.dynarray.Dynam
 		if (pos !is null)
 			if (!doir.core.modules_codec.writePod!uint(spanRecords, doir.core.modules_codec.mapPosition(posTables, pos.at).value))
 				return false;
+		if (!resolvedLocation.isNull) {
+			const location = resolvedLocation.get;
+			if (!writeLocationRecord(spanRecords, posTables, location))
+				return false;
+		}
 	}
 	if (posTables.failed) return false;
 	return doir.core.modules_codec.encodeTables(posTables, outBytes) && fp.dynarray.concatenate(outBytes, fp.dynarray.slice(spanRecords));
@@ -991,6 +1141,15 @@ private bool encodeOneTier2Slot(
 				return false;
 			if (isPrivateNsContainer && !doir.core.modules_codec.copyBlockComponent(*store, map, entity, staged, null, doir.core.modules_codec.BlockCopyMode.filteredChildren))
 				return false;
+			if (!ecrs.context.hasComponent!(doir.core.components.types.SourceLocationValue)(staging, staged)) {
+				const resolvedLocation = resolveEntityLocation(state, entity);
+				if (!resolvedLocation.isNull) {
+					doir.core.components.types.SourceLocationValue location = resolvedLocation.get;
+					location.file = doir.core.modules_codec.mapString(tables, location.file);
+					if (tables.failed || !ecrs.context.setComponent!(doir.core.components.types.SourceLocationValue)(staging, staged, location))
+						return false;
+				}
+			}
 		}
 	}
 
@@ -1412,17 +1571,38 @@ private bool readLazyFuncTable(ref const(ubyte)[] cursor, ref fp.dynarray.Dynami
 	return true;
 }
 
+private bool readAndAttachLocationRecord(ref doir.core.evaluation.Evaluation evaluation, ref const(ubyte)[] cursor, const(doir.core.strings.StringId)[] stringSlice, ecrs.registry.EntityId target) {
+	immutable rawFile = doir.core.modules_codec.readPod!uint(cursor);
+	immutable startByte = doir.core.modules_codec.readPod!uint(cursor);
+	immutable endByte = doir.core.modules_codec.readPod!uint(cursor);
+	immutable startLine = doir.core.modules_codec.readPod!uint(cursor);
+	immutable startCol = doir.core.modules_codec.readPod!uint(cursor);
+	immutable endLine = doir.core.modules_codec.readPod!uint(cursor);
+	immutable endCol = doir.core.modules_codec.readPod!uint(cursor);
+	if (rawFile.isNull || startByte.isNull || endByte.isNull || startLine.isNull || startCol.isNull || endLine.isNull || endCol.isNull)
+		return false;
+	auto mappedFile = doir.core.strings.StringId(rawFile.get);
+	if (mappedFile != doir.core.strings.unnamed && mappedFile != doir.core.strings.refused)
+		mappedFile = mappedFile.value < stringSlice.length ? stringSlice[mappedFile.value] : doir.core.strings.unnamed;
+	return ecrs.context.setComponent!(doir.core.components.types.SourceLocationValue)(
+		*evaluation.store,
+		target,
+		doir.core.components.types.SourceLocationValue(mappedFile, startByte.get, endByte.get, startLine.get, startCol.get, endLine.get, endCol.get),
+	);
+}
+
 private bool decodeAndAttachTier1Spans(ref doir.core.evaluation.Evaluation evaluation, ref const(ubyte)[] cursor, const(ecrs.registry.EntityId)[] entities) {
-	fp.dynarray.DynamicArray!(doir.core.strings.StringId) ignoredStrings;
+	fp.dynarray.DynamicArray!(doir.core.strings.StringId) stringMap;
 	fp.dynarray.DynamicArray!(doir.core.positions.Position) posMap;
 	scope(exit) {
-		fp.dynarray.free(ignoredStrings);
+		fp.dynarray.free(stringMap);
 		fp.dynarray.free(posMap);
 	}
-	if (!doir.core.modules_codec.decodeTables(cursor, *evaluation.strings, *evaluation.positions, ignoredStrings, posMap))
+	if (!doir.core.modules_codec.decodeTables(cursor, *evaluation.strings, *evaluation.positions, stringMap, posMap))
 		return false;
 	immutable count = doir.core.modules_codec.readPod!uint(cursor);
 	if (count.isNull || count.get != entities.length) return false;
+	auto stringSlice = fp.dynarray.slice(stringMap);
 	auto posSlice = fp.dynarray.slice(posMap);
 	foreach (index; 0 .. count.get) {
 		immutable mask = doir.core.modules_codec.readPod!ubyte(cursor);
@@ -1445,6 +1625,8 @@ private bool decodeAndAttachTier1Spans(ref doir.core.evaluation.Evaluation evalu
 			if (!ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(*evaluation.store, entities[index], doir.core.components.source.LexicalPosition(mapped)))
 				return false;
 		}
+		if ((mask.get & 4) && !readAndAttachLocationRecord(evaluation, cursor, stringSlice, entities[index]))
+			return false;
 	}
 	return true;
 }
@@ -1690,6 +1872,7 @@ private bool spliceOneTier2Slot(ref doir.core.evaluation.Evaluation evaluation, 
 // --- tests -------------------------------------------------------------------
 
 version(unittest) {
+	static import doir.core.attributes;
 	static import doir.core.folding;
 	static import doir.core.parse;
 	static import doir.core.semantics;
@@ -1705,14 +1888,12 @@ version(unittest) {
 		~ "\tword_bits : u64_base = 64\n"
 		~ "}\n"
 		~ "std : namespace = {\n"
-		~ "\tc_string : alias = c_str_base\n"
+		~ "\tnull_terminated_string : alias = c_str_base\n"
 		~ "\tbyte_pointer : alias = c_str_base\n"
 		~ "\tu8 : alias = u8_base\n"
+		~ "\tu64 : alias = u64_base\n"
 		~ "\timport : (path: c_str_base) -> u8_base\n"
 		~ "\treturn : (v: u64_base) -> u64_base\n"
-		~ "\tnumbers : namespace = {\n"
-		~ "\t\tu64 : alias = u64_base\n"
-		~ "\t}\n"
 		~ "\tinteger : namespace = {\n"
 		~ "\t\tadd : (a: u64_base, b: u64_base) -> u64_base\n"
 		~ "\t}\n"
@@ -1745,23 +1926,23 @@ version(unittest) {
 
 @system unittest {
 	// Two-tier round-trip: Tier 1 hydrates 0 bodies; calling 1 function hydrates ONLY that function + its private helper, leaving sibling exported functions lazy.
-	const libSource = "priv_add : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tone : std.numbers.u64 = 1\n"
-		~ "\tout : std.numbers.u64 = std.integer.add(x, one)\n"
+	const libSource = "priv_add : (x: std.u64) -> std.u64 = {\n"
+		~ "\tone : std.u64 = 1\n"
+		~ "\tout : std.u64 = std.integer.add(x, one)\n"
 		~ "\t_ : _ = std.return(out)\n"
 		~ "}\n"
-		~ "unused_priv : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "unused_priv : (x: std.u64) -> std.u64 = {\n"
 		~ "\t_ : _ = std.return(x)\n"
 		~ "}\n"
-		~ "export factor : std.numbers.u64 = 7\n"
-		~ "export pair : type = {\n\ta : std.numbers.u64\n\tb : std.numbers.u64\n}\n"
+		~ "export factor : std.u64 = 7\n"
+		~ "export pair : type = {\n\ta : std.u64\n\tb : std.u64\n}\n"
 		~ "export tag_t : type = std.meta.types.distinct_copy(std.u8)\n"
-		~ "export bumped : (v: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tr : std.numbers.u64 = priv_add(v)\n"
+		~ "export bumped : (v: std.u64) -> std.u64 = {\n"
+		~ "\tr : std.u64 = priv_add(v)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n"
-		~ "export untouched : (v: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tr : std.numbers.u64 = unused_priv(v)\n"
+		~ "export untouched : (v: std.u64) -> std.u64 = {\n"
+		~ "\tr : std.u64 = unused_priv(v)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n";
 
@@ -1830,9 +2011,9 @@ version(unittest) {
 
 @system unittest {
 	// Early cutoff (`interfaceHash` stability across private body edits) and target-sensitivity fingerprinting.
-	const versionA = "export f : (x: std.numbers.u64) -> std.numbers.u64 = {\n\t_ : _ = std.return(x)\n}\nexport k : std.numbers.u64 = 5\n";
-	const versionB = "export f : (x: std.numbers.u64) -> std.numbers.u64 = {\n\t// extra comment shifting k's byte offset\n\tone : std.numbers.u64 = 1\n\ts : std.numbers.u64 = std.integer.add(x, one)\n\t_ : _ = std.return(s)\n}\nexport k : std.numbers.u64 = 5\n";
-	const versionC = "export f : (x: std.numbers.u64) -> std.numbers.u64 = {\n\t_ : _ = std.return(x)\n}\nexport k : std.numbers.u64 = 6\n";
+	const versionA = "export f : (x: std.u64) -> std.u64 = {\n\t_ : _ = std.return(x)\n}\nexport k : std.u64 = 5\n";
+	const versionB = "export f : (x: std.u64) -> std.u64 = {\n\t// extra comment shifting k's byte offset\n\tone : std.u64 = 1\n\ts : std.u64 = std.integer.add(x, one)\n\t_ : _ = std.return(s)\n}\nexport k : std.u64 = 5\n";
+	const versionC = "export f : (x: std.u64) -> std.u64 = {\n\t_ : _ = std.return(x)\n}\nexport k : std.u64 = 6\n";
 
 	ulong hashA = 0, hashB = 0, hashC = 0;
 	foreach (round; 0 .. 3) {
@@ -1867,7 +2048,7 @@ version(unittest) {
 		scope(exit) doir.core.positions.free(positions);
 		doir.core.evaluation.Evaluation evaluation;
 		scope(exit) doir.core.evaluation.free(evaluation);
-		immutable modRoot = buildTestModule(store, strings, positions, evaluation, "export bits : std.numbers.u64 = machine.word_bits\n");
+		immutable modRoot = buildTestModule(store, strings, positions, evaluation, "export bits : std.u64 = machine.word_bits\n");
 		evaluation.targetFingerprint = 0x1111_2222_3333_4444UL;
 		targetMod = writeModule(evaluation, modRoot).get;
 		assert(!targetMod.portable, "reading machine.* marks module non-portable");
@@ -1900,25 +2081,25 @@ version(unittest) {
 
 @system unittest {
 	// Mutually recursive private helpers hydrate cleanly in one pass, and `std.import("math.bin.doir")` hydrates on demand during comptime folding.
-	const mutualSource = "helper_a : (v: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tr : std.numbers.u64 = helper_b(v)\n"
+	const mutualSource = "helper_a : (v: std.u64) -> std.u64 = {\n"
+		~ "\tr : std.u64 = helper_b(v)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n"
-		~ "helper_b : (v: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tr : std.numbers.u64 = helper_a(v)\n"
+		~ "helper_b : (v: std.u64) -> std.u64 = {\n"
+		~ "\tr : std.u64 = helper_a(v)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n"
-		~ "priv_bump : (v: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tthree : std.numbers.u64 = 3\n"
-		~ "\ts : std.numbers.u64 = std.integer.add(v, three)\n"
+		~ "priv_bump : (v: std.u64) -> std.u64 = {\n"
+		~ "\tthree : std.u64 = 3\n"
+		~ "\ts : std.u64 = std.integer.add(v, three)\n"
 		~ "\t_ : _ = std.return(s)\n"
 		~ "}\n"
-		~ "export mutual_entry : (v: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tr : std.numbers.u64 = helper_a(v)\n"
+		~ "export mutual_entry : (v: std.u64) -> std.u64 = {\n"
+		~ "\tr : std.u64 = helper_a(v)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n"
-		~ "export add_three : (v: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tr : std.numbers.u64 = priv_bump(v)\n"
+		~ "export add_three : (v: std.u64) -> std.u64 = {\n"
+		~ "\tr : std.u64 = priv_bump(v)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n";
 
@@ -1951,7 +2132,7 @@ version(unittest) {
 		evaluation.readFile = &readMockBinaryModule;
 
 		immutable consumerRoot = doir.core.parse.parse(store, strings, positions,
-			"p : std.c_string = \"math.bin.doir\"\n_ : _ = std.import(p)\nten : std.numbers.u64 = 10\nanswer : std.numbers.u64 = add_three(ten)\n").get.root;
+			"p : std.null_terminated_string = \"math.bin.doir\"\n_ : _ = std.import(p)\nten : std.u64 = 10\nanswer : std.u64 = add_three(ten)\n").get.root;
 		immutable preludeRoot = doir.core.parse.parse(store, strings, positions, testPrelude).get.root;
 		auto preludeItems = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, preludeRoot).related);
 		*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, preludeItems[1]) = doir.core.components.ast.TypeDefinition(8, 8);
@@ -1974,5 +2155,146 @@ version(unittest) {
 		assert(ecrs.context.hasComponent!(doir.core.components.semantics.LazyBody)(store, mutualEntry), "mutual_entry stayed lazy until demanded");
 		assert(doir.core.evaluation.ensureBodyHydrated(evaluation, mutualEntry), "hydrating mutually recursive helpers succeeds");
 		assert(evaluation.hydratedBodiesCount == 5, "mutual_entry + helper_a + helper_b add 3 slots");
+	}
+}
+
+@system unittest { // .bin.doir Tier-1 round-trip preserves AbiOverride, ManglerOverride, and InheritableAttribute (AT-Inherit, ABI-Override, SYM-Mangle)
+	const overrideSource = "export abi_ns : namespace = {}\n"
+		~ "export tag_attr : type = {}\n"
+		~ "export mangler_ns : namespace = {}\n"
+		~ "export custom_ns : namespace = {\n"
+		~ "\texport helper : (value: std.u64) -> std.u64 = {\n"
+		~ "\t\t_ : _ = std.return(value)\n"
+		~ "\t}\n"
+		~ "}\n";
+
+	SerializedModule serialized;
+	scope(exit) free(serialized);
+	{
+		auto store = ecrs.context.create();
+		scope(exit) ecrs.context.free(store);
+		doir.core.strings.Strings strings;
+		scope(exit) doir.core.strings.free(strings);
+		doir.core.positions.Positions positions;
+		scope(exit) doir.core.positions.free(positions);
+		doir.core.evaluation.Evaluation evaluation;
+		scope(exit) doir.core.evaluation.free(evaluation);
+		immutable modRoot = buildTestModule(store, strings, positions, evaluation, overrideSource);
+		immutable abiNs = doir.core.modules_codec.resolvePathFromRoot(evaluation, modRoot, "abi_ns");
+		immutable tagAttr = doir.core.modules_codec.resolvePathFromRoot(evaluation, modRoot, "tag_attr");
+		immutable manglerNs = doir.core.modules_codec.resolvePathFromRoot(evaluation, modRoot, "mangler_ns");
+		immutable customNs = doir.core.modules_codec.resolvePathFromRoot(evaluation, modRoot, "custom_ns");
+		assert(abiNs != ecrs.registry.invalidEntity, "resolves abi_ns");
+		assert(tagAttr != ecrs.registry.invalidEntity, "resolves tag_attr");
+		assert(manglerNs != ecrs.registry.invalidEntity, "resolves mangler_ns");
+		assert(customNs != ecrs.registry.invalidEntity, "resolves custom_ns");
+		*ecrs.context.addComponent!(doir.core.components.types.InheritableAttribute)(store, tagAttr) = doir.core.components.types.InheritableAttribute.init;
+		*ecrs.context.addComponent!(doir.core.components.types.AbiOverride)(store, customNs) = doir.core.components.types.AbiOverride([abiNs]);
+		*ecrs.context.addComponent!(doir.core.components.types.ManglerOverride)(store, customNs) = doir.core.components.types.ManglerOverride([manglerNs], doir.core.components.types.ManglerMode.hook);
+		serialized = cast(SerializedModule) writeModule(evaluation, modRoot).get;
+	}
+
+	{
+		auto store = ecrs.context.create();
+		scope(exit) ecrs.context.free(store);
+		doir.core.strings.Strings strings;
+		scope(exit) doir.core.strings.free(strings);
+		doir.core.positions.Positions positions;
+		scope(exit) doir.core.positions.free(positions);
+		doir.core.evaluation.Evaluation evaluation;
+		scope(exit) doir.core.evaluation.free(evaluation);
+		immutable dummyRoot = buildTestModule(store, strings, positions, evaluation, "x : std.u8 = 1\n");
+		immutable loaded = loadModuleInterface(evaluation, dummyRoot, fp.dynarray.slice(serialized.bytes), "overrides.bin.doir", 0);
+		assert(loaded != ecrs.registry.invalidEntity, "loads overrides.bin.doir");
+		immutable abiNs = doir.core.modules_codec.resolvePathFromRoot(evaluation, loaded, "abi_ns");
+		immutable tagAttr = doir.core.modules_codec.resolvePathFromRoot(evaluation, loaded, "tag_attr");
+		immutable manglerNs = doir.core.modules_codec.resolvePathFromRoot(evaluation, loaded, "mangler_ns");
+		immutable customNs = doir.core.modules_codec.resolvePathFromRoot(evaluation, loaded, "custom_ns");
+		immutable helper = doir.core.modules_codec.resolvePathFromRoot(evaluation, loaded, "custom_ns.helper");
+		assert(ecrs.context.hasComponent!(doir.core.components.types.InheritableAttribute)(store, tagAttr), "round-trips InheritableAttribute");
+		const abiOv = ecrs.context.findComponent!(doir.core.components.types.AbiOverride)(store, customNs);
+		assert(abiOv !is null, "round-trips AbiOverride");
+		assert(abiOv.abiNamespace == abiNs, "AbiOverride entity ref remaps to loaded abi_ns");
+		const manglerOv = ecrs.context.findComponent!(doir.core.components.types.ManglerOverride)(store, customNs);
+		assert(manglerOv !is null, "round-trips ManglerOverride");
+		assert(manglerOv.mode == doir.core.components.types.ManglerMode.hook, "ManglerOverride preserves mode");
+		assert(manglerOv.mangler == manglerNs, "ManglerOverride entity ref remaps to loaded mangler_ns");
+		assert(doir.core.attributes.effectiveAbiOf(store, helper) == abiNs, "loaded nested helper inherits AbiOverride");
+		assert(doir.core.attributes.effectiveManglerOf(store, helper).get.mangler == manglerNs, "loaded nested helper inherits ManglerOverride");
+	}
+}
+
+@system unittest { // generic persistent component staging round-trips both POD and custom-serialized frontend components inside `.bin.doir`
+	static struct CustomPodMeta {
+		uint version_ = 0;
+		ulong fingerprint = 0;
+	}
+	static struct CustomBlobMeta {
+		fp.dynarray.DynamicArray!ubyte bytes;
+		static bool serialize(const ref CustomBlobMeta self, ref fp.dynarray.DynamicArray!ubyte output) @trusted @nogc nothrow {
+			const payload = fp.dynarray.slice(self.bytes);
+			immutable ulong length = payload.length;
+			if (!fp.dynarray.concatenate(output, (cast(const(ubyte)*) &length)[0 .. length.sizeof])) return false;
+			return length == 0 || fp.dynarray.concatenate(output, payload);
+		}
+		static bool deserialize(ref CustomBlobMeta self, ref const(ubyte)[] data) @trusted @nogc nothrow {
+			if (data.length < ulong.sizeof) return false;
+			ulong length = 0;
+			fp.lifecycle.copy((cast(ubyte*) &length)[0 .. ulong.sizeof], data[0 .. ulong.sizeof]);
+			auto rest = data[ulong.sizeof .. $];
+			if (rest.length < length) return false;
+			if (length > 0 && !fp.dynarray.concatenate(self.bytes, rest[0 .. cast(size_t) length])) return false;
+			data = rest[cast(size_t) length .. $];
+			return true;
+		}
+		void finalize() @nogc nothrow {
+			fp.dynarray.free(bytes);
+		}
+	}
+
+	assert(registerPersistentComponent!CustomPodMeta(), "registers POD component");
+	assert(registerPersistentComponent!CustomBlobMeta(), "registers custom-serialized component");
+	assert(registerPersistentComponent!CustomBlobMeta(), "registration is idempotent");
+
+	SerializedModule serialized;
+	scope(exit) free(serialized);
+	{
+		auto store = ecrs.context.create();
+		scope(exit) ecrs.context.free(store);
+		doir.core.strings.Strings strings;
+		scope(exit) doir.core.strings.free(strings);
+		doir.core.positions.Positions positions;
+		scope(exit) doir.core.positions.free(positions);
+		doir.core.evaluation.Evaluation evaluation;
+		scope(exit) doir.core.evaluation.free(evaluation);
+		immutable modRoot = buildTestModule(store, strings, positions, evaluation, "export k : std.u8 = 1\n");
+		*ecrs.context.addComponent!CustomPodMeta(store, modRoot) = CustomPodMeta(3, 0xCAFE_BABEUL);
+		CustomBlobMeta blob;
+		static immutable ubyte[4] sample = [10, 20, 30, 40];
+		assert(fp.dynarray.concatenate(blob.bytes, sample[]), "fills blob bytes");
+		assert(ecrs.context.setComponent!CustomBlobMeta(store, modRoot, blob), "attaches blob component");
+		serialized = cast(SerializedModule) writeModule(evaluation, modRoot).get;
+	}
+
+	{
+		auto store = ecrs.context.create();
+		scope(exit) ecrs.context.free(store);
+		doir.core.strings.Strings strings;
+		scope(exit) doir.core.strings.free(strings);
+		doir.core.positions.Positions positions;
+		scope(exit) doir.core.positions.free(positions);
+		doir.core.evaluation.Evaluation evaluation;
+		scope(exit) doir.core.evaluation.free(evaluation);
+		immutable dummyRoot = buildTestModule(store, strings, positions, evaluation, "x : std.u8 = 1\n");
+		immutable loaded = loadModuleInterface(evaluation, dummyRoot, fp.dynarray.slice(serialized.bytes), "custom_comp.bin.doir", 0);
+		assert(loaded != ecrs.registry.invalidEntity, "loads custom_comp.bin.doir");
+		const pod = ecrs.context.findComponent!CustomPodMeta(store, loaded);
+		assert(pod !is null, "POD component persisted");
+		assert(pod.version_ == 3, "POD version preserved");
+		assert(pod.fingerprint == 0xCAFE_BABEUL, "POD fingerprint preserved");
+		const blob = ecrs.context.findComponent!CustomBlobMeta(store, loaded);
+		assert(blob !is null, "custom-serialized component persisted");
+		assert(fp.dynarray.size(blob.bytes) == 4, "blob length preserved");
+		assert(blob.bytes[3] == 40, "blob contents preserved");
 	}
 }

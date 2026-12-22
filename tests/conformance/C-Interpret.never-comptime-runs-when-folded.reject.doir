@@ -2,7 +2,7 @@
 unary_t : type = (v: std.u1) -> std.u1
 _ : type = std.types.never_comptime(unary_t)
 check : unary_t = {
-	message : std.c_string = "C-Interpret: check runs inside the folded outer, so this assertion fails while compiling"
+	message : std.null_terminated_string = "C-Interpret: check runs inside the folded outer, so this assertion fails while compiling"
 	_ : void = std.diagnostics.assert(v, message)
 	_ : _ = std.return(v)
 }

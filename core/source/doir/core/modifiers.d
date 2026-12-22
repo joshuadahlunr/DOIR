@@ -63,7 +63,9 @@ enum frozenHint = "make a variant of the type with std.types.distinct_copy, and 
 enum ulong modifierFlags = doir.core.components.ast.Flags.AlwaysComptime | doir.core.components.ast.Flags.NeverComptime
 	| doir.core.components.ast.Flags.Union | doir.core.components.ast.Flags.Packed | doir.core.components.ast.Flags.ReadOnly
 	| doir.core.components.ast.Flags.Inline | doir.core.components.ast.Flags.NeverInline | doir.core.components.ast.Flags.Flatten
-	| doir.core.components.ast.Flags.Terminator | doir.core.components.ast.Flags.RuntimeVariadic | doir.core.components.ast.Flags.Complex;
+	| doir.core.components.ast.Flags.Terminator | doir.core.components.ast.Flags.RuntimeVariadic | doir.core.components.ast.Flags.Complex
+	| doir.core.components.ast.Flags.CxxUserCtor | doir.core.components.ast.Flags.CxxNonTrivial
+	| doir.core.components.ast.Flags.MoveOnly | doir.core.components.ast.Flags.TaggedUnion;
 
 
 // --- levels ------------------------------------------------------------------
@@ -358,12 +360,12 @@ bool applyThreadLocal(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 }
 
 /// Applies `std.targets.compile_for` from declaration `site` to what `subject` stands for (`T-Live`, `M-Alias`): appends `target` to `subject`'s positioned `OnLog`, checking `M-Freeze`.
-/// Rejects namespaces and declarations in frozen lower levels or imported files; returns false on error or allocation refusal.
+/// Works on declarations and namespaces (where member liveness intersects with the enclosing namespace's target set); rejects declarations in frozen lower levels or imported files.
 ///
 /// Params:
 ///   evaluation = Core evaluation owning the store and positions.
 ///   site = Call declaration applying `compile_for`.
-///   subject = Declaration being restricted to `target`.
+///   subject = Declaration or namespace being restricted to `target`.
 ///   target = Target backend level root entity.
 ///
 /// Returns: True on success, false on diagnostic failure or refusal.
@@ -386,13 +388,6 @@ bool applyTarget(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.E
 		const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, subject);
 		if (alias_ is null) break;
 		subject = alias_.target;
-	}
-	if (const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, subject)) {
-		if ((flags.flags & doir.core.components.ast.Flags.Namespace) != 0) {
-			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([subject], "this is a namespace")];
-			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "T-Live: a namespace cannot be passed to std.targets.compile_for", "restrict the namespace's member declarations individually instead", related[]);
-			return false;
-		}
 	}
 	immutable ownRoot = rootOf(*store, site), subjectRoot = rootOf(*store, subject);
 	immutable own = ownRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, ownRoot);

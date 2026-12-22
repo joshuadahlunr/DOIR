@@ -2,34 +2,34 @@
 // expect: u64 = 1234,
 
 _ : compiler.level = compiler.levels.set_host(targets.mizu)
-opt_path : std.c_string = "../../std/optimize.doir"
+opt_path : std.null_terminated_string = "../../std/optimize.doir"
 _ : _ = std.import(opt_path)
 
-run_atomics_t : type = () -> std.numbers.u64
+run_atomics_t : type = () -> std.u64
 _ : type = std.types.never_comptime(run_atomics_t)
 run_atomics : run_atomics_t = {
 	u8_ptr : type = std.types.pointer(std.u8)
-	u16_ptr : type = std.types.pointer(std.numbers.u16)
-	u32_ptr : type = std.types.pointer(std.numbers.u32)
-	u64_ptr : type = std.types.pointer(std.numbers.u64)
+	u16_ptr : type = std.types.pointer(std.u16)
+	u32_ptr : type = std.types.pointer(std.u32)
+	u64_ptr : type = std.types.pointer(std.u64)
 
 	// 1. Volatile accesses inside `optimize.basic` (`MEM-Volatile`).
-	vslot : u64_ptr = std.stack.allocate(std.numbers.u64)
+	vslot : u64_ptr = std.stack.allocate(std.u64)
 	vol_blk : block = {
-		c20 : std.numbers.u64 = 20
-		c80 : std.numbers.u64 = 80
-		r20 : std.numbers.u64 = std.comptime_to_runtime(c20)
-		r80 : std.numbers.u64 = std.comptime_to_runtime(c80)
-		_ : std.numbers.u64 = std.pointers.store_volatile(vslot, r20)
-		a : std.numbers.u64 = std.pointers.load_volatile(vslot)
-		_ : std.numbers.u64 = std.pointers.store_volatile(vslot, r80)
-		b : std.numbers.u64 = std.pointers.load_volatile(vslot)
-		sum : std.numbers.u64 = std.integer.add(a, b)
+		c20 : std.u64 = 20
+		c80 : std.u64 = 80
+		r20 : std.u64 = std.comptime_to_runtime(c20)
+		r80 : std.u64 = std.comptime_to_runtime(c80)
+		_ : std.u64 = std.pointers.store_volatile(vslot, r20)
+		a : std.u64 = std.pointers.load_volatile(vslot)
+		_ : std.u64 = std.pointers.store_volatile(vslot, r80)
+		b : std.u64 = std.pointers.load_volatile(vslot)
+		sum : std.u64 = std.integer.add(a, b)
 		_ : _ = std.block_result(sum)
 	}
 	_ : block = optimize.basic(vol_blk)
 	// 100
-	vol_sum : std.numbers.u64 = std.run_block(vol_blk)
+	vol_sum : std.u64 = std.run_block(vol_blk)
 
 	// 2. 8-bit, 16-bit, 32-bit, and 64-bit atomics.
 	s8 : u8_ptr = std.stack.allocate(std.u8)
@@ -53,39 +53,39 @@ run_atomics : run_atomics_t = {
 	// match: s8 becomes 20
 	_ : std.u1 = std.atomics.compare_exchange_weak(s8, e8, r8_20, std.atomics.acquire_release, std.atomics.relaxed)
 	v8 : std.u8 = std.atomics.load(s8, std.atomics.acquire)
-	v8_w : std.numbers.u64 = std.numbers.widen(v8)
+	v8_w : std.u64 = std.numbers.widen(v8)
 
-	s16 : u16_ptr = std.stack.allocate(std.numbers.u16)
-	c16_300 : std.numbers.u16 = 300
-	c16_14 : std.numbers.u16 = 14
-	r16_300 : std.numbers.u16 = std.comptime_to_runtime(c16_300)
-	r16_14 : std.numbers.u16 = std.comptime_to_runtime(c16_14)
-	_ : std.numbers.u16 = std.atomics.store(s16, r16_300, std.atomics.release)
-	_ : std.numbers.u16 = std.atomics.fetch_add(s16, r16_14, std.atomics.acquire_release)
-	v16 : std.numbers.u16 = std.atomics.load(s16, std.atomics.acquire)
-	v16_w : std.numbers.u64 = std.numbers.widen(v16)
+	s16 : u16_ptr = std.stack.allocate(std.u16)
+	c16_300 : std.u16 = 300
+	c16_14 : std.u16 = 14
+	r16_300 : std.u16 = std.comptime_to_runtime(c16_300)
+	r16_14 : std.u16 = std.comptime_to_runtime(c16_14)
+	_ : std.u16 = std.atomics.store(s16, r16_300, std.atomics.release)
+	_ : std.u16 = std.atomics.fetch_add(s16, r16_14, std.atomics.acquire_release)
+	v16 : std.u16 = std.atomics.load(s16, std.atomics.acquire)
+	v16_w : std.u64 = std.numbers.widen(v16)
 
-	s32 : u32_ptr = std.stack.allocate(std.numbers.u32)
-	c32_500 : std.numbers.u32 = 500
-	c32_0f : std.numbers.u32 = 15
-	c32_05 : std.numbers.u32 = 5
-	r32_500 : std.numbers.u32 = std.comptime_to_runtime(c32_500)
-	r32_0f : std.numbers.u32 = std.comptime_to_runtime(c32_0f)
-	r32_05 : std.numbers.u32 = std.comptime_to_runtime(c32_05)
-	_ : std.numbers.u32 = std.atomics.store(s32, r32_500, std.atomics.relaxed)
-	_ : std.numbers.u32 = std.atomics.fetch_or(s32, r32_0f, std.atomics.relaxed)
-	_ : std.numbers.u32 = std.atomics.fetch_xor(s32, r32_05, std.atomics.relaxed)
+	s32 : u32_ptr = std.stack.allocate(std.u32)
+	c32_500 : std.u32 = 500
+	c32_0f : std.u32 = 15
+	c32_05 : std.u32 = 5
+	r32_500 : std.u32 = std.comptime_to_runtime(c32_500)
+	r32_0f : std.u32 = std.comptime_to_runtime(c32_0f)
+	r32_05 : std.u32 = std.comptime_to_runtime(c32_05)
+	_ : std.u32 = std.atomics.store(s32, r32_500, std.atomics.relaxed)
+	_ : std.u32 = std.atomics.fetch_or(s32, r32_0f, std.atomics.relaxed)
+	_ : std.u32 = std.atomics.fetch_xor(s32, r32_05, std.atomics.relaxed)
 	// 500 | 15 = 511, 511 ^ 5 = 506; exchange to 500 returns 506
-	v32_old : std.numbers.u32 = std.atomics.exchange(s32, r32_500, std.atomics.acquire_release)
-	_ : std.numbers.u32 = std.atomics.fetch_and(s32, r32_500, std.atomics.relaxed)
-	v32_w : std.numbers.u64 = std.numbers.widen(v32_old)
+	v32_old : std.u32 = std.atomics.exchange(s32, r32_500, std.atomics.acquire_release)
+	_ : std.u32 = std.atomics.fetch_and(s32, r32_500, std.atomics.relaxed)
+	v32_w : std.u64 = std.numbers.widen(v32_old)
 
 	// 3. 128-bit CAS over 16-byte-aligned stack buffer (32 bytes aligned down).
 	buf32_t : type = {
-		w0 : std.numbers.u64
-		w1 : std.numbers.u64
-		w2 : std.numbers.u64
-		w3 : std.numbers.u64
+		w0 : std.u64
+		w1 : std.u64
+		w2 : std.u64
+		w3 : std.u64
 	}
 	buf32_ptr : type = std.types.pointer(buf32_t)
 	raw_slot : buf32_ptr = std.stack.allocate(buf32_t)
@@ -109,44 +109,44 @@ run_atomics : run_atomics_t = {
 	exp128_hi_b : std.byte_pointer = std.pointers.offset(exp_b, off8)
 	exp128_hi : u64_ptr = std.reinterpret_bits(exp128_hi_b)
 
-	c100 : std.numbers.u64 = 100
-	c200 : std.numbers.u64 = 200
-	c999 : std.numbers.u64 = 999
-	c150 : std.numbers.u64 = 150
-	c144 : std.numbers.u64 = 144
-	r100 : std.numbers.u64 = std.comptime_to_runtime(c100)
-	r200 : std.numbers.u64 = std.comptime_to_runtime(c200)
-	r999 : std.numbers.u64 = std.comptime_to_runtime(c999)
-	r150 : std.numbers.u64 = std.comptime_to_runtime(c150)
-	r144 : std.numbers.u64 = std.comptime_to_runtime(c144)
+	c100 : std.u64 = 100
+	c200 : std.u64 = 200
+	c999 : std.u64 = 999
+	c150 : std.u64 = 150
+	c144 : std.u64 = 144
+	r100 : std.u64 = std.comptime_to_runtime(c100)
+	r200 : std.u64 = std.comptime_to_runtime(c200)
+	r999 : std.u64 = std.comptime_to_runtime(c999)
+	r150 : std.u64 = std.comptime_to_runtime(c150)
+	r144 : std.u64 = std.comptime_to_runtime(c144)
 
-	_ : std.numbers.u64 = std.atomics.store(p128, r100, std.atomics.sequentially_consistent)
-	_ : std.numbers.u64 = std.atomics.store(p128_hi, r200, std.atomics.sequentially_consistent)
-	_ : std.numbers.u64 = std.pointers.store(exp128, r999)
-	_ : std.numbers.u64 = std.pointers.store(exp128_hi, r200)
+	_ : std.u64 = std.atomics.store(p128, r100, std.atomics.sequentially_consistent)
+	_ : std.u64 = std.atomics.store(p128_hi, r200, std.atomics.sequentially_consistent)
+	_ : std.u64 = std.pointers.store(exp128, r999)
+	_ : std.u64 = std.pointers.store(exp128_hi, r200)
 	// Mismatch updates `exp128` to `(100, 200)`, returns 0.
 	c128_a : std.u1 = std.atomics.compare_exchange_128(p128, exp128, r150, r144, std.atomics.sequentially_consistent, std.atomics.acquire)
 	// Match swaps in `(150, 144)`, returns 1.
 	c128_b : std.u1 = std.atomics.compare_exchange_128(p128, exp128, r150, r144, std.atomics.sequentially_consistent, std.atomics.acquire)
-	fin_lo : std.numbers.u64 = std.atomics.load(p128, std.atomics.acquire)
-	fin_hi : std.numbers.u64 = std.atomics.load(p128_hi, std.atomics.acquire)
+	fin_lo : std.u64 = std.atomics.load(p128, std.atomics.acquire)
+	fin_hi : std.u64 = std.atomics.load(p128_hi, std.atomics.acquire)
 
 	// Sum: vol_sum(100) + v8_w(20) + v16_w(314) + v32_w(506) + fin_lo(150) + fin_hi(144) - c128_a(0) + (c128_b - 1) = 1234.
-	t1 : std.numbers.u64 = std.integer.add(vol_sum, v8_w)
-	t2 : std.numbers.u64 = std.integer.add(t1, v16_w)
-	t3 : std.numbers.u64 = std.integer.add(t2, v32_w)
-	t4 : std.numbers.u64 = std.integer.add(t3, fin_lo)
-	t5 : std.numbers.u64 = std.integer.add(t4, fin_hi)
-	a_w : std.numbers.u64 = std.numbers.widen(c128_a)
-	b_w : std.numbers.u64 = std.numbers.widen(c128_b)
-	c1_64 : std.numbers.u64 = 1
-	r1_64 : std.numbers.u64 = std.comptime_to_runtime(c1_64)
-	t6 : std.numbers.u64 = std.integer.subtract(t5, a_w)
-	t7 : std.numbers.u64 = std.integer.add(t6, b_w)
-	total : std.numbers.u64 = std.integer.subtract(t7, r1_64)
+	t1 : std.u64 = std.integer.add(vol_sum, v8_w)
+	t2 : std.u64 = std.integer.add(t1, v16_w)
+	t3 : std.u64 = std.integer.add(t2, v32_w)
+	t4 : std.u64 = std.integer.add(t3, fin_lo)
+	t5 : std.u64 = std.integer.add(t4, fin_hi)
+	a_w : std.u64 = std.numbers.widen(c128_a)
+	b_w : std.u64 = std.numbers.widen(c128_b)
+	c1_64 : std.u64 = 1
+	r1_64 : std.u64 = std.comptime_to_runtime(c1_64)
+	t6 : std.u64 = std.integer.subtract(t5, a_w)
+	t7 : std.u64 = std.integer.add(t6, b_w)
+	total : std.u64 = std.integer.subtract(t7, r1_64)
 	_ : _ = std.return(total)
 }
 
-res : std.numbers.u64 = run_atomics()
+res : std.u64 = run_atomics()
 _ : _ = mizu.debug_print(res)
 _ : _ = std.halt()

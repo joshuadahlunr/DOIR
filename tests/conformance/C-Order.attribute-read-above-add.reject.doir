@@ -5,5 +5,5 @@ record : type = {
 marker : type = {}
 before : std.u1 = std.attributes.has(record, marker)
 _ : marker = std.attributes.mark(record, marker)
-message : std.c_string = "C-Order: the attribute is added below this read, so this assertion fails"
+message : std.null_terminated_string = "C-Order: the attribute is added below this read, so this assertion fails"
 _ : void = std.diagnostics.assert(before, message)

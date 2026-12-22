@@ -1,0 +1,133 @@
+// First-class exception-safe `std.defer` library fixture (`.o` linked into PIE, `-shared` `.so`, and pure C).
+// Verifies O(N) chained cleanup landing pads, nested/loop/transitive/indirect unwinding, and `mark_no_unwind` elision.
+
+u1 : alias = std.u1
+i32 : alias = std.i32
+i32_ptr : type = std.types.pointer(i32)
+
+nothrow_log_t : type = (tag: i32) -> void
+_ : type = std.types.never_comptime(nothrow_log_t)
+_ : type = std.symbols.mark_no_unwind(nothrow_log_t)
+cpp_nothrow_log : nothrow_log_t
+
+maybe_throw_t : type = (mode: i32, step: i32) -> void
+_ : type = std.types.never_comptime(maybe_throw_t)
+cpp_maybe_throw : maybe_throw_t
+maybe_throw_fp : type = std.types.function_pointer(maybe_throw_t)
+
+// Intermediate DOIR helper without a `defer` of its own; propagates C++ throws transitively.
+middle_t : type = (mode: i32) -> void
+_ : type = std.types.never_comptime(middle_t)
+doir_middle_throw : middle_t = {
+	c6 : i32 = 6
+	s6 : i32 = std.comptime_to_runtime(c6)
+	_ : void = cpp_maybe_throw(mode, s6)
+	_ : _ = std.return(std.nothing)
+}
+
+run_defers_t : type = (mode: i32, cb: maybe_throw_fp) -> i32
+_ : type = std.types.never_comptime(run_defers_t)
+export doir_run_defers : run_defers_t = {
+	c0 : i32 = 0
+	c1 : i32 = 1
+	c2 : i32 = 2
+	c3 : i32 = 3
+	c4 : i32 = 4
+	c7 : i32 = 7
+	c11 : i32 = 11
+	c22 : i32 = 22
+	c33 : i32 = 33
+	c40 : i32 = 40
+	c50 : i32 = 50
+	c66 : i32 = 66
+	r0 : i32 = std.comptime_to_runtime(c0)
+	r1 : i32 = std.comptime_to_runtime(c1)
+	r2 : i32 = std.comptime_to_runtime(c2)
+	r3 : i32 = std.comptime_to_runtime(c3)
+	r4 : i32 = std.comptime_to_runtime(c4)
+	r7 : i32 = std.comptime_to_runtime(c7)
+	r11 : i32 = std.comptime_to_runtime(c11)
+	r22 : i32 = std.comptime_to_runtime(c22)
+	r33 : i32 = std.comptime_to_runtime(c33)
+	r40 : i32 = std.comptime_to_runtime(c40)
+	r50 : i32 = std.comptime_to_runtime(c50)
+	r66 : i32 = std.comptime_to_runtime(c66)
+
+	outer_d : block = {
+		_ : void = cpp_nothrow_log(r11)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(outer_d)
+	_ : void = cpp_maybe_throw(mode, r1)
+
+	b_true_c : u1 = 1
+	b_true : u1 = std.comptime_to_runtime(b_true_c)
+	nested_b : block = {
+		inner1_d : block = {
+			_ : void = cpp_nothrow_log(r22)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.defer(inner1_d)
+		_ : void = cpp_maybe_throw(mode, r2)
+
+		inner2_d : block = {
+			_ : void = cpp_nothrow_log(r33)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.defer(inner2_d)
+		_ : void = cpp_maybe_throw(mode, r3)
+		_ : _ = std.block_result(std.nothing)
+	}
+	empty_b : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(b_true, nested_b, empty_b)
+	_ : void = cpp_maybe_throw(mode, r4)
+
+	i_cell : i32_ptr = std.stack.allocate(i32)
+	_ : i32 = std.pointers.store(i_cell, r0)
+	loop_cond : block = {
+		cur : i32 = std.pointers.load(i_cell)
+		go : u1 = std.integer.is_less(cur, r2)
+		_ : _ = std.block_result(go)
+	}
+	loop_body : block = {
+		cur : i32 = std.pointers.load(i_cell)
+		tag : i32 = std.integer.add(r40, cur)
+		step : i32 = std.integer.add(r50, cur)
+		iter_d : block = {
+			_ : void = cpp_nothrow_log(tag)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.defer(iter_d)
+		_ : void = cpp_maybe_throw(mode, step)
+		next : i32 = std.integer.add(cur, r1)
+		_ : i32 = std.pointers.store(i_cell, next)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(loop_cond, loop_body)
+
+	_ : void = doir_middle_throw(mode)
+	_ : void = cb(mode, r7)
+	_ : _ = std.return(r66)
+}
+
+// Calls only `mark_no_unwind` imports under `std.defer`: must emit NO LSDA and NO `_Unwind_Resume`.
+noexcept_only_t : type = (x: i32) -> i32
+_ : type = std.types.never_comptime(noexcept_only_t)
+export doir_noexcept_only : noexcept_only_t = {
+	c5 : i32 = 5
+	c7 : i32 = 7
+	c8 : i32 = 8
+	r5 : i32 = std.comptime_to_runtime(c5)
+	r7 : i32 = std.comptime_to_runtime(c7)
+	r8 : i32 = std.comptime_to_runtime(c8)
+	d : block = {
+		_ : void = cpp_nothrow_log(r7)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(d)
+	_ : void = cpp_nothrow_log(r8)
+	out : i32 = std.integer.add(x, r5)
+	_ : _ = std.return(out)
+}

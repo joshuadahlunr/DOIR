@@ -44,7 +44,7 @@ static import std.typecons;
 // --- diagnostics hints -------------------------------------------------------
 
 /// How to fix a `std.import` call whose path is not a comptime string (`I-Import`).
-enum pathHint = "pass a comptime `std.c_string` path to `std.import`, as in `path : std.c_string = \"lib.doir\"`";
+enum pathHint = "pass a comptime `std.null_terminated_string` path to `std.import`, as in `path : std.null_terminated_string = \"lib.doir\"`";
 
 /// How to fix a `std.import` call whose target file cannot be read (`I-Import`).
 enum readHint = "check that the path, relative to the importing file, names a readable DOIR file";
@@ -393,6 +393,30 @@ private ecrs.registry.EntityId loadThroughHook(ref doir.core.evaluation.Evaluati
 	return root;
 }
 
+// Evaluates and freezes `root` in isolated stack and state buffers, merging answered states back on exit.
+private bool evaluateImportedRoot(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root) {
+	fp.dynarray.DynamicArray!(doir.core.evaluation.Frame) savedStack;
+	savedStack = evaluation.stack;
+	fp.dynarray.DynamicArray!(doir.core.evaluation.State) savedStates;
+	savedStates = evaluation.states;
+	doir.core.evaluation.QueryStateFrame* savedQueryStates;
+	savedQueryStates = evaluation.activeQueryStates;
+	evaluation.stack = typeof(evaluation.stack).init;
+	evaluation.states = typeof(evaluation.states).init;
+	evaluation.activeQueryStates = null;
+	scope(exit) {
+		mergeImportedStates(savedStates, evaluation.states, evaluation.refused);
+		fp.dynarray.free(evaluation.stack);
+		fp.dynarray.free(evaluation.states);
+		evaluation.stack = savedStack;
+		evaluation.states = savedStates;
+		evaluation.activeQueryStates = savedQueryStates;
+	}
+	if (!doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(evaluation, root))
+		return false;
+	return doir.core.modifiers.freeze(evaluation, root);
+}
+
 private ecrs.registry.EntityId loadStandalone(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] canonical, size_t level) @trusted {
 	auto text = doir.core.evaluation.readSourceFile(evaluation, canonical);
 	if (text.isNull) {
@@ -445,25 +469,7 @@ private ecrs.registry.EntityId loadStandalone(ref doir.core.evaluation.Evaluatio
 	}
 	if (!recordImportedModule(evaluation, root, canonical, level)) return ecrs.registry.invalidEntity;
 	if (!doir.core.paste.pasteFiles(evaluation, root)) return ecrs.registry.invalidEntity;
-
-	// Isolate the imported file's stack and states, merging its answered states back on exit.
-	fp.dynarray.DynamicArray!(doir.core.evaluation.Frame) savedStack;
-	savedStack = evaluation.stack;
-	fp.dynarray.DynamicArray!(doir.core.evaluation.State) savedStates;
-	savedStates = evaluation.states;
-	evaluation.stack = typeof(evaluation.stack).init;
-	evaluation.states = typeof(evaluation.states).init;
-	scope(exit) {
-		mergeImportedStates(savedStates, evaluation.states, evaluation.refused);
-		fp.dynarray.free(evaluation.stack);
-		fp.dynarray.free(evaluation.states);
-		evaluation.stack = savedStack;
-		evaluation.states = savedStates;
-	}
-	if (!doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(evaluation, root))
-		return ecrs.registry.invalidEntity;
-	if (!doir.core.modifiers.freeze(evaluation, root)) return ecrs.registry.invalidEntity;
-	return root;
+	return evaluateImportedRoot(evaluation, root) ? root : ecrs.registry.invalidEntity;
 }
 
 private void mergeImportedStates(ref fp.dynarray.DynamicArray!(doir.core.evaluation.State) savedStates, ref const fp.dynarray.DynamicArray!(doir.core.evaluation.State) importedStates, ref bool refused) {
@@ -559,7 +565,8 @@ private bool projectBlock(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 		if (named is null) continue;
 		immutable flags = doir.core.types.flagsAt(evaluation, entry, doir.core.positions.end);
 		immutable isSpace = (flags & doir.core.components.ast.Flags.Namespace) != 0;
-		immutable isExported = inheritedExport || (flags & doir.core.components.ast.Flags.Export) != 0;
+		immutable isInternal = (flags & doir.core.components.ast.Flags.Internal) != 0;
+		immutable isExported = (flags & doir.core.components.ast.Flags.Export) != 0 || (inheritedExport && !isInternal);
 		if (isSpace) {
 			if (!isExported && !hasAnyExport(evaluation, entry, depth + 1)) continue;
 			immutable proxy = addProjectedNamespace(evaluation, site, targetBlock, logicalParent, entry, named.value, isExported, inheritedExport);
@@ -603,7 +610,7 @@ version(unittest) {
 		~ "}\n"
 		~ "c_str_base : type = compiler.pointer(u8_base)\n"
 		~ "std : namespace = {\n"
-		~ "\tc_string : alias = c_str_base\n"
+		~ "\tnull_terminated_string : alias = c_str_base\n"
 		~ "\tu8 : alias = u8_base\n"
 		~ "\timport : (path: c_str_base) -> u8_base\n"
 		~ "\treturn : (T: deduced type, value: T) -> T\n"
@@ -696,8 +703,8 @@ version(unittest) {
 		scope(exit) doir.core.evaluation.free(evaluation);
 		immutable ok = runImportCase(
 			"a : std.u8 = shown\nb : std.u8 = outer.reachable\nc : std.u8 = merged.item\n"
-			~ "p1 : std.c_string = \"lib.doir\"\n_ : _ = std.import(p1)\n"
-			~ "p2 : std.c_string = \"lib.doir\"\n_ : _ = std.import(p2)\n",
+			~ "p1 : std.null_terminated_string = \"lib.doir\"\n_ : _ = std.import(p1)\n"
+			~ "p2 : std.null_terminated_string = \"lib.doir\"\n_ : _ = std.import(p2)\n",
 			libFiles[], evaluation, store, strings, positions);
 		assert(ok, "valid import case runs");
 		assert(fp.dynarray.size(evaluation.diagnostics) == 0, "valid forward and duplicate imports produce no errors");
@@ -713,7 +720,7 @@ version(unittest) {
 		scope(exit) doir.core.positions.free(positions);
 		doir.core.evaluation.Evaluation evaluation;
 		scope(exit) doir.core.evaluation.free(evaluation);
-		assert(runImportCase("p : std.c_string = \"lib.doir\"\n_ : _ = std.import(p)\nx : std.u8 = hidden\n", libFiles[], evaluation, store, strings, positions), "I-Export case runs");
+		assert(runImportCase("p : std.null_terminated_string = \"lib.doir\"\n_ : _ = std.import(p)\nx : std.u8 = hidden\n", libFiles[], evaluation, store, strings, positions), "I-Export case runs");
 		assert(hasDiagnosticTag(evaluation, "I-Export"), "unexported name reports I-Export");
 	}
 
@@ -727,7 +734,7 @@ version(unittest) {
 		scope(exit) doir.core.positions.free(positions);
 		doir.core.evaluation.Evaluation evaluation;
 		scope(exit) doir.core.evaluation.free(evaluation);
-		assert(runImportCase("p : std.c_string = \"lib.doir\"\n_ : _ = std.import(p)\nx : std.u8 = outer.unreachable\n", libFiles[], evaluation, store, strings, positions), "I-ExportPath case runs");
+		assert(runImportCase("p : std.null_terminated_string = \"lib.doir\"\n_ : _ = std.import(p)\nx : std.u8 = outer.unreachable\n", libFiles[], evaluation, store, strings, positions), "I-ExportPath case runs");
 		assert(hasDiagnosticTag(evaluation, "I-ExportPath"), "unexported member on path reports I-ExportPath");
 	}
 
@@ -741,7 +748,7 @@ version(unittest) {
 		scope(exit) doir.core.positions.free(positions);
 		doir.core.evaluation.Evaluation evaluation;
 		scope(exit) doir.core.evaluation.free(evaluation);
-		assert(runImportCase("p : std.c_string = \"lib.doir\"\n_ : _ = std.import(p)\nmerged : namespace = {\n\titem : std.u8 = 9\n}\n", libFiles[], evaluation, store, strings, positions), "I-ExportNS case runs");
+		assert(runImportCase("p : std.null_terminated_string = \"lib.doir\"\n_ : _ = std.import(p)\nmerged : namespace = {\n\titem : std.u8 = 9\n}\n", libFiles[], evaluation, store, strings, positions), "I-ExportNS case runs");
 		assert(hasDiagnosticTag(evaluation, "I-ExportNS"), "exported namespace collision reports I-ExportNS");
 		assert(hasDiagnosticTag(evaluation, "R-Merge"), "exported namespace collision reports R-Merge");
 	}
@@ -759,14 +766,14 @@ version(unittest) {
 		scope(exit) doir.core.positions.free(positions);
 		doir.core.evaluation.Evaluation evaluation;
 		scope(exit) doir.core.evaluation.free(evaluation);
-		assert(runImportCase("p : std.c_string = \"lib.doir\"\n_ : _ = std.import(p)\n_ : type = std.meta.types.packed(record)\n", freezeFiles[], evaluation, store, strings, positions), "M-Freeze case runs");
+		assert(runImportCase("p : std.null_terminated_string = \"lib.doir\"\n_ : _ = std.import(p)\n_ : type = std.meta.types.packed(record)\n", freezeFiles[], evaluation, store, strings, positions), "M-Freeze case runs");
 		assert(hasDiagnosticTag(evaluation, "M-Freeze"), "modifying imported type reports M-Freeze");
 		assert(hasDiagnosticTag(evaluation, "I-Import"), "modifying imported type cites I-Import");
 	}
 
 	static immutable MockFile[2] cycleFiles = [
-		MockFile("a.doir", "p : std.c_string = \"b.doir\"\n_ : _ = std.import(p)\n"),
-		MockFile("b.doir", "p : std.c_string = \"a.doir\"\n_ : _ = std.import(p)\n"),
+		MockFile("a.doir", "p : std.null_terminated_string = \"b.doir\"\n_ : _ = std.import(p)\n"),
+		MockFile("b.doir", "p : std.null_terminated_string = \"a.doir\"\n_ : _ = std.import(p)\n"),
 	];
 	{
 		auto store = ecrs.context.create();
@@ -777,7 +784,7 @@ version(unittest) {
 		scope(exit) doir.core.positions.free(positions);
 		doir.core.evaluation.Evaluation evaluation;
 		scope(exit) doir.core.evaluation.free(evaluation);
-		assert(runImportCase("p : std.c_string = \"a.doir\"\n_ : _ = std.import(p)\n", cycleFiles[], evaluation, store, strings, positions), "Q-Cycle case runs");
+		assert(runImportCase("p : std.null_terminated_string = \"a.doir\"\n_ : _ = std.import(p)\n", cycleFiles[], evaluation, store, strings, positions), "Q-Cycle case runs");
 		assert(hasDiagnosticTag(evaluation, "Q-Cycle"), "cyclic imports report Q-Cycle");
 	}
 

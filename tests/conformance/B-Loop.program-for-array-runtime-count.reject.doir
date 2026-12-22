@@ -1,0 +1,37 @@
+// B-Loop: `std.for` collecting into `array(T, n)` requires a comptime-known iteration count matching `n`.
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
+u64_ptr : type = std.types.pointer(std.u64)
+arr_len_c : std.pointer_sized = 4
+u64_arr4 : type = std.types.array(std.u64, arr_len_c)
+f : (lim: std.u64) -> u64_arr4 = {
+	c0 : std.u64 = 0
+	c1 : std.u64 = 1
+	z : std.u64 = std.comptime_to_runtime(c0)
+	one : std.u64 = std.comptime_to_runtime(c1)
+	idx : u64_ptr = std.stack.allocate(std.u64)
+	init_b : block = {
+		_ : std.u64 = std.pointers.store(idx, z)
+		_ : _ = std.block_result(std.nothing)
+	}
+	cond_b : block = {
+		i : std.u64 = std.pointers.load(idx)
+		ok : std.u1 = std.integer.is_less(i, lim)
+		_ : _ = std.block_result(ok)
+	}
+	step_b : block = {
+		i : std.u64 = std.pointers.load(idx)
+		ni : std.u64 = std.integer.add(i, one)
+		_ : std.u64 = std.pointers.store(idx, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	body_b : block = {
+		i : std.u64 = std.pointers.load(idx)
+		_ : _ = std.block_result(i)
+	}
+	bad : u64_arr4 = std.for(init_b, cond_b, step_b, body_b)
+	_ : _ = std.return(bad)
+}
+c4 : std.u64 = 4
+n : std.u64 = std.comptime_to_runtime(c4)
+r : u64_arr4 = f(n)
+_ : _ = std.halt()

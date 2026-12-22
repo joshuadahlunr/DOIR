@@ -1,65 +1,65 @@
 {
 	"schema_version": 1,
-	"headroom_note": "CI budget = max(baseline * 4.0, baseline + floor) to tolerate runner jitter while catching regressions",
+	"headroom_note": "CI budget = max(baseline * 2.0, baseline + floor) to tolerate runner jitter while catching regressions",
 	"tiers": {
 		"mizu": {
 			"cold_startup_ms": {
-				"baseline": 22.271,
-				"budget_max": 89.08
+				"baseline": 40.889,
+				"budget_max": 81.78
 			},
 			"warm_startup_ms": {
-				"baseline": 2.535,
-				"budget_max": 10.14
+				"baseline": 6.897,
+				"budget_max": 13.79
 			},
 			"compile_64fn_ms": {
-				"baseline": 1.843,
-				"budget_max": 11.84
+				"baseline": 2.716,
+				"budget_max": 7.72
 			},
 			"compile_per_fn_us": {
-				"baseline": 28.8,
-				"budget_max": 228.8
+				"baseline": 42.4,
+				"budget_max": 122.4
 			},
 			"dispatch_address_of_ns": {
-				"baseline": 85.4,
-				"budget_max": 341.6
+				"baseline": 46.4,
+				"budget_max": 92.8
 			},
 			"fib26_ms": {
-				"baseline": 15.986,
-				"budget_max": 63.94
+				"baseline": 12.405,
+				"budget_max": 24.81
 			},
 			"sum_2m_ms": {
-				"baseline": 55.297,
-				"budget_max": 221.19
+				"baseline": 36.914,
+				"budget_max": 73.83
 			}
 		},
 		"core": {
 			"cold_startup_ms": {
-				"baseline": 49.018,
-				"budget_max": 196.07
+				"baseline": 127.941,
+				"budget_max": 255.88
 			},
 			"warm_startup_ms": {
-				"baseline": 4.31,
-				"budget_max": 17.24
+				"baseline": 12.537,
+				"budget_max": 25.07
 			},
 			"compile_64fn_ms": {
-				"baseline": 33.995,
-				"budget_max": 135.98
+				"baseline": 15.365,
+				"budget_max": 30.73
 			},
 			"compile_per_fn_us": {
-				"baseline": 531.2,
-				"budget_max": 2124.8
+				"baseline": 240.1,
+				"budget_max": 480.2
 			},
 			"dispatch_address_of_ns": {
-				"baseline": 11.6,
-				"budget_max": 111.6
+				"baseline": 10.7,
+				"budget_max": 50.7
 			},
 			"fib26_ms": {
-				"baseline": 0.84,
-				"budget_max": 5.84
+				"baseline": 0.784,
+				"budget_max": 3.28
 			},
 			"sum_2m_ms": {
-				"baseline": 1.722,
-				"budget_max": 6.89
+				"baseline": 1.635,
+				"budget_max": 4.13
 			}
 		}
 	}

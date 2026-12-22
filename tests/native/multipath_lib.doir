@@ -10,7 +10,7 @@ _ : type = std.types.never_comptime(strlen_t)
 strlen_proto : strlen_t
 c_strlen : strlen_t = std.functions.load_from_library(libc_multi, strlen_proto)
 strlen_nm : std.byte_pointer = "strlen"
-_ : strlen_t = std.functions.set_symbol_name(c_strlen, strlen_nm)
+_ : strlen_t = std.symbols.set_symbol_name(c_strlen, strlen_nm)
 
 sample_lit : std.byte_pointer = "multipath_check"
 sample_static : std.byte_pointer = std.static.allocate_read_only(sample_lit)

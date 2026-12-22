@@ -5,4 +5,4 @@ a : namespace = {
 	}
 }
 c : std.u8 = 2
-copy : std.u8 = std.copy(std.u8, a.b.c)
+copy : std.u8 = std.copy(a.b.c)

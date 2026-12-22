@@ -1,26 +1,26 @@
 // backends: backends.linux_elf.doir
 // End-to-end native x86-64 test for `MEM-Volatile` and `MEM-Atomic` (`std.pointers.{load_volatile,store_volatile}`, `std.atomics.*`, 8/16/32/64-bit, `lock cmpxchg16b`, and 4-thread OS stress).
 
-opt_path : std.c_string = "../../std/optimize.doir"
+opt_path : std.null_terminated_string = "../../std/optimize.doir"
 _ : _ = std.import(opt_path)
 
 // Shared 16-byte-aligned worker state (64 bytes total, heap-aligned to 16).
 // Offsets: 0 = u64 fetch_add counter, 8 = u32 CAS counter, 16..31 = 128-bit `(val, tag)` pair.
 worker : std.os.threads.entry_t = {
-	u64_ptr : type = std.types.pointer(std.numbers.u64)
-	u32_ptr : type = std.types.pointer(std.numbers.u32)
-	c0_64 : std.numbers.u64 = 0
-	c1_64 : std.numbers.u64 = 1
-	c1_32 : std.numbers.u32 = 1
+	u64_ptr : type = std.types.pointer(std.u64)
+	u32_ptr : type = std.types.pointer(std.u32)
+	c0_64 : std.u64 = 0
+	c1_64 : std.u64 = 1
+	c1_32 : std.u32 = 1
 	c8_off : std.pointer_difference = 8
 	c16_off : std.pointer_difference = 16
-	c_iters : std.numbers.u64 = 2000
-	zero64 : std.numbers.u64 = std.comptime_to_runtime(c0_64)
-	one64 : std.numbers.u64 = std.comptime_to_runtime(c1_64)
-	one32 : std.numbers.u32 = std.comptime_to_runtime(c1_32)
+	c_iters : std.u64 = 2000
+	zero64 : std.u64 = std.comptime_to_runtime(c0_64)
+	one64 : std.u64 = std.comptime_to_runtime(c1_64)
+	one32 : std.u32 = std.comptime_to_runtime(c1_32)
 	off8 : std.pointer_difference = std.comptime_to_runtime(c8_off)
 	off16 : std.pointer_difference = std.comptime_to_runtime(c16_off)
-	iters : std.numbers.u64 = std.comptime_to_runtime(c_iters)
+	iters : std.u64 = std.comptime_to_runtime(c_iters)
 
 	p64 : u64_ptr = std.reinterpret_bits(argument)
 	p32_b : std.byte_pointer = std.pointers.offset(argument, off8)
@@ -28,11 +28,11 @@ worker : std.os.threads.entry_t = {
 	p128_b : std.byte_pointer = std.pointers.offset(argument, off16)
 	p128 : u64_ptr = std.reinterpret_bits(p128_b)
 
-	i_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
-	exp32_slot : u32_ptr = std.stack.allocate(std.numbers.u32)
+	i_slot : u64_ptr = std.stack.allocate(std.u64)
+	exp32_slot : u32_ptr = std.stack.allocate(std.u32)
 	pair_t : type = {
-		lo : std.numbers.u64
-		hi : std.numbers.u64
+		lo : std.u64
+		hi : std.u64
 	}
 	pair_ptr : type = std.types.pointer(pair_t)
 	exp128_buf : pair_ptr = std.stack.allocate(pair_t)
@@ -41,47 +41,47 @@ worker : std.os.threads.entry_t = {
 	exp128_hi_b : std.byte_pointer = std.pointers.offset(exp128_b, off8)
 	exp128_hi : u64_ptr = std.reinterpret_bits(exp128_hi_b)
 
-	_ : std.numbers.u64 = std.pointers.store(i_slot, zero64)
+	_ : std.u64 = std.pointers.store(i_slot, zero64)
 	more : block = {
-		cur : std.numbers.u64 = std.pointers.load(i_slot)
+		cur : std.u64 = std.pointers.load(i_slot)
 		go : std.u1 = std.integer.is_less(cur, iters)
 		_ : _ = std.block_result(go)
 	}
 	step : block = {
 		// 1. Lock-free 64-bit fetch_add.
-		_ : std.numbers.u64 = std.atomics.fetch_add(p64, one64, std.atomics.relaxed)
+		_ : std.u64 = std.atomics.fetch_add(p64, one64, std.atomics.relaxed)
 
 		// 2. Lock-free 32-bit weak CAS loop.
-		cur32 : std.numbers.u32 = std.atomics.load(p32, std.atomics.relaxed)
-		_ : std.numbers.u32 = std.pointers.store(exp32_slot, cur32)
+		cur32 : std.u32 = std.atomics.load(p32, std.atomics.relaxed)
+		_ : std.u32 = std.pointers.store(exp32_slot, cur32)
 		cas32_lbl : std.label = std.place_label()
-		e32 : std.numbers.u32 = std.pointers.load(exp32_slot)
-		n32 : std.numbers.u32 = std.integer.add(e32, one32)
+		e32 : std.u32 = std.pointers.load(exp32_slot)
+		n32 : std.u32 = std.integer.add(e32, one32)
 		ok32 : std.u1 = std.atomics.compare_exchange_weak(p32, exp32_slot, n32, std.atomics.acquire_release, std.atomics.relaxed)
 		retry32 : std.u1 = std.logical_not(ok32)
-		_ : std.byte_pointer = std.jump_to_if(retry32, cas32_lbl)
+		_ : void = std.jump_to_if(retry32, cas32_lbl)
 
 		// 3. Lock-free 128-bit cmpxchg16b loop updating `(val + 1, tag + 3)`.
 		p128_hi_b : std.byte_pointer = std.pointers.offset(p128_b, off8)
 		p128_hi : u64_ptr = std.reinterpret_bits(p128_hi_b)
-		init_lo : std.numbers.u64 = std.atomics.load(p128, std.atomics.relaxed)
-		init_hi : std.numbers.u64 = std.atomics.load(p128_hi, std.atomics.relaxed)
-		_ : std.numbers.u64 = std.pointers.store(exp128, init_lo)
-		_ : std.numbers.u64 = std.pointers.store(exp128_hi, init_hi)
-		c3_64 : std.numbers.u64 = 3
-		three64 : std.numbers.u64 = std.comptime_to_runtime(c3_64)
+		init_lo : std.u64 = std.atomics.load(p128, std.atomics.relaxed)
+		init_hi : std.u64 = std.atomics.load(p128_hi, std.atomics.relaxed)
+		_ : std.u64 = std.pointers.store(exp128, init_lo)
+		_ : std.u64 = std.pointers.store(exp128_hi, init_hi)
+		c3_64 : std.u64 = 3
+		three64 : std.u64 = std.comptime_to_runtime(c3_64)
 		cas128_lbl : std.label = std.place_label()
-		elo : std.numbers.u64 = std.pointers.load(exp128)
-		ehi : std.numbers.u64 = std.pointers.load(exp128_hi)
-		dlo : std.numbers.u64 = std.integer.add(elo, one64)
-		dhi : std.numbers.u64 = std.integer.add(ehi, three64)
+		elo : std.u64 = std.pointers.load(exp128)
+		ehi : std.u64 = std.pointers.load(exp128_hi)
+		dlo : std.u64 = std.integer.add(elo, one64)
+		dhi : std.u64 = std.integer.add(ehi, three64)
 		ok128 : std.u1 = std.atomics.compare_exchange_128(p128, exp128, dlo, dhi, std.atomics.sequentially_consistent, std.atomics.acquire)
 		retry128 : std.u1 = std.logical_not(ok128)
-		_ : std.byte_pointer = std.jump_to_if(retry128, cas128_lbl)
+		_ : void = std.jump_to_if(retry128, cas128_lbl)
 
-		cur : std.numbers.u64 = std.pointers.load(i_slot)
-		nxt : std.numbers.u64 = std.integer.add(cur, one64)
-		_ : std.numbers.u64 = std.pointers.store(i_slot, nxt)
+		cur : std.u64 = std.pointers.load(i_slot)
+		nxt : std.u64 = std.integer.add(cur, one64)
+		_ : std.u64 = std.pointers.store(i_slot, nxt)
 		_ : _ = std.block_result(std.nothing)
 	}
 	_ : void = std.while(more, step)
@@ -92,28 +92,28 @@ run_checks_t : type = () -> std.u1
 _ : type = std.types.never_comptime(run_checks_t)
 run_checks : run_checks_t = {
 	u8_ptr : type = std.types.pointer(std.u8)
-	u16_ptr : type = std.types.pointer(std.numbers.u16)
-	u32_ptr : type = std.types.pointer(std.numbers.u32)
-	u64_ptr : type = std.types.pointer(std.numbers.u64)
+	u16_ptr : type = std.types.pointer(std.u16)
+	u32_ptr : type = std.types.pointer(std.u32)
+	u64_ptr : type = std.types.pointer(std.u64)
 
 	// 1. Volatile loads/stores inside an `optimize.basic` block must be preserved (`MEM-Volatile`, `EffectKind.volatile_io`).
-	vslot : u64_ptr = std.stack.allocate(std.numbers.u64)
+	vslot : u64_ptr = std.stack.allocate(std.u64)
 	vol_blk : block = {
-		c11 : std.numbers.u64 = 11
-		c29 : std.numbers.u64 = 29
-		r11 : std.numbers.u64 = std.comptime_to_runtime(c11)
-		r29 : std.numbers.u64 = std.comptime_to_runtime(c29)
-		_ : std.numbers.u64 = std.pointers.store_volatile(vslot, r11)
-		a : std.numbers.u64 = std.pointers.load_volatile(vslot)
-		_ : std.numbers.u64 = std.pointers.store_volatile(vslot, r29)
-		b : std.numbers.u64 = std.pointers.load_volatile(vslot)
-		sum : std.numbers.u64 = std.integer.add(a, b)
+		c11 : std.u64 = 11
+		c29 : std.u64 = 29
+		r11 : std.u64 = std.comptime_to_runtime(c11)
+		r29 : std.u64 = std.comptime_to_runtime(c29)
+		_ : std.u64 = std.pointers.store_volatile(vslot, r11)
+		a : std.u64 = std.pointers.load_volatile(vslot)
+		_ : std.u64 = std.pointers.store_volatile(vslot, r29)
+		b : std.u64 = std.pointers.load_volatile(vslot)
+		sum : std.u64 = std.integer.add(a, b)
 		_ : _ = std.block_result(sum)
 	}
 	_ : block = optimize.basic(vol_blk)
-	vol_sum : std.numbers.u64 = std.run_block(vol_blk)
-	c40 : std.numbers.u64 = 40
-	r40 : std.numbers.u64 = std.comptime_to_runtime(c40)
+	vol_sum : std.u64 = std.run_block(vol_blk)
+	c40 : std.u64 = 40
+	r40 : std.u64 = std.comptime_to_runtime(c40)
 	ok_vol : std.u1 = std.integer.is_equal(vol_sum, r40)
 
 	// 2. 8-bit atomics: store, load, exchange, fetch_add/sub/and/or/xor, CAS.
@@ -167,19 +167,19 @@ run_checks : run_checks_t = {
 	ok8 : std.u1 = std.logical_and(ok8_ab, ok8_c)
 
 	// 3. 16-bit atomics: store, fetch_add, exchange, load.
-	s16 : u16_ptr = std.stack.allocate(std.numbers.u16)
-	c16_1000 : std.numbers.u16 = 1000
-	c16_234 : std.numbers.u16 = 234
-	c16_1234 : std.numbers.u16 = 1234
-	c16_9999 : std.numbers.u16 = 9999
-	r16_1000 : std.numbers.u16 = std.comptime_to_runtime(c16_1000)
-	r16_234 : std.numbers.u16 = std.comptime_to_runtime(c16_234)
-	r16_1234 : std.numbers.u16 = std.comptime_to_runtime(c16_1234)
-	r16_9999 : std.numbers.u16 = std.comptime_to_runtime(c16_9999)
-	_ : std.numbers.u16 = std.atomics.store(s16, r16_1000, std.atomics.release)
-	old16 : std.numbers.u16 = std.atomics.fetch_add(s16, r16_234, std.atomics.acquire_release)
-	ex16 : std.numbers.u16 = std.atomics.exchange(s16, r16_9999, std.atomics.sequentially_consistent)
-	fin16 : std.numbers.u16 = std.atomics.load(s16, std.atomics.acquire)
+	s16 : u16_ptr = std.stack.allocate(std.u16)
+	c16_1000 : std.u16 = 1000
+	c16_234 : std.u16 = 234
+	c16_1234 : std.u16 = 1234
+	c16_9999 : std.u16 = 9999
+	r16_1000 : std.u16 = std.comptime_to_runtime(c16_1000)
+	r16_234 : std.u16 = std.comptime_to_runtime(c16_234)
+	r16_1234 : std.u16 = std.comptime_to_runtime(c16_1234)
+	r16_9999 : std.u16 = std.comptime_to_runtime(c16_9999)
+	_ : std.u16 = std.atomics.store(s16, r16_1000, std.atomics.release)
+	old16 : std.u16 = std.atomics.fetch_add(s16, r16_234, std.atomics.acquire_release)
+	ex16 : std.u16 = std.atomics.exchange(s16, r16_9999, std.atomics.sequentially_consistent)
+	fin16 : std.u16 = std.atomics.load(s16, std.atomics.acquire)
 	ok16_1 : std.u1 = std.integer.is_equal(old16, r16_1000)
 	ok16_2 : std.u1 = std.integer.is_equal(ex16, r16_1234)
 	ok16_3 : std.u1 = std.integer.is_equal(fin16, r16_9999)
@@ -215,14 +215,14 @@ run_checks : run_checks_t = {
 	p128_hi_b : std.byte_pointer = std.pointers.offset(state_b, off24)
 	p128_hi : u64_ptr = std.reinterpret_bits(p128_hi_b)
 
-	c0_64 : std.numbers.u64 = 0
-	c0_32 : std.numbers.u32 = 0
-	z64 : std.numbers.u64 = std.comptime_to_runtime(c0_64)
-	z32 : std.numbers.u32 = std.comptime_to_runtime(c0_32)
-	_ : std.numbers.u64 = std.atomics.store(p64, z64, std.atomics.sequentially_consistent)
-	_ : std.numbers.u32 = std.atomics.store(p32, z32, std.atomics.sequentially_consistent)
-	_ : std.numbers.u64 = std.atomics.store(p128_lo, z64, std.atomics.sequentially_consistent)
-	_ : std.numbers.u64 = std.atomics.store(p128_hi, z64, std.atomics.sequentially_consistent)
+	c0_64 : std.u64 = 0
+	c0_32 : std.u32 = 0
+	z64 : std.u64 = std.comptime_to_runtime(c0_64)
+	z32 : std.u32 = std.comptime_to_runtime(c0_32)
+	_ : std.u64 = std.atomics.store(p64, z64, std.atomics.sequentially_consistent)
+	_ : std.u32 = std.atomics.store(p32, z32, std.atomics.sequentially_consistent)
+	_ : std.u64 = std.atomics.store(p128_lo, z64, std.atomics.sequentially_consistent)
+	_ : std.u64 = std.atomics.store(p128_hi, z64, std.atomics.sequentially_consistent)
 
 	wfn_c : std.os.threads.entry_pointer = std.functions.address(worker)
 	wfn : std.os.threads.entry_pointer = std.comptime_to_runtime(wfn_c)
@@ -235,18 +235,18 @@ run_checks : run_checks_t = {
 	_ : std.os.result = std.os.threads.join(t2)
 	_ : std.os.result = std.os.threads.join(t3)
 
-	fin64 : std.numbers.u64 = std.atomics.load(p64, std.atomics.sequentially_consistent)
-	fin32 : std.numbers.u32 = std.atomics.load(p32, std.atomics.sequentially_consistent)
-	fin128_lo : std.numbers.u64 = std.atomics.load(p128_lo, std.atomics.sequentially_consistent)
-	fin128_hi : std.numbers.u64 = std.atomics.load(p128_hi, std.atomics.sequentially_consistent)
+	fin64 : std.u64 = std.atomics.load(p64, std.atomics.sequentially_consistent)
+	fin32 : std.u32 = std.atomics.load(p32, std.atomics.sequentially_consistent)
+	fin128_lo : std.u64 = std.atomics.load(p128_lo, std.atomics.sequentially_consistent)
+	fin128_hi : std.u64 = std.atomics.load(p128_hi, std.atomics.sequentially_consistent)
 	_ : void = std.os.heap.free(raw_buf)
 
-	c8000_64 : std.numbers.u64 = 8000
-	c8000_32 : std.numbers.u32 = 8000
-	c24000_64 : std.numbers.u64 = 24000
-	e8000_64 : std.numbers.u64 = std.comptime_to_runtime(c8000_64)
-	e8000_32 : std.numbers.u32 = std.comptime_to_runtime(c8000_32)
-	e24000_64 : std.numbers.u64 = std.comptime_to_runtime(c24000_64)
+	c8000_64 : std.u64 = 8000
+	c8000_32 : std.u32 = 8000
+	c24000_64 : std.u64 = 24000
+	e8000_64 : std.u64 = std.comptime_to_runtime(c8000_64)
+	e8000_32 : std.u32 = std.comptime_to_runtime(c8000_32)
+	e24000_64 : std.u64 = std.comptime_to_runtime(c24000_64)
 
 	ok_mt1 : std.u1 = std.integer.is_equal(fin64, e8000_64)
 	ok_mt2 : std.u1 = std.integer.is_equal(fin32, e8000_32)

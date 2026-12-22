@@ -1,0 +1,133 @@
+// Opt-in C++ ABI annotation modifiers, traits, mangler hook, and vtable/companion setup helpers (`std.abi.cxx.*` and `std.meta.abi.cxx.*`).
+// Kept out of always-loaded `standard.doir` so core `std` remains language-neutral; C++/Itanium frontends such as Creek import this module explicitly.
+
+export std : namespace = {
+	export meta : namespace = {
+		export abi : namespace = {
+			export cxx : namespace = {
+				modifier_t : type = (target: std.meta.entity) -> std.meta.entity
+				_ : type = compiler.always_comptime(modifier_t)
+
+				// Marks an aggregate entity as having a user-provided C++ constructor.
+				export mark_user_ctor : modifier_t = {
+					result : std.meta.entity = compiler.builder.apply_flag(target, std.meta.flag_bits.cxx_user_ctor_flag)
+					_ : _ = std.return(result)
+				}
+
+				// Marks an aggregate entity as non-trivial for C++ calls (Itanium hidden `sret` and invisible-ref parameter passing).
+				export mark_non_trivial : modifier_t = {
+					result : std.meta.entity = compiler.builder.apply_flag(target, std.meta.flag_bits.cxx_non_trivial_flag)
+					_ : _ = std.return(result)
+				}
+
+				// Marks a function entity as a C++ non-static member function.
+				export mark_member : modifier_t = {
+					result : std.meta.entity = compiler.builder.apply_flag(target, std.meta.flag_bits.cxx_member_function_flag)
+					_ : _ = std.return(result)
+				}
+
+				// Marks `target` as weak COMDAT (`STB_WEAK` + `SHT_GROUP` `GRP_COMDAT`) for inline/template/vtable/RTTI/companion C++ symbols.
+				comdat_t : type = (target: std.meta.entity, group_name: std.null_terminated_string) -> std.meta.entity
+				_ : type = compiler.always_comptime(comdat_t)
+				export mark_comdat_weak : comdat_t = {
+					w : std.meta.entity = std.meta.symbols.set_weak(target)
+					g : std.meta.entity = std.meta.symbols.set_section_group(w, group_name)
+					_ : _ = std.return(g)
+				}
+
+				// Configures a C++ vtable, RTTI (`_ZTI`), or typeinfo-name (`_ZTS`) static entity with its ABI symbol name and COMDAT weak linkage.
+				export setup_vtable_symbol : comdat_t = {
+					named : std.meta.entity = std.meta.symbols.set_symbol_name(target, group_name)
+					out : std.meta.entity = mark_comdat_weak(named, group_name)
+					_ : _ = std.return(out)
+				}
+
+				// Configures a C++ companion (`C2`, `D2`, or `D0`) function entity with its ABI symbol name and optional COMDAT weak linkage.
+				companion_t : type = (target: std.meta.entity, symbol_name: std.null_terminated_string, is_weak: std.u1) -> std.meta.entity
+				_ : type = compiler.always_comptime(companion_t)
+				export setup_companion_symbol : companion_t = {
+					named : std.meta.entity = std.meta.symbols.set_symbol_name(target, symbol_name)
+					wk_b : block = {
+						r : std.meta.entity = mark_comdat_weak(named, symbol_name)
+						_ : _ = std.block_result(r)
+					}
+					st_b : block = { _ : _ = std.block_result(named) ; }
+					out : std.meta.entity = std.if(is_weak, wk_b, st_b)
+					_ : _ = std.return(out)
+				}
+			}
+		}
+	}
+
+	export abi : namespace = {
+		export cxx : namespace = {
+			// Target C++ ABI policy traits forwarded from `machine.cxx_abi`.
+			export callee_destroys_params : alias = machine.cxx_abi.callee_destroys_params
+			export ctor_returns_this : alias = machine.cxx_abi.ctor_returns_this
+			export is_itanium : alias = machine.cxx_abi.is_itanium
+			export cxx_non_trivial_indirect : alias = machine.cxx_abi.cxx_non_trivial_indirect
+			export cxx_user_ctor_sret : alias = machine.cxx_abi.cxx_user_ctor_sret
+			export cxx_member_sret_after_this : alias = machine.cxx_abi.cxx_member_sret_after_this
+
+			// Entity-driven Itanium C++ mangler compatible with `std.symbols.set_mangler` (`SYM-Mangle`).
+			export mangle : alias = machine.cxx_mangle.mangle
+
+			// Marks an aggregate type as having a user-provided C++ constructor.
+			export mark_user_ctor : std.types.modifier_t = {
+				entity : std.meta.entity = std.meta.entity_of(in)
+				out_entity : std.meta.entity = std.meta.abi.cxx.mark_user_ctor(entity)
+				out : type = std.meta.from_entity(out_entity)
+				_ : _ = std.return(out)
+			}
+
+			// Marks an aggregate type as non-trivial for C++ calls (Itanium hidden `sret` and invisible-ref parameter passing).
+			export mark_non_trivial : std.types.modifier_t = {
+				entity : std.meta.entity = std.meta.entity_of(in)
+				out_entity : std.meta.entity = std.meta.abi.cxx.mark_non_trivial(entity)
+				out : type = std.meta.from_entity(out_entity)
+				_ : _ = std.return(out)
+			}
+
+			// Marks a function declaration as a C++ non-static member function.
+			member_t : type = (T: deduced type, function: T) -> T
+			_ : type = std.types.always_comptime(member_t)
+			_ : type = std.functions.always_inline(member_t)
+			export mark_member : member_t = {
+				entity : std.meta.entity = std.meta.entity_of(function)
+				out_entity : std.meta.entity = std.meta.abi.cxx.mark_member(entity)
+				out : T = std.meta.from_entity(out_entity)
+				_ : _ = std.return(out)
+			}
+
+			// Marks a function or static symbol as weak COMDAT (`STB_WEAK` + `SHT_GROUP` `GRP_COMDAT`).
+			comdat_sym_t : type = (T: deduced type, symbol: T, group_name: std.null_terminated_string) -> T
+			_ : type = std.types.always_comptime(comdat_sym_t)
+			_ : type = std.functions.always_inline(comdat_sym_t)
+			export mark_comdat_weak : comdat_sym_t = {
+				entity : std.meta.entity = std.meta.entity_of(symbol)
+				out_entity : std.meta.entity = std.meta.abi.cxx.mark_comdat_weak(entity, group_name)
+				out : T = std.meta.from_entity(out_entity)
+				_ : _ = std.return(out)
+			}
+
+			// Configures a vtable/RTTI/typeinfo-name static symbol with its mangled name and weak COMDAT linkage.
+			export setup_vtable_symbol : comdat_sym_t = {
+				entity : std.meta.entity = std.meta.entity_of(symbol)
+				out_entity : std.meta.entity = std.meta.abi.cxx.setup_vtable_symbol(entity, group_name)
+				out : T = std.meta.from_entity(out_entity)
+				_ : _ = std.return(out)
+			}
+
+			// Configures a C++ companion (`C2`, `D2`, `D0`) function with its mangled name and optional weak COMDAT linkage.
+			companion_sym_t : type = (T: deduced type, symbol: T, symbol_name: std.null_terminated_string, is_weak: std.u1) -> T
+			_ : type = std.types.always_comptime(companion_sym_t)
+			_ : type = std.functions.always_inline(companion_sym_t)
+			export setup_companion_symbol : companion_sym_t = {
+				entity : std.meta.entity = std.meta.entity_of(symbol)
+				out_entity : std.meta.entity = std.meta.abi.cxx.setup_companion_symbol(entity, symbol_name, is_weak)
+				out : T = std.meta.from_entity(out_entity)
+				_ : _ = std.return(out)
+			}
+		}
+	}
+}

@@ -20,15 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(_WIN32) || defined(__CYGWIN__)
-#  if defined(DOIR_BUILD_SHARED)
-#    define DOIR_API __declspec(dllexport)
-#  elif defined(DOIR_USE_SHARED)
-#    define DOIR_API __declspec(dllimport)
-#  else
-#    define DOIR_API
-#  endif
-#elif defined(__GNUC__) && __GNUC__ >= 4
+#if defined(__GNUC__) && __GNUC__ >= 4
 #  define DOIR_API __attribute__((visibility("default")))
 #else
 #  define DOIR_API

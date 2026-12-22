@@ -657,7 +657,7 @@ private doir.core.positions.Position positionAt(ref const ecrs.context.Context s
 	scope(exit) doir.core.strings.free(strings);
 	engine.strings = &strings;
 
-	enum initial = "unary_t : type = (v: std.u8) -> std.u8\n_ : type = std.types.never_comptime(unary_t)\nafter : type = unary_t\nx : std.u8 = 5\ny : _ = std.copy(std.u8, x)\n";
+	enum initial = "unary_t : type = (v: std.u8) -> std.u8\n_ : type = std.types.never_comptime(unary_t)\nafter : type = unary_t\nx : std.u8 = 5\ny : _ = std.copy(x)\n";
 	immutable file = doir.source.addFile(engine, strings, "t.doir");
 	assert(doir.source.commit(engine, strings, file, initial) == 0, "initial document commits");
 	immutable root = doir.source.rootOf(engine, file);
@@ -680,7 +680,7 @@ private doir.core.positions.Position positionAt(ref const ecrs.context.Context s
 	assert(doir.semantics.runs == beforeSecond, "cached hover runs zero evaluations");
 
 	// Editing x re-runs only x and its reader y, not std/mizu or unary_t.
-	enum edited = "unary_t : type = (v: std.u8) -> std.u8\n_ : type = std.types.never_comptime(unary_t)\nafter : type = unary_t\nx : std.u8 = 7\ny : _ = std.copy(std.u8, x)\n";
+	enum edited = "unary_t : type = (v: std.u8) -> std.u8\n_ : type = std.types.never_comptime(unary_t)\nafter : type = unary_t\nx : std.u8 = 7\ny : _ = std.copy(x)\n";
 	assert(doir.source.commit(engine, strings, file, edited) == 0, "edited document commits");
 	immutable beforeEdit = doir.semantics.runs;
 	fp.string.free(out_);
@@ -689,7 +689,7 @@ private doir.core.positions.Position positionAt(ref const ecrs.context.Context s
 	assert(doir.semantics.runs - beforeEdit <= 3, "only the edited declaration and its readers re-ran");
 
 	// Deleting the modifier line strips never_comptime on the next hover.
-	enum removedMod = "unary_t : type = (v: std.u8) -> std.u8\nafter : type = unary_t\nx : std.u8 = 7\ny : _ = std.copy(std.u8, x)\n";
+	enum removedMod = "unary_t : type = (v: std.u8) -> std.u8\nafter : type = unary_t\nx : std.u8 = 7\ny : _ = std.copy(x)\n";
 	assert(doir.source.commit(engine, strings, file, removedMod) == 0, "document without modifier commits");
 	immutable afterRemovedByte = doir.core.locations.rootRange(store, ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[1]).get.start;
 	fp.string.free(out_);

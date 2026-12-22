@@ -1,0 +1,777 @@
+// Opt-in persistent, reference-counted balanced text rope (`fp.rope`) built on `std.fat_pointers`.
+// Supports O(1) snapshot sharing, O(log n) edits, O(log n) byte/line lookups, and pluggable allocators.
+
+export fp : namespace = {
+	export rope : namespace = {
+		// Maximum bytes stored in a single leaf chunk.
+		export max_leaf : std.pointer_sized = 512
+
+		// Persistent reference-counted rope node (leaf when `left == null && right == null`, internal branch otherwise).
+		export node : type = {
+			self_ptr : type = std.types.pointer(std.types.self)
+			ref_count : std.pointer_sized
+			height : std.u32
+			byte_len : std.pointer_sized
+			newline_count : std.pointer_sized
+			left : self_ptr
+			right : self_ptr
+			leaf_bytes : std.byte_pointer
+		}
+		export node_pointer : type = std.types.pointer(node)
+
+		// Handle to an immutable text rope snapshot; release every owned handle with `free`.
+		export rope_handle : type = {
+			root : node_pointer
+			allocator : std.fat_pointers.allocator_fn
+		}
+
+		// Pair returned by `split`: `left` holds bytes `[0..offset)` and `right` holds `[offset..size)`.
+		export split_result : type = {
+			left : rope_handle
+			right : rope_handle
+		}
+
+		internal f_rc : std.meta.entity = std.meta.entity_of(node.ref_count)
+		internal f_ht : std.meta.entity = std.meta.entity_of(node.height)
+		internal f_len : std.meta.entity = std.meta.entity_of(node.byte_len)
+		internal f_nl : std.meta.entity = std.meta.entity_of(node.newline_count)
+		internal f_left : std.meta.entity = std.meta.entity_of(node.left)
+		internal f_right : std.meta.entity = std.meta.entity_of(node.right)
+		internal f_leaf : std.meta.entity = std.meta.entity_of(node.leaf_bytes)
+		internal f_hroot : std.meta.entity = std.meta.entity_of(rope_handle.root)
+		internal f_halloc : std.meta.entity = std.meta.entity_of(rope_handle.allocator)
+		internal ps_ptr : type = std.types.pointer(std.pointer_sized)
+		internal np_ptr : type = std.types.pointer(node_pointer)
+
+		// Counts `'\n'` bytes in `(bytes, len)`.
+		internal count_newlines : (bytes: std.byte_pointer, len: std.pointer_sized) -> std.pointer_sized = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			nl_c : std.u8 = 10
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			nl : std.u8 = std.comptime_to_runtime_if_needed(nl_c)
+			i_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+			cnt_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_c, zero)
+			_ : std.pointer_sized = std.pointers.store(cnt_c, zero)
+			cond : block = {
+				idx : std.pointer_sized = std.pointers.load(i_c)
+				more : std.u1 = std.integer.is_less(idx, len)
+				_ : _ = std.block_result(more)
+			}
+			body : block = {
+				idx : std.pointer_sized = std.pointers.load(i_c)
+				off : std.pointer_difference = std.reinterpret_bits(idx)
+				p : std.byte_pointer = std.pointers.offset(bytes, off)
+				b : std.u8 = std.pointers.load(p)
+				is_nl : std.u1 = std.integer.is_equal(b, nl)
+				inc_b : block = {
+					c : std.pointer_sized = std.pointers.load(cnt_c)
+					nc : std.pointer_sized = std.integer.add(c, one)
+					_ : std.pointer_sized = std.pointers.store(cnt_c, nc)
+					_ : _ = std.block_result(std.nothing)
+				}
+				nop_b : block = { _ : _ = std.block_result(std.nothing) }
+				_ : void = std.if(is_nl, inc_b, nop_b)
+				nxt : std.pointer_sized = std.integer.add(idx, one)
+				_ : std.pointer_sized = std.pointers.store(i_c, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : std.pointer_sized = std.pointers.load(cnt_c)
+			_ : _ = std.return(out)
+		}
+
+		// Increments `n`'s reference count when `n` is non-null.
+		internal retain_node : (n: node_pointer) -> void = {
+			nil : std.u1 = std.pointers.is_null(n)
+			nop_b : block = { _ : _ = std.block_result(std.nothing) }
+			inc_b : block = {
+				one_c : std.pointer_sized = 1
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				rc : std.pointer_sized = std.pointers.load_field(n, f_rc)
+				nrc : std.pointer_sized = std.integer.add(rc, one)
+				_ : std.pointer_sized = std.pointers.store_field(n, f_rc, nrc)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(nil, nop_b, inc_b)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Decrements `n`'s reference count and frees its subtree when reaching zero.
+		internal release_node : (n: node_pointer, alloc: std.fat_pointers.allocator_fn) -> void = {
+			nil : std.u1 = std.pointers.is_null(n)
+			nop_b : block = { _ : _ = std.block_result(std.nothing) }
+			dec_b : block = {
+				one_c : std.pointer_sized = 1
+				z_c : std.pointer_sized = 0
+				one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+				zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+				rc : std.pointer_sized = std.pointers.load_field(n, f_rc)
+				nrc : std.pointer_sized = std.integer.subtract(rc, one)
+				_ : std.pointer_sized = std.pointers.store_field(n, f_rc, nrc)
+				dead : std.u1 = std.integer.is_equal(nrc, zero)
+				drop_b : block = {
+					l : node_pointer = std.pointers.load_field(n, f_left)
+					r : node_pointer = std.pointers.load_field(n, f_right)
+					lb : std.byte_pointer = std.pointers.load_field(n, f_leaf)
+					_ : void = release_node(l, alloc)
+					_ : void = release_node(r, alloc)
+					_ : void = std.fat_pointers.free_with(lb, alloc)
+					_ : void = std.fat_pointers.free_with(n, alloc)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(dead, drop_b, nop_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(nil, nop_b, dec_b)
+			_ : _ = std.return(std.nothing)
+		}
+
+		internal node_height : (n: node_pointer) -> std.u32 = {
+			z32_c : std.u32 = 0
+			z32 : std.u32 = std.comptime_to_runtime_if_needed(z32_c)
+			nil : std.u1 = std.pointers.is_null(n)
+			nil_b : block = { _ : _ = std.block_result(z32) }
+			ok_b : block = {
+				h : std.u32 = std.pointers.load_field(n, f_ht)
+				_ : _ = std.block_result(h)
+			}
+			out : std.u32 = std.if(nil, nil_b, ok_b)
+			_ : _ = std.return(out)
+		}
+
+		internal node_len : (n: node_pointer) -> std.pointer_sized = {
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			nil : std.u1 = std.pointers.is_null(n)
+			nil_b : block = { _ : _ = std.block_result(zero) }
+			ok_b : block = {
+				l : std.pointer_sized = std.pointers.load_field(n, f_len)
+				_ : _ = std.block_result(l)
+			}
+			out : std.pointer_sized = std.if(nil, nil_b, ok_b)
+			_ : _ = std.return(out)
+		}
+
+		internal node_newlines : (n: node_pointer) -> std.pointer_sized = {
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			nil : std.u1 = std.pointers.is_null(n)
+			nil_b : block = { _ : _ = std.block_result(zero) }
+			ok_b : block = {
+				c : std.pointer_sized = std.pointers.load_field(n, f_nl)
+				_ : _ = std.block_result(c)
+			}
+			out : std.pointer_sized = std.if(nil, nil_b, ok_b)
+			_ : _ = std.return(out)
+		}
+
+		// Allocates a leaf node copying `(bytes, len)` (caller ensures `0 < len <= max_leaf`).
+		internal make_leaf : (bytes: std.byte_pointer, len: std.pointer_sized, alloc: std.fat_pointers.allocator_fn) -> node_pointer = {
+			one_c : std.pointer_sized = 1
+			one32_c : std.u32 = 1
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			one32 : std.u32 = std.comptime_to_runtime_if_needed(one32_c)
+			nil_c : node_pointer = std.pointers.null()
+			nil : node_pointer = std.comptime_to_runtime_if_needed(nil_c)
+			n : node_pointer = std.fat_pointers.allocate_with(one, alloc)
+			n_bad : std.u1 = std.pointers.is_null(n)
+			fail_b : block = { _ : _ = std.block_result(nil) }
+			ok_n : block = {
+				buf : std.byte_pointer = std.fat_pointers.allocate_with(len, alloc)
+				b_bad : std.u1 = std.pointers.is_null(buf)
+				drop_n : block = {
+					_ : void = std.fat_pointers.free_with(n, alloc)
+					_ : _ = std.block_result(nil)
+				}
+				fill_b : block = {
+					_ : std.byte_pointer = std.memory.copy(buf, bytes, len)
+					nls : std.pointer_sized = count_newlines(buf, len)
+					_ : std.pointer_sized = std.pointers.store_field(n, f_rc, one)
+					_ : std.u32 = std.pointers.store_field(n, f_ht, one32)
+					_ : std.pointer_sized = std.pointers.store_field(n, f_len, len)
+					_ : std.pointer_sized = std.pointers.store_field(n, f_nl, nls)
+					_ : node_pointer = std.pointers.store_field(n, f_left, nil)
+					_ : node_pointer = std.pointers.store_field(n, f_right, nil)
+					_ : std.byte_pointer = std.pointers.store_field(n, f_leaf, buf)
+					_ : _ = std.block_result(n)
+				}
+				r : node_pointer = std.if(b_bad, drop_n, fill_b)
+				_ : _ = std.block_result(r)
+			}
+			out : node_pointer = std.if(n_bad, fail_b, ok_n)
+			_ : _ = std.return(out)
+		}
+
+		// Allocates an internal branch node owning fresh references to `left` and `right`.
+		internal make_branch : (left: node_pointer, right: node_pointer, alloc: std.fat_pointers.allocator_fn) -> node_pointer = {
+			one_c : std.pointer_sized = 1
+			one32_c : std.u32 = 1
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			one32 : std.u32 = std.comptime_to_runtime_if_needed(one32_c)
+			nil_c : node_pointer = std.pointers.null()
+			nil : node_pointer = std.comptime_to_runtime_if_needed(nil_c)
+			nil_bp_c : std.byte_pointer = std.pointers.null()
+			nil_bp : std.byte_pointer = std.comptime_to_runtime_if_needed(nil_bp_c)
+			n : node_pointer = std.fat_pointers.allocate_with(one, alloc)
+			n_bad : std.u1 = std.pointers.is_null(n)
+			fail_b : block = { _ : _ = std.block_result(nil) }
+			ok_b : block = {
+				_ : void = retain_node(left)
+				_ : void = retain_node(right)
+				hl : std.u32 = node_height(left)
+				hr : std.u32 = node_height(right)
+				mh : std.u32 = std.integer.maximum(hl, hr)
+				nh : std.u32 = std.integer.add(mh, one32)
+				ll : std.pointer_sized = node_len(left)
+				rl : std.pointer_sized = node_len(right)
+				tl : std.pointer_sized = std.integer.add(ll, rl)
+				lnl : std.pointer_sized = node_newlines(left)
+				rnl : std.pointer_sized = node_newlines(right)
+				tnl : std.pointer_sized = std.integer.add(lnl, rnl)
+				_ : std.pointer_sized = std.pointers.store_field(n, f_rc, one)
+				_ : std.u32 = std.pointers.store_field(n, f_ht, nh)
+				_ : std.pointer_sized = std.pointers.store_field(n, f_len, tl)
+				_ : std.pointer_sized = std.pointers.store_field(n, f_nl, tnl)
+				_ : node_pointer = std.pointers.store_field(n, f_left, left)
+				_ : node_pointer = std.pointers.store_field(n, f_right, right)
+				_ : std.byte_pointer = std.pointers.store_field(n, f_leaf, nil_bp)
+				_ : _ = std.block_result(n)
+			}
+			out : node_pointer = std.if(n_bad, fail_b, ok_b)
+			_ : _ = std.return(out)
+		}
+
+		// Builds a balanced node tree from `(bytes, len)` splitting chunks > `max_leaf`.
+		internal build_tree : (bytes: std.byte_pointer, len: std.pointer_sized, alloc: std.fat_pointers.allocator_fn) -> node_pointer = {
+			z_c : std.pointer_sized = 0
+			two_c : std.pointer_sized = 2
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			two : std.pointer_sized = std.comptime_to_runtime_if_needed(two_c)
+			lim : std.pointer_sized = std.comptime_to_runtime_if_needed(max_leaf)
+			nil_c : node_pointer = std.pointers.null()
+			nil : node_pointer = std.comptime_to_runtime_if_needed(nil_c)
+			is_emp : std.u1 = std.integer.is_equal(len, zero)
+			emp_b : block = { _ : _ = std.block_result(nil) }
+			non_emp : block = {
+				fits : std.u1 = std.integer.is_less_equal(len, lim)
+				leaf_b : block = {
+					lf : node_pointer = make_leaf(bytes, len, alloc)
+					_ : _ = std.block_result(lf)
+				}
+				split_b : block = {
+					mid : std.pointer_sized = std.integer.divide(len, two)
+					rem : std.pointer_sized = std.integer.subtract(len, mid)
+					off : std.pointer_difference = std.reinterpret_bits(mid)
+					rbytes : std.byte_pointer = std.pointers.offset(bytes, off)
+					ln : node_pointer = build_tree(bytes, mid, alloc)
+					rn : node_pointer = build_tree(rbytes, rem, alloc)
+					br : node_pointer = make_branch(ln, rn, alloc)
+					_ : void = release_node(ln, alloc)
+					_ : void = release_node(rn, alloc)
+					_ : _ = std.block_result(br)
+				}
+				r : node_pointer = std.if(fits, leaf_b, split_b)
+				_ : _ = std.block_result(r)
+			}
+			out : node_pointer = std.if(is_emp, emp_b, non_emp)
+			_ : _ = std.return(out)
+		}
+
+		// Concatenates two persistent subtrees with AVL rebalancing; caller retains ownership of `a` and `b`.
+		internal join_nodes : (a: node_pointer, b: node_pointer, alloc: std.fat_pointers.allocator_fn) -> node_pointer = {
+			a_nil : std.u1 = std.pointers.is_null(a)
+			ret_b : block = {
+				_ : void = retain_node(b)
+				_ : _ = std.block_result(b)
+			}
+			a_ok : block = {
+				b_nil : std.u1 = std.pointers.is_null(b)
+				ret_a : block = {
+					_ : void = retain_node(a)
+					_ : _ = std.block_result(a)
+				}
+				both_ok : block = {
+					one32_c : std.u32 = 1
+					one32 : std.u32 = std.comptime_to_runtime_if_needed(one32_c)
+					ha : std.u32 = node_height(a)
+					hb : std.u32 = node_height(b)
+					hb_p1 : std.u32 = std.integer.add(hb, one32)
+					ha_p1 : std.u32 = std.integer.add(ha, one32)
+					a_tall : std.u1 = std.integer.is_greater(ha, hb_p1)
+					a_tall_b : block = {
+						al : node_pointer = std.pointers.load_field(a, f_left)
+						ar : node_pointer = std.pointers.load_field(a, f_right)
+						nr : node_pointer = join_nodes(ar, b, alloc)
+						res : node_pointer = make_branch(al, nr, alloc)
+						_ : void = release_node(nr, alloc)
+						_ : _ = std.block_result(res)
+					}
+					not_a_tall : block = {
+						b_tall : std.u1 = std.integer.is_greater(hb, ha_p1)
+						b_tall_b : block = {
+							bl : node_pointer = std.pointers.load_field(b, f_left)
+							br : node_pointer = std.pointers.load_field(b, f_right)
+							nl : node_pointer = join_nodes(a, bl, alloc)
+							res : node_pointer = make_branch(nl, br, alloc)
+							_ : void = release_node(nl, alloc)
+							_ : _ = std.block_result(res)
+						}
+						bal_b : block = {
+							res : node_pointer = make_branch(a, b, alloc)
+							_ : _ = std.block_result(res)
+						}
+						r : node_pointer = std.if(b_tall, b_tall_b, bal_b)
+						_ : _ = std.block_result(r)
+					}
+					r : node_pointer = std.if(a_tall, a_tall_b, not_a_tall)
+					_ : _ = std.block_result(r)
+				}
+				r : node_pointer = std.if(b_nil, ret_a, both_ok)
+				_ : _ = std.block_result(r)
+			}
+			out : node_pointer = std.if(a_nil, ret_b, a_ok)
+			_ : _ = std.return(out)
+		}
+
+		// Splits node `n` at `offset`, writing newly owned left/right root pointers into `*out_l` and `*out_r`.
+		internal split_node : (n: node_pointer, offset: std.pointer_sized, out_l: np_ptr, out_r: np_ptr, alloc: std.fat_pointers.allocator_fn) -> void = {
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			nil_c : node_pointer = std.pointers.null()
+			nil : node_pointer = std.comptime_to_runtime_if_needed(nil_c)
+			is_nil : std.u1 = std.pointers.is_null(n)
+			nil_b : block = {
+				_ : node_pointer = std.pointers.store(out_l, nil)
+				_ : node_pointer = std.pointers.store(out_r, nil)
+				_ : _ = std.block_result(std.nothing)
+			}
+			ok_b : block = {
+				len : std.pointer_sized = node_len(n)
+				at_z : std.u1 = std.integer.is_equal(offset, zero)
+				z_b : block = {
+					_ : void = retain_node(n)
+					_ : node_pointer = std.pointers.store(out_l, nil)
+					_ : node_pointer = std.pointers.store(out_r, n)
+					_ : _ = std.block_result(std.nothing)
+				}
+				nz_b : block = {
+					at_end : std.u1 = std.integer.is_greater_equal(offset, len)
+					end_b : block = {
+						_ : void = retain_node(n)
+						_ : node_pointer = std.pointers.store(out_l, n)
+						_ : node_pointer = std.pointers.store(out_r, nil)
+						_ : _ = std.block_result(std.nothing)
+					}
+					mid_b : block = {
+						l : node_pointer = std.pointers.load_field(n, f_left)
+						r : node_pointer = std.pointers.load_field(n, f_right)
+						is_leaf : std.u1 = std.pointers.is_null(l)
+						leaf_b : block = {
+							lb : std.byte_pointer = std.pointers.load_field(n, f_leaf)
+							rem : std.pointer_sized = std.integer.subtract(len, offset)
+							off : std.pointer_difference = std.reinterpret_bits(offset)
+							rb : std.byte_pointer = std.pointers.offset(lb, off)
+							ln : node_pointer = make_leaf(lb, offset, alloc)
+							rn : node_pointer = make_leaf(rb, rem, alloc)
+							_ : node_pointer = std.pointers.store(out_l, ln)
+							_ : node_pointer = std.pointers.store(out_r, rn)
+							_ : _ = std.block_result(std.nothing)
+						}
+						br_b : block = {
+							llen : std.pointer_sized = node_len(l)
+							in_left : std.u1 = std.integer.is_less(offset, llen)
+							left_b : block = {
+								sl : np_ptr = std.stack.allocate(node_pointer)
+								sr : np_ptr = std.stack.allocate(node_pointer)
+								_ : void = split_node(l, offset, sl, sr, alloc)
+								sl_v : node_pointer = std.pointers.load(sl)
+								sr_v : node_pointer = std.pointers.load(sr)
+								joined_r : node_pointer = join_nodes(sr_v, r, alloc)
+								_ : void = release_node(sr_v, alloc)
+								_ : node_pointer = std.pointers.store(out_l, sl_v)
+								_ : node_pointer = std.pointers.store(out_r, joined_r)
+								_ : _ = std.block_result(std.nothing)
+							}
+							right_b : block = {
+								roff : std.pointer_sized = std.integer.subtract(offset, llen)
+								sl : np_ptr = std.stack.allocate(node_pointer)
+								sr : np_ptr = std.stack.allocate(node_pointer)
+								_ : void = split_node(r, roff, sl, sr, alloc)
+								sl_v : node_pointer = std.pointers.load(sl)
+								sr_v : node_pointer = std.pointers.load(sr)
+								joined_l : node_pointer = join_nodes(l, sl_v, alloc)
+								_ : void = release_node(sl_v, alloc)
+								_ : node_pointer = std.pointers.store(out_l, joined_l)
+								_ : node_pointer = std.pointers.store(out_r, sr_v)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(in_left, left_b, right_b)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(is_leaf, leaf_b, br_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(at_end, end_b, mid_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(at_z, z_b, nz_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_nil, nil_b, ok_b)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Creates a new rope snapshot from `(bytes, len)` using pluggable allocator `alloc`.
+		export create_with : (bytes: std.byte_pointer, len: std.pointer_sized, alloc: std.fat_pointers.allocator_fn) -> rope_handle = {
+			root : node_pointer = build_tree(bytes, len, alloc)
+			out : rope_handle = rope_handle(root, alloc)
+			_ : _ = std.return(out)
+		}
+
+		// Creates a new rope snapshot from `(bytes, len)` using `std.fat_pointers.default_allocator`.
+		export create : (bytes: std.byte_pointer, len: std.pointer_sized) -> rope_handle = {
+			def_c : std.fat_pointers.allocator_fn = std.functions.address(std.fat_pointers.default_allocator)
+			def : std.fat_pointers.allocator_fn = std.comptime_to_runtime_if_needed(def_c)
+			out : rope_handle = create_with(bytes, len, def)
+			_ : _ = std.return(out)
+		}
+
+		// Creates an O(1) shared snapshot handle referencing the same persistent tree as `h`.
+		export share : (h: rope_handle) -> rope_handle = {
+			root : node_pointer = std.extract_field(h, f_hroot)
+			alloc : std.fat_pointers.allocator_fn = std.extract_field(h, f_halloc)
+			_ : void = retain_node(root)
+			out : rope_handle = rope_handle(root, alloc)
+			_ : _ = std.return(out)
+		}
+
+		// Releases one owner reference to `h`.
+		export free : (h: rope_handle) -> void = {
+			root : node_pointer = std.extract_field(h, f_hroot)
+			alloc : std.fat_pointers.allocator_fn = std.extract_field(h, f_halloc)
+			_ : void = release_node(root, alloc)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Returns the total byte length of `h` in O(1).
+		export size : (h: rope_handle) -> std.pointer_sized = {
+			root : node_pointer = std.extract_field(h, f_hroot)
+			out : std.pointer_sized = node_len(root)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the number of `'\n'` line breaks in `h` in O(1).
+		export newline_count : (h: rope_handle) -> std.pointer_sized = {
+			root : node_pointer = std.extract_field(h, f_hroot)
+			out : std.pointer_sized = node_newlines(root)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the byte at `index` (`index < size(h)`) in O(log n).
+		export byte_at : (h: rope_handle, index: std.pointer_sized) -> std.u8 = {
+			root : node_pointer = std.extract_field(h, f_hroot)
+			cur_c : np_ptr = std.stack.allocate(node_pointer)
+			off_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : node_pointer = std.pointers.store(cur_c, root)
+			_ : std.pointer_sized = std.pointers.store(off_c, index)
+			cond : block = {
+				cur : node_pointer = std.pointers.load(cur_c)
+				l : node_pointer = std.pointers.load_field(cur, f_left)
+				l_nil : std.u1 = std.pointers.is_null(l)
+				is_br : std.u1 = std.logical_not(l_nil)
+				_ : _ = std.block_result(is_br)
+			}
+			body : block = {
+				cur : node_pointer = std.pointers.load(cur_c)
+				off : std.pointer_sized = std.pointers.load(off_c)
+				l : node_pointer = std.pointers.load_field(cur, f_left)
+				r : node_pointer = std.pointers.load_field(cur, f_right)
+				llen : std.pointer_sized = node_len(l)
+				go_l : std.u1 = std.integer.is_less(off, llen)
+				lb : block = {
+					_ : node_pointer = std.pointers.store(cur_c, l)
+					_ : _ = std.block_result(std.nothing)
+				}
+				rb : block = {
+					noff : std.pointer_sized = std.integer.subtract(off, llen)
+					_ : std.pointer_sized = std.pointers.store(off_c, noff)
+					_ : node_pointer = std.pointers.store(cur_c, r)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(go_l, lb, rb)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			leaf : node_pointer = std.pointers.load(cur_c)
+			off : std.pointer_sized = std.pointers.load(off_c)
+			bytes : std.byte_pointer = std.pointers.load_field(leaf, f_leaf)
+			diff : std.pointer_difference = std.reinterpret_bits(off)
+			p : std.byte_pointer = std.pointers.offset(bytes, diff)
+			out : std.u8 = std.pointers.load(p)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the 0-based line index containing `byte_offset` in O(log n).
+		export line_of : (h: rope_handle, byte_offset: std.pointer_sized) -> std.pointer_sized = {
+			z_c : std.pointer_sized = 0
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			root : node_pointer = std.extract_field(h, f_hroot)
+			is_nil : std.u1 = std.pointers.is_null(root)
+			nil_b : block = { _ : _ = std.block_result(zero) }
+			walk_b : block = {
+				cur_c : np_ptr = std.stack.allocate(node_pointer)
+				off_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				line_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : node_pointer = std.pointers.store(cur_c, root)
+				_ : std.pointer_sized = std.pointers.store(off_c, byte_offset)
+				_ : std.pointer_sized = std.pointers.store(line_c, zero)
+				cond : block = {
+					cur : node_pointer = std.pointers.load(cur_c)
+					l : node_pointer = std.pointers.load_field(cur, f_left)
+					l_nil : std.u1 = std.pointers.is_null(l)
+				is_br : std.u1 = std.logical_not(l_nil)
+					_ : _ = std.block_result(is_br)
+				}
+				body : block = {
+					cur : node_pointer = std.pointers.load(cur_c)
+					off : std.pointer_sized = std.pointers.load(off_c)
+					l : node_pointer = std.pointers.load_field(cur, f_left)
+					r : node_pointer = std.pointers.load_field(cur, f_right)
+					llen : std.pointer_sized = node_len(l)
+					go_l : std.u1 = std.integer.is_less(off, llen)
+					lb : block = {
+						_ : node_pointer = std.pointers.store(cur_c, l)
+						_ : _ = std.block_result(std.nothing)
+					}
+					rb : block = {
+						lnl : std.pointer_sized = node_newlines(l)
+						cur_l : std.pointer_sized = std.pointers.load(line_c)
+						nl : std.pointer_sized = std.integer.add(cur_l, lnl)
+						noff : std.pointer_sized = std.integer.subtract(off, llen)
+						_ : std.pointer_sized = std.pointers.store(line_c, nl)
+						_ : std.pointer_sized = std.pointers.store(off_c, noff)
+						_ : node_pointer = std.pointers.store(cur_c, r)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(go_l, lb, rb)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				leaf : node_pointer = std.pointers.load(cur_c)
+				off : std.pointer_sized = std.pointers.load(off_c)
+				llen : std.pointer_sized = node_len(leaf)
+				clamped : std.pointer_sized = std.integer.minimum(off, llen)
+				bytes : std.byte_pointer = std.pointers.load_field(leaf, f_leaf)
+				in_leaf : std.pointer_sized = count_newlines(bytes, clamped)
+				base_l : std.pointer_sized = std.pointers.load(line_c)
+				res : std.pointer_sized = std.integer.add(base_l, in_leaf)
+				_ : _ = std.block_result(res)
+			}
+			out : std.pointer_sized = std.if(is_nil, nil_b, walk_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the starting byte offset of 0-based `line_index` in O(log n).
+		export line_start : (h: rope_handle, line_index: std.pointer_sized) -> std.pointer_sized = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			nl_c : std.u8 = 10
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			nl : std.u8 = std.comptime_to_runtime_if_needed(nl_c)
+			root : node_pointer = std.extract_field(h, f_hroot)
+			is_z : std.u1 = std.integer.is_equal(line_index, zero)
+			is_nil : std.u1 = std.pointers.is_null(root)
+			early : std.u1 = std.logical_or(is_z, is_nil)
+			ret_z : block = { _ : _ = std.block_result(zero) }
+			walk_b : block = {
+				cur_c : np_ptr = std.stack.allocate(node_pointer)
+				rem_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				off_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : node_pointer = std.pointers.store(cur_c, root)
+				_ : std.pointer_sized = std.pointers.store(rem_c, line_index)
+				_ : std.pointer_sized = std.pointers.store(off_c, zero)
+				cond : block = {
+					cur : node_pointer = std.pointers.load(cur_c)
+					l : node_pointer = std.pointers.load_field(cur, f_left)
+					l_nil : std.u1 = std.pointers.is_null(l)
+				is_br : std.u1 = std.logical_not(l_nil)
+					_ : _ = std.block_result(is_br)
+				}
+				body : block = {
+					cur : node_pointer = std.pointers.load(cur_c)
+					rem : std.pointer_sized = std.pointers.load(rem_c)
+					l : node_pointer = std.pointers.load_field(cur, f_left)
+					r : node_pointer = std.pointers.load_field(cur, f_right)
+					lnl : std.pointer_sized = node_newlines(l)
+					in_l : std.u1 = std.integer.is_less_equal(rem, lnl)
+					lb : block = {
+						_ : node_pointer = std.pointers.store(cur_c, l)
+						_ : _ = std.block_result(std.nothing)
+					}
+					rb : block = {
+						llen : std.pointer_sized = node_len(l)
+						cur_off : std.pointer_sized = std.pointers.load(off_c)
+						noff : std.pointer_sized = std.integer.add(cur_off, llen)
+						nrem : std.pointer_sized = std.integer.subtract(rem, lnl)
+						_ : std.pointer_sized = std.pointers.store(off_c, noff)
+						_ : std.pointer_sized = std.pointers.store(rem_c, nrem)
+						_ : node_pointer = std.pointers.store(cur_c, r)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(in_l, lb, rb)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				leaf : node_pointer = std.pointers.load(cur_c)
+				llen : std.pointer_sized = node_len(leaf)
+				bytes : std.byte_pointer = std.pointers.load_field(leaf, f_leaf)
+				i_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(i_c, zero)
+				scond : block = {
+					rem : std.pointer_sized = std.pointers.load(rem_c)
+					idx : std.pointer_sized = std.pointers.load(i_c)
+					need : std.u1 = std.integer.is_greater(rem, zero)
+					in_b : std.u1 = std.integer.is_less(idx, llen)
+					go : std.u1 = std.logical_and(need, in_b)
+					_ : _ = std.block_result(go)
+				}
+				sbody : block = {
+					idx : std.pointer_sized = std.pointers.load(i_c)
+					diff : std.pointer_difference = std.reinterpret_bits(idx)
+					p : std.byte_pointer = std.pointers.offset(bytes, diff)
+					b : std.u8 = std.pointers.load(p)
+					hit : std.u1 = std.integer.is_equal(b, nl)
+					dec_b : block = {
+						r : std.pointer_sized = std.pointers.load(rem_c)
+						nr : std.pointer_sized = std.integer.subtract(r, one)
+						_ : std.pointer_sized = std.pointers.store(rem_c, nr)
+						_ : _ = std.block_result(std.nothing)
+					}
+					nop_b : block = { _ : _ = std.block_result(std.nothing) }
+					_ : void = std.if(hit, dec_b, nop_b)
+					nxt : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_c, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(scond, sbody)
+				base_off : std.pointer_sized = std.pointers.load(off_c)
+				in_off : std.pointer_sized = std.pointers.load(i_c)
+				res : std.pointer_sized = std.integer.add(base_off, in_off)
+				_ : _ = std.block_result(res)
+			}
+			out : std.pointer_sized = std.if(early, ret_z, walk_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` when bytes `[offset .. offset + len)` of `h` equal `(expected, len)`.
+		export equal_at : (h: rope_handle, offset: std.pointer_sized, expected: std.byte_pointer, len: std.pointer_sized) -> std.u1 = {
+			z_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : std.pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			t_rt : std.u1 = std.comptime_to_runtime_if_needed(std.true)
+			f_rt : std.u1 = std.comptime_to_runtime_if_needed(std.false)
+			sz : std.pointer_sized = size(h)
+			ov : std.u1 = std.would_overflow.add(offset, len)
+			end : std.pointer_sized = std.integer.add(offset, len)
+			in_b : std.u1 = std.integer.is_less_equal(end, sz)
+			not_ov : std.u1 = std.logical_not(ov)
+			can : std.u1 = std.logical_and(not_ov, in_b)
+			no_b : block = { _ : _ = std.block_result(f_rt) }
+			cmp_b : block = {
+				u1_ptr : type = std.types.pointer(std.u1)
+				i_c : ps_ptr = std.stack.allocate(std.pointer_sized)
+				ok_c : u1_ptr = std.stack.allocate(std.u1)
+				_ : std.pointer_sized = std.pointers.store(i_c, zero)
+				_ : std.u1 = std.pointers.store(ok_c, t_rt)
+				cond : block = {
+					ok : std.u1 = std.pointers.load(ok_c)
+					idx : std.pointer_sized = std.pointers.load(i_c)
+					more : std.u1 = std.integer.is_less(idx, len)
+					go : std.u1 = std.logical_and(ok, more)
+					_ : _ = std.block_result(go)
+				}
+				body : block = {
+					idx : std.pointer_sized = std.pointers.load(i_c)
+					pos : std.pointer_sized = std.integer.add(offset, idx)
+					got : std.u8 = byte_at(h, pos)
+					diff : std.pointer_difference = std.reinterpret_bits(idx)
+					pe : std.byte_pointer = std.pointers.offset(expected, diff)
+					want : std.u8 = std.pointers.load(pe)
+					eq : std.u1 = std.integer.is_equal(got, want)
+					keep_b : block = { _ : _ = std.block_result(std.nothing) }
+					fail_b : block = {
+						_ : std.u1 = std.pointers.store(ok_c, f_rt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(eq, keep_b, fail_b)
+					nxt : std.pointer_sized = std.integer.add(idx, one)
+					_ : std.pointer_sized = std.pointers.store(i_c, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, body)
+				res : std.u1 = std.pointers.load(ok_c)
+				_ : _ = std.block_result(res)
+			}
+			out : std.u1 = std.if(can, cmp_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Concatenates snapshots `a` and `b` into a new persistent snapshot without modifying either input.
+		export concat : (a: rope_handle, b: rope_handle) -> rope_handle = {
+			ra : node_pointer = std.extract_field(a, f_hroot)
+			rb : node_pointer = std.extract_field(b, f_hroot)
+			alloc : std.fat_pointers.allocator_fn = std.extract_field(a, f_halloc)
+			joined : node_pointer = join_nodes(ra, rb, alloc)
+			out : rope_handle = rope_handle(joined, alloc)
+			_ : _ = std.return(out)
+		}
+
+		// Splits snapshot `h` at `offset` into two independent persistent snapshots without modifying `h`.
+		export split : (h: rope_handle, offset: std.pointer_sized) -> split_result = {
+			root : node_pointer = std.extract_field(h, f_hroot)
+			alloc : std.fat_pointers.allocator_fn = std.extract_field(h, f_halloc)
+			ol : np_ptr = std.stack.allocate(node_pointer)
+			or_p : np_ptr = std.stack.allocate(node_pointer)
+			_ : void = split_node(root, offset, ol, or_p, alloc)
+			lv : node_pointer = std.pointers.load(ol)
+			rv : node_pointer = std.pointers.load(or_p)
+			lh : rope_handle = rope_handle(lv, alloc)
+			rh : rope_handle = rope_handle(rv, alloc)
+			out : split_result = split_result(lh, rh)
+			_ : _ = std.return(out)
+		}
+
+		// Replaces byte range `[start..end)` of `h` with `(replacement, rep_len)` in O(log n), returning a new persistent snapshot.
+		export edit : (h: rope_handle, start: std.pointer_sized, end: std.pointer_sized, replacement: std.byte_pointer, rep_len: std.pointer_sized) -> rope_handle = {
+			root : node_pointer = std.extract_field(h, f_hroot)
+			alloc : std.fat_pointers.allocator_fn = std.extract_field(h, f_halloc)
+			l1 : np_ptr = std.stack.allocate(node_pointer)
+			r1 : np_ptr = std.stack.allocate(node_pointer)
+			l2 : np_ptr = std.stack.allocate(node_pointer)
+			r2 : np_ptr = std.stack.allocate(node_pointer)
+			_ : void = split_node(root, start, l1, r1, alloc)
+			prefix : node_pointer = std.pointers.load(l1)
+			tail0 : node_pointer = std.pointers.load(r1)
+			del_len : std.pointer_sized = std.integer.subtract(end, start)
+			_ : void = split_node(tail0, del_len, l2, r2, alloc)
+			dropped : node_pointer = std.pointers.load(l2)
+			suffix : node_pointer = std.pointers.load(r2)
+			_ : void = release_node(tail0, alloc)
+			_ : void = release_node(dropped, alloc)
+			mid : node_pointer = build_tree(replacement, rep_len, alloc)
+			left_mid : node_pointer = join_nodes(prefix, mid, alloc)
+			full : node_pointer = join_nodes(left_mid, suffix, alloc)
+			_ : void = release_node(prefix, alloc)
+			_ : void = release_node(mid, alloc)
+			_ : void = release_node(left_mid, alloc)
+			_ : void = release_node(suffix, alloc)
+			out : rope_handle = rope_handle(full, alloc)
+			_ : _ = std.return(out)
+		}
+	}
+}

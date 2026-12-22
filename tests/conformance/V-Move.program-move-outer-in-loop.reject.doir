@@ -1,0 +1,16 @@
+// V-Move: moving an outer binding inside a loop body flows along the loop back-edge and is ill-formed.
+bad_loop : (v: std.u8) -> std.u8 = {
+	c1 : std.u1 = 1
+	go : std.u1 = std.comptime_to_runtime(c1)
+	cond_b : block = { _ : _ = std.block_result(go) ; }
+	body_b : block = {
+		m : std.u8 = std.move(v)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond_b, body_b)
+	_ : _ = std.return(v)
+}
+c7 : std.u8 = 7
+x : std.u8 = std.comptime_to_runtime(c7)
+r : std.u8 = bad_loop(x)
+_ : _ = std.halt()

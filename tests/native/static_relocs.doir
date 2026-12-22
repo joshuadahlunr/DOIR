@@ -1,9 +1,9 @@
 // backends: backends.linux_elf.doir
 // Dynamic PIE / C11 / H-Det fixture testing static data relocations, `allocate_read_only` aggregates, and `freeze_read_only` (`.data.rel.ro` + `PT_GNU_RELRO`, `MEM-Static`, `O-Reloc`).
 
-u8 : alias = std.numbers.u8
-i32 : alias = std.numbers.i32
-u64 : alias = std.numbers.u64
+u8 : alias = std.u8
+i32 : alias = std.i32
+u64 : alias = std.u64
 ptr_sz : alias = std.pointer_sized
 i32_ptr : type = std.types.pointer(i32)
 i32_ptr_ptr : type = std.types.pointer(i32_ptr)
@@ -20,7 +20,7 @@ file_ptr_slot : type = std.types.pointer(void_ptr)
 file_ptr_slot_ptr : type = std.types.pointer(file_ptr_slot)
 
 // External `libc.so.6` symbols to test `R_X86_64_64` data relocations in static storage.
-libc_name : std.c_string = "libc.so.6"
+libc_name : std.null_terminated_string = "libc.so.6"
 libc : std.library = std.load_library(libc_name)
 stdout : file_ptr_slot
 _ : file_ptr_slot = std.static.load_from_library(libc, stdout)
@@ -71,9 +71,9 @@ f_entry_op : std.meta.entity = std.meta.entity_of(Entry.op)
 f_entry_weight : std.meta.entity = std.meta.entity_of(Entry.weight)
 
 // 1. Read-only string literals and a comptime-initialized string pointer table.
-s_alpha_lit : std.c_string = "alpha"
-s_beta_lit : std.c_string = "beta"
-s_gamma_lit : std.c_string = "gamma"
+s_alpha_lit : std.null_terminated_string = "alpha"
+s_beta_lit : std.null_terminated_string = "beta"
+s_gamma_lit : std.null_terminated_string = "gamma"
 s_alpha : byte_ptr = std.static.allocate_read_only(s_alpha_lit)
 s_beta : byte_ptr = std.static.allocate_read_only(s_beta_lit)
 s_gamma : byte_ptr = std.static.allocate_read_only(s_gamma_lit)
@@ -185,7 +185,7 @@ hop2 : Node_ptr = std.reinterpret_bits(hop2_raw)
 node_tag : i32 = std.pointers.load_field(hop2, f_node_tag)
 node_addr0 : u64 = std.reinterpret_bits(node_rt)
 node_addr1 : u64 = std.reinterpret_bits(hop2)
-self_eq : std.numbers.u1 = std.integer.is_equal(node_addr0, node_addr1)
+self_eq : std.u1 = std.integer.is_equal(node_addr0, node_addr1)
 
 ops_rt : Ops_ptr = std.comptime_to_runtime(ops_ro)
 fn_a : bin_fp = std.pointers.load_field(ops_rt, f_ops_add)
@@ -229,10 +229,10 @@ exp_tot_c : i32 = 1118
 exp_tot : i32 = std.comptime_to_runtime(exp_tot_c)
 z32_c : i32 = 0
 z32 : i32 = std.comptime_to_runtime(z32_c)
-ok0 : std.numbers.u1 = std.integer.is_equal(total, exp_tot)
-ok1 : std.numbers.u1 = std.integer.is_equal(flushed, z32)
-ok2 : std.numbers.u1 = std.logical_and(ok0, ok1)
-ok_all : std.numbers.u1 = std.logical_and(ok2, self_eq)
+ok0 : std.u1 = std.integer.is_equal(total, exp_tot)
+ok1 : std.u1 = std.integer.is_equal(flushed, z32)
+ok2 : std.u1 = std.logical_and(ok0, ok1)
+ok_all : std.u1 = std.logical_and(ok2, self_eq)
 c0_u8 : u8 = 0
 c1_u8 : u8 = 1
 b_ok : block = {

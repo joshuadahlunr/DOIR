@@ -1,0 +1,586 @@
+// Always-loaded fat pointers (`std.fat_pointers`), modeled on `libfp`'s `fp.pointer` layout.
+// Pasted inside `export std : namespace` by `std/standard.doir`.
+// A fat pointer is a plain `pointer(T)` with an in-band `header` (`{ kind: pointer_sized, count: pointer_sized }`) stored immediately before element 0 and a trailing NUL byte after the last element so `byte_pointer` fat pointers double as valid `std.null_terminated_string` C strings.
+
+export fat_pointers : namespace = {
+	// High byte shared by every valid fat-pointer `pointer_type` tag so `valid` rejects non-fat memory.
+	export validity_tag : pointer_sized = 0xD000
+
+	// Sentinel indices matching `libfp`: `not_found = ~0`, `allocation_refused = ~0 - 1`.
+	internal zero_word : pointer_sized = 0
+	internal one_word : pointer_sized = 1
+	export not_found : pointer_sized = std.bitwise_not(zero_word)
+	export allocation_refused : pointer_sized = std.integer.subtract(not_found, one_word)
+
+	// Allocation provenance tags stored in `header.kind`.
+	export pointer_type : namespace = {
+		export none : pointer_sized = 0
+		export stack : pointer_sized = 0xD0FF
+		export heap : pointer_sized = 0xD0FE
+		export dynarray : pointer_sized = 0xD0FD
+		export hash_table : pointer_sized = 0xD0FC
+		export dynarray_writable : pointer_sized = 0xD0FB
+		export dynarray_executable : pointer_sized = 0xD0FA
+	}
+
+	// Bookkeeping stored immediately before element 0 (`pointer - sizeof(header)`).
+	export header : type = {
+		kind : pointer_sized
+		count : pointer_sized
+	}
+	export header_pointer : type = std.types.pointer(header)
+
+	internal f_kind : std.meta.entity = std.meta.entity_of(header.kind)
+	internal f_count : std.meta.entity = std.meta.entity_of(header.count)
+
+	// Pluggable allocator callback mirroring `realloc`/`free`:
+	// - `pointer == null && size > 0`: allocate `size` bytes aligned to `alignment`
+	// - `pointer != null && size > 0`: reallocate preserving `min(old, size)` bytes
+	// - `size == 0`: free `pointer` (if non-null) and return `null`
+	export allocator_fn_t : type = (pointer: byte_pointer, size: pointer_sized, alignment: pointer_sized) -> byte_pointer
+	export allocator_fn : type = std.types.function_pointer(allocator_fn_t)
+
+	export default_allocator : allocator_fn_t = {
+		z_c : pointer_sized = 0
+		zero : pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+		null_c : byte_pointer = std.pointers.null()
+		null_rt : byte_pointer = std.comptime_to_runtime_if_needed(null_c)
+		is_free : u1 = std.integer.is_equal(size, zero)
+		do_free : block = {
+			is_nil : u1 = std.pointers.is_null(pointer)
+			skip : block = { _ : _ = std.block_result(std.nothing) ; }
+			release : block = {
+				_ : void = std.os.heap.free(pointer)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_nil, skip, release)
+			_ : _ = std.block_result(null_rt)
+		}
+		do_alloc_or_realloc : block = {
+			is_new : u1 = std.pointers.is_null(pointer)
+			fresh : block = {
+				p : byte_pointer = std.os.heap.allocate(size, alignment)
+				_ : _ = std.block_result(p)
+			}
+			grow : block = {
+				p : byte_pointer = std.os.heap.reallocate(pointer, size, alignment)
+				_ : _ = std.block_result(p)
+			}
+			out : byte_pointer = std.if(is_new, fresh, grow)
+			_ : _ = std.block_result(out)
+		}
+		res : byte_pointer = std.if(is_free, do_free, do_alloc_or_realloc)
+		_ : _ = std.return(res)
+	}
+
+	// --- comptime layout helpers ---
+
+	internal bytes_for_bits_t : type = (bits: pointer_sized) -> pointer_sized
+	_ : type = std.types.always_comptime(bytes_for_bits_t)
+	internal bytes_for_bits : bytes_for_bits_t = {
+		seven : pointer_sized = 7
+		eight : pointer_sized = 8
+		padded : pointer_sized = std.integer.add(bits, seven)
+		out : pointer_sized = std.integer.divide(padded, eight)
+		_ : _ = std.return(out)
+	}
+
+	internal header_bytes_t : type = () -> pointer_sized
+	_ : type = std.types.always_comptime(header_bytes_t)
+	internal header_bytes : header_bytes_t = {
+		bits : pointer_sized = std.types.stride_bits(header)
+		out : pointer_sized = bytes_for_bits(bits)
+		_ : _ = std.return(out)
+	}
+
+	internal max_align_t : type = (T: type) -> pointer_sized
+	_ : type = std.types.always_comptime(max_align_t)
+	// Element alignment of a fat pointer to `T`: `max(2 * sizeof(pointer_sized), alignof(T))`.
+	export max_alignment : max_align_t = {
+		word_bits : pointer_sized = std.types.stride_bits(pointer_sized)
+		word_bytes : pointer_sized = bytes_for_bits(word_bits)
+		two : pointer_sized = 2
+		base_align : pointer_sized = std.integer.multiply(word_bytes, two)
+		t_bits : pointer_sized = std.types.align_bits(T)
+		t_align : pointer_sized = bytes_for_bits(t_bits)
+		out : pointer_sized = std.integer.maximum(base_align, t_align)
+		_ : _ = std.return(out)
+	}
+
+	internal prefix_t : type = (T: type) -> pointer_sized
+	_ : type = std.types.always_comptime(prefix_t)
+	// Byte distance from the raw allocation base to element 0: `header` padded up to `max_alignment(T)`.
+	export prefix_bytes : prefix_t = {
+		hdr : pointer_sized = header_bytes()
+		align : pointer_sized = max_alignment(T)
+		one : pointer_sized = 1
+		step : pointer_sized = std.integer.subtract(align, one)
+		padded : pointer_sized = std.integer.add(hdr, step)
+		groups : pointer_sized = std.integer.divide(padded, align)
+		out : pointer_sized = std.integer.multiply(groups, align)
+		_ : _ = std.return(out)
+	}
+
+	internal neg_diff_t : type = (bytes: pointer_sized) -> pointer_difference
+	_ : type = std.types.always_comptime(neg_diff_t)
+	internal neg_diff : neg_diff_t = {
+		pos : pointer_difference = std.reinterpret_bits(bytes)
+		out : pointer_difference = std.integer.negate(pos)
+		_ : _ = std.return(out)
+	}
+
+	// --- header inspection and mutation ---
+
+	// Returns a pointer to the `header` immediately before `pointer` (caller ensures `pointer` is non-null).
+	export header_at : (Tptr: deduced type, pointer: Tptr) -> header_pointer = {
+		hdr_sz : pointer_sized = header_bytes()
+		back_c : pointer_difference = neg_diff(hdr_sz)
+		back : pointer_difference = std.comptime_to_runtime_if_needed(back_c)
+		raw : byte_pointer = std.reinterpret_bits(pointer)
+		hdr_raw : byte_pointer = std.pointers.offset(raw, back)
+		hdr : header_pointer = std.reinterpret_bits(hdr_raw)
+		_ : _ = std.return(hdr)
+	}
+
+	// Returns the element count recorded in `pointer`'s header, or `0` when `pointer` is null.
+	export size : (Tptr: deduced type, pointer: Tptr) -> pointer_sized = {
+		is_nil : u1 = std.pointers.is_null(pointer)
+		empty : block = {
+			z_c : pointer_sized = 0
+			zero : pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			_ : _ = std.block_result(zero)
+		}
+		live : block = {
+			hdr : header_pointer = header_at(pointer)
+			n : pointer_sized = std.pointers.load_field(hdr, f_count)
+			_ : _ = std.block_result(n)
+		}
+		out : pointer_sized = std.if(is_nil, empty, live)
+		_ : _ = std.return(out)
+	}
+
+	// Returns the `pointer_type` tag recorded in `pointer`'s header, or `pointer_type.none` when `pointer` is null.
+	export kind : (Tptr: deduced type, pointer: Tptr) -> pointer_sized = {
+		is_nil : u1 = std.pointers.is_null(pointer)
+		empty : block = {
+			none_rt : pointer_sized = std.comptime_to_runtime_if_needed(pointer_type.none)
+			_ : _ = std.block_result(none_rt)
+		}
+		live : block = {
+			hdr : header_pointer = header_at(pointer)
+			k : pointer_sized = std.pointers.load_field(hdr, f_kind)
+			_ : _ = std.block_result(k)
+		}
+		out : pointer_sized = std.if(is_nil, empty, live)
+		_ : _ = std.return(out)
+	}
+
+	// Returns `true` when `pointer` is non-null and its header tag matches `validity_tag`.
+	export valid : (Tptr: deduced type, pointer: Tptr) -> u1 = {
+		is_nil : u1 = std.pointers.is_null(pointer)
+		no : block = {
+			f_rt : u1 = std.comptime_to_runtime_if_needed(std.false)
+			_ : _ = std.block_result(f_rt)
+		}
+		check : block = {
+			k : pointer_sized = kind(pointer)
+			mask_c : pointer_sized = 0xFF00
+			mask : pointer_sized = std.comptime_to_runtime_if_needed(mask_c)
+			tag : pointer_sized = std.comptime_to_runtime_if_needed(validity_tag)
+			hi : pointer_sized = std.bitwise_and(k, mask)
+			ok : u1 = std.integer.is_equal(hi, tag)
+			_ : _ = std.block_result(ok)
+		}
+		out : u1 = std.if(is_nil, no, check)
+		_ : _ = std.return(out)
+	}
+
+	// Updates `header.count` to `actual_count` and writes the trailing NUL byte immediately after element `actual_count - 1`.
+	export set_count : (Tptr: deduced type, pointer: Tptr, actual_count: pointer_sized) -> void = {
+		is_nil : u1 = std.pointers.is_null(pointer)
+		skip : block = { _ : _ = std.block_result(std.nothing) ; }
+		update : block = {
+			Element : type = std.types.element_type(Tptr)
+			elem_bits : pointer_sized = std.types.stride_bits(Element)
+			elem_bytes_c : pointer_sized = bytes_for_bits(elem_bits)
+			elem_bytes : pointer_sized = std.comptime_to_runtime_if_needed(elem_bytes_c)
+			hdr : header_pointer = header_at(pointer)
+			_ : pointer_sized = std.pointers.store_field(hdr, f_count, actual_count)
+			payload_bytes : pointer_sized = std.integer.multiply(actual_count, elem_bytes)
+			payload_diff : pointer_difference = std.reinterpret_bits(payload_bytes)
+			raw : byte_pointer = std.reinterpret_bits(pointer)
+			nul_ptr : byte_pointer = std.pointers.offset(raw, payload_diff)
+			z8_c : u8 = 0
+			z8 : u8 = std.comptime_to_runtime_if_needed(z8_c)
+			_ : u8 = std.pointers.store(nul_ptr, z8)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_nil, skip, update)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Updates `header.kind` to `new_kind` when `pointer` is non-null.
+	export set_kind : (Tptr: deduced type, pointer: Tptr, new_kind: pointer_sized) -> void = {
+		is_nil : u1 = std.pointers.is_null(pointer)
+		skip : block = { _ : _ = std.block_result(std.nothing) ; }
+		update : block = {
+			hdr : header_pointer = header_at(pointer)
+			_ : pointer_sized = std.pointers.store_field(hdr, f_kind, new_kind)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_nil, skip, update)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Internal helper initializing header + trailing NUL byte on a fresh raw allocation block.
+	internal init_block : (Tret: deduced type, raw: byte_pointer, count: pointer_sized, tag: pointer_sized) -> Tret = {
+		Element : type = std.types.element_type(Tret)
+		prefix_c : pointer_sized = prefix_bytes(Element)
+		prefix_diff_c : pointer_difference = std.reinterpret_bits(prefix_c)
+		prefix_diff : pointer_difference = std.comptime_to_runtime_if_needed(prefix_diff_c)
+		first_raw : byte_pointer = std.pointers.offset(raw, prefix_diff)
+		ptr : Tret = std.reinterpret_bits(first_raw)
+		hdr : header_pointer = header_at(ptr)
+		_ : pointer_sized = std.pointers.store_field(hdr, f_kind, tag)
+		_ : void = set_count(ptr, count)
+		_ : _ = std.return(ptr)
+	}
+
+	// --- heap allocation, resize, and free ---
+
+	// Allocates a heap fat pointer to `count` elements using `std.os.heap`, or returns null if `count == 0`, overflow, or refusal.
+	export allocate : (Tret: deduced type, count: pointer_sized) -> Tret = {
+		Element : type = std.types.element_type(Tret)
+		elem_bits : pointer_sized = std.types.stride_bits(Element)
+		elem_bytes_c : pointer_sized = bytes_for_bits(elem_bits)
+		prefix_c : pointer_sized = prefix_bytes(Element)
+		align_c : pointer_sized = max_alignment(Element)
+		z_c : pointer_sized = 0
+		one_c : pointer_sized = 1
+		zero : pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+		one : pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+		elem_bytes : pointer_sized = std.comptime_to_runtime_if_needed(elem_bytes_c)
+		prefix : pointer_sized = std.comptime_to_runtime_if_needed(prefix_c)
+		align : pointer_sized = std.comptime_to_runtime_if_needed(align_c)
+		null_c : Tret = std.pointers.null()
+		null_res : Tret = std.comptime_to_runtime_if_needed(null_c)
+		is_zero : u1 = std.integer.is_equal(count, zero)
+		ov_mul : u1 = std.would_overflow.multiply(count, elem_bytes)
+		payload : pointer_sized = std.integer.multiply(count, elem_bytes)
+		ov_a1 : u1 = std.would_overflow.add(prefix, payload)
+		with_prefix : pointer_sized = std.integer.add(prefix, payload)
+		ov_a2 : u1 = std.would_overflow.add(with_prefix, one)
+		total : pointer_sized = std.integer.add(with_prefix, one)
+		ov_01 : u1 = std.logical_or(is_zero, ov_mul)
+		ov_23 : u1 = std.logical_or(ov_a1, ov_a2)
+		bad : u1 = std.logical_or(ov_01, ov_23)
+		fail_blk : block = { _ : _ = std.block_result(null_res) ; }
+		alloc_blk : block = {
+			raw : byte_pointer = std.os.heap.allocate(total, align)
+			refused : u1 = std.pointers.is_null(raw)
+			no_mem : block = { _ : _ = std.block_result(null_res) ; }
+			ok_mem : block = {
+				tag : pointer_sized = std.comptime_to_runtime_if_needed(pointer_type.heap)
+				res : Tret = init_block(raw, count, tag)
+				_ : _ = std.block_result(res)
+			}
+			got : Tret = std.if(refused, no_mem, ok_mem)
+			_ : _ = std.block_result(got)
+		}
+		out : Tret = std.if(bad, fail_blk, alloc_blk)
+		_ : _ = std.return(out)
+	}
+
+	// Allocates a heap fat pointer to `count` elements through pluggable allocator `alloc`.
+	export allocate_with : (Tret: deduced type, count: pointer_sized, alloc: allocator_fn) -> Tret = {
+		Element : type = std.types.element_type(Tret)
+		elem_bits : pointer_sized = std.types.stride_bits(Element)
+		elem_bytes_c : pointer_sized = bytes_for_bits(elem_bits)
+		prefix_c : pointer_sized = prefix_bytes(Element)
+		align_c : pointer_sized = max_alignment(Element)
+		z_c : pointer_sized = 0
+		one_c : pointer_sized = 1
+		zero : pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+		one : pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+		elem_bytes : pointer_sized = std.comptime_to_runtime_if_needed(elem_bytes_c)
+		prefix : pointer_sized = std.comptime_to_runtime_if_needed(prefix_c)
+		align : pointer_sized = std.comptime_to_runtime_if_needed(align_c)
+		null_c : Tret = std.pointers.null()
+		null_res : Tret = std.comptime_to_runtime_if_needed(null_c)
+		null_bp_c : byte_pointer = std.pointers.null()
+		null_bp : byte_pointer = std.comptime_to_runtime_if_needed(null_bp_c)
+		is_zero : u1 = std.integer.is_equal(count, zero)
+		ov_mul : u1 = std.would_overflow.multiply(count, elem_bytes)
+		payload : pointer_sized = std.integer.multiply(count, elem_bytes)
+		ov_a1 : u1 = std.would_overflow.add(prefix, payload)
+		with_prefix : pointer_sized = std.integer.add(prefix, payload)
+		ov_a2 : u1 = std.would_overflow.add(with_prefix, one)
+		total : pointer_sized = std.integer.add(with_prefix, one)
+		ov_01 : u1 = std.logical_or(is_zero, ov_mul)
+		ov_23 : u1 = std.logical_or(ov_a1, ov_a2)
+		bad : u1 = std.logical_or(ov_01, ov_23)
+		fail_blk : block = { _ : _ = std.block_result(null_res) ; }
+		alloc_blk : block = {
+			raw : byte_pointer = alloc(null_bp, total, align)
+			refused : u1 = std.pointers.is_null(raw)
+			no_mem : block = { _ : _ = std.block_result(null_res) ; }
+			ok_mem : block = {
+				tag : pointer_sized = std.comptime_to_runtime_if_needed(pointer_type.heap)
+				res : Tret = init_block(raw, count, tag)
+				_ : _ = std.block_result(res)
+			}
+			got : Tret = std.if(refused, no_mem, ok_mem)
+			_ : _ = std.block_result(got)
+		}
+		out : Tret = std.if(bad, fail_blk, alloc_blk)
+		_ : _ = std.return(out)
+	}
+
+	// Frees a heap fat pointer via `std.os.heap.free`; null and stack fat pointers are no-ops.
+	export free : (Tptr: deduced type, pointer: Tptr) -> void = {
+		is_nil : u1 = std.pointers.is_null(pointer)
+		skip : block = { _ : _ = std.block_result(std.nothing) ; }
+		check_kind : block = {
+			k : pointer_sized = kind(pointer)
+			stk_tag : pointer_sized = std.comptime_to_runtime_if_needed(pointer_type.stack)
+			is_stk : u1 = std.integer.is_equal(k, stk_tag)
+			do_free : block = {
+				Element : type = std.types.element_type(Tptr)
+				prefix_c : pointer_sized = prefix_bytes(Element)
+				back_c : pointer_difference = neg_diff(prefix_c)
+				back : pointer_difference = std.comptime_to_runtime_if_needed(back_c)
+				raw_elem : byte_pointer = std.reinterpret_bits(pointer)
+				raw_base : byte_pointer = std.pointers.offset(raw_elem, back)
+				_ : void = std.os.heap.free(raw_base)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_stk, skip, do_free)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_nil, skip, check_kind)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Frees a heap fat pointer through pluggable allocator `alloc`; null and stack fat pointers are no-ops.
+	export free_with : (Tptr: deduced type, pointer: Tptr, alloc: allocator_fn) -> void = {
+		is_nil : u1 = std.pointers.is_null(pointer)
+		skip : block = { _ : _ = std.block_result(std.nothing) ; }
+		check_kind : block = {
+			k : pointer_sized = kind(pointer)
+			stk_tag : pointer_sized = std.comptime_to_runtime_if_needed(pointer_type.stack)
+			is_stk : u1 = std.integer.is_equal(k, stk_tag)
+			do_free : block = {
+				Element : type = std.types.element_type(Tptr)
+				prefix_c : pointer_sized = prefix_bytes(Element)
+				align_c : pointer_sized = max_alignment(Element)
+				back_c : pointer_difference = neg_diff(prefix_c)
+				back : pointer_difference = std.comptime_to_runtime_if_needed(back_c)
+				align : pointer_sized = std.comptime_to_runtime_if_needed(align_c)
+				z_c : pointer_sized = 0
+				zero : pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+				raw_elem : byte_pointer = std.reinterpret_bits(pointer)
+				raw_base : byte_pointer = std.pointers.offset(raw_elem, back)
+				_ : byte_pointer = alloc(raw_base, zero, align)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_stk, skip, do_free)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_nil, skip, check_kind)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Resizes heap fat pointer `pointer` to `new_count` elements via `std.os.heap`, preserving `min(old, new_count)` elements; returns null on refusal leaving `pointer` valid.
+	export resize : (Tptr: deduced type, pointer: Tptr, new_count: pointer_sized) -> Tptr = {
+		is_nil : u1 = std.pointers.is_null(pointer)
+		fresh : block = {
+			p : Tptr = allocate(new_count)
+			_ : _ = std.block_result(p)
+		}
+		existing : block = {
+			z_c : pointer_sized = 0
+			one_c : pointer_sized = 1
+			zero : pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			null_c : Tptr = std.pointers.null()
+			null_res : Tptr = std.comptime_to_runtime_if_needed(null_c)
+			is_zero : u1 = std.integer.is_equal(new_count, zero)
+			drop : block = {
+				_ : void = free(pointer)
+				_ : _ = std.block_result(null_res)
+			}
+			grow : block = {
+				Element : type = std.types.element_type(Tptr)
+				elem_bits : pointer_sized = std.types.stride_bits(Element)
+				elem_bytes_c : pointer_sized = bytes_for_bits(elem_bits)
+				prefix_c : pointer_sized = prefix_bytes(Element)
+				align_c : pointer_sized = max_alignment(Element)
+				back_c : pointer_difference = neg_diff(prefix_c)
+				fwd_c : pointer_difference = std.reinterpret_bits(prefix_c)
+				elem_bytes : pointer_sized = std.comptime_to_runtime_if_needed(elem_bytes_c)
+				prefix : pointer_sized = std.comptime_to_runtime_if_needed(prefix_c)
+				align : pointer_sized = std.comptime_to_runtime_if_needed(align_c)
+				back : pointer_difference = std.comptime_to_runtime_if_needed(back_c)
+				fwd : pointer_difference = std.comptime_to_runtime_if_needed(fwd_c)
+				ov_mul : u1 = std.would_overflow.multiply(new_count, elem_bytes)
+				payload : pointer_sized = std.integer.multiply(new_count, elem_bytes)
+				ov_a1 : u1 = std.would_overflow.add(prefix, payload)
+				with_prefix : pointer_sized = std.integer.add(prefix, payload)
+				ov_a2 : u1 = std.would_overflow.add(with_prefix, one)
+				total : pointer_sized = std.integer.add(with_prefix, one)
+				ov_01 : u1 = std.logical_or(ov_mul, ov_a1)
+				bad : u1 = std.logical_or(ov_01, ov_a2)
+				ov_blk : block = { _ : _ = std.block_result(null_res) ; }
+				try_blk : block = {
+					raw_elem : byte_pointer = std.reinterpret_bits(pointer)
+					raw_base : byte_pointer = std.pointers.offset(raw_elem, back)
+					moved : byte_pointer = std.os.heap.reallocate(raw_base, total, align)
+					refused : u1 = std.pointers.is_null(moved)
+					no_mem : block = { _ : _ = std.block_result(null_res) ; }
+					ok_mem : block = {
+						next_raw : byte_pointer = std.pointers.offset(moved, fwd)
+						next_ptr : Tptr = std.reinterpret_bits(next_raw)
+						_ : void = set_count(next_ptr, new_count)
+						_ : _ = std.block_result(next_ptr)
+					}
+					got : Tptr = std.if(refused, no_mem, ok_mem)
+					_ : _ = std.block_result(got)
+				}
+				r : Tptr = std.if(bad, ov_blk, try_blk)
+				_ : _ = std.block_result(r)
+			}
+			r2 : Tptr = std.if(is_zero, drop, grow)
+			_ : _ = std.block_result(r2)
+		}
+		out : Tptr = std.if(is_nil, fresh, existing)
+		_ : _ = std.return(out)
+	}
+
+	// Resizes heap fat pointer `pointer` to `new_count` elements through pluggable allocator `alloc`.
+	export resize_with : (Tptr: deduced type, pointer: Tptr, new_count: pointer_sized, alloc: allocator_fn) -> Tptr = {
+		is_nil : u1 = std.pointers.is_null(pointer)
+		fresh : block = {
+			p : Tptr = allocate_with(new_count, alloc)
+			_ : _ = std.block_result(p)
+		}
+		existing : block = {
+			z_c : pointer_sized = 0
+			one_c : pointer_sized = 1
+			zero : pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+			one : pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+			null_c : Tptr = std.pointers.null()
+			null_res : Tptr = std.comptime_to_runtime_if_needed(null_c)
+			is_zero : u1 = std.integer.is_equal(new_count, zero)
+			drop : block = {
+				_ : void = free_with(pointer, alloc)
+				_ : _ = std.block_result(null_res)
+			}
+			grow : block = {
+				Element : type = std.types.element_type(Tptr)
+				elem_bits : pointer_sized = std.types.stride_bits(Element)
+				elem_bytes_c : pointer_sized = bytes_for_bits(elem_bits)
+				prefix_c : pointer_sized = prefix_bytes(Element)
+				align_c : pointer_sized = max_alignment(Element)
+				back_c : pointer_difference = neg_diff(prefix_c)
+				fwd_c : pointer_difference = std.reinterpret_bits(prefix_c)
+				elem_bytes : pointer_sized = std.comptime_to_runtime_if_needed(elem_bytes_c)
+				prefix : pointer_sized = std.comptime_to_runtime_if_needed(prefix_c)
+				align : pointer_sized = std.comptime_to_runtime_if_needed(align_c)
+				back : pointer_difference = std.comptime_to_runtime_if_needed(back_c)
+				fwd : pointer_difference = std.comptime_to_runtime_if_needed(fwd_c)
+				ov_mul : u1 = std.would_overflow.multiply(new_count, elem_bytes)
+				payload : pointer_sized = std.integer.multiply(new_count, elem_bytes)
+				ov_a1 : u1 = std.would_overflow.add(prefix, payload)
+				with_prefix : pointer_sized = std.integer.add(prefix, payload)
+				ov_a2 : u1 = std.would_overflow.add(with_prefix, one)
+				total : pointer_sized = std.integer.add(with_prefix, one)
+				ov_01 : u1 = std.logical_or(ov_mul, ov_a1)
+				bad : u1 = std.logical_or(ov_01, ov_a2)
+				ov_blk : block = { _ : _ = std.block_result(null_res) ; }
+				try_blk : block = {
+					raw_elem : byte_pointer = std.reinterpret_bits(pointer)
+					raw_base : byte_pointer = std.pointers.offset(raw_elem, back)
+					moved : byte_pointer = alloc(raw_base, total, align)
+					refused : u1 = std.pointers.is_null(moved)
+					no_mem : block = { _ : _ = std.block_result(null_res) ; }
+					ok_mem : block = {
+						next_raw : byte_pointer = std.pointers.offset(moved, fwd)
+						next_ptr : Tptr = std.reinterpret_bits(next_raw)
+						_ : void = set_count(next_ptr, new_count)
+						_ : _ = std.block_result(next_ptr)
+					}
+					got : Tptr = std.if(refused, no_mem, ok_mem)
+					_ : _ = std.block_result(got)
+				}
+				r : Tptr = std.if(bad, ov_blk, try_blk)
+				_ : _ = std.block_result(r)
+			}
+			r2 : Tptr = std.if(is_zero, drop, grow)
+			_ : _ = std.block_result(r2)
+		}
+		out : Tptr = std.if(is_nil, fresh, existing)
+		_ : _ = std.return(out)
+	}
+
+	// --- dynamic stack fat pointer allocation (`always_inline`, `MEM-Stack`) ---
+
+	internal alloc_stack_t : type = (Tret: deduced type, count: pointer_sized) -> Tret
+	_ : type = std.functions.always_inline(alloc_stack_t)
+	// Allocates a dynamically aligned fat pointer to `count` elements in the caller's stack frame via `std.stack.push`.
+	// Release explicitly with `std.fat_pointers.restore_stack(ptr)` or let function exit reclaim the frame.
+	export allocate_on_stack : alloc_stack_t = {
+		Element : type = std.types.element_type(Tret)
+		elem_bits : pointer_sized = std.types.stride_bits(Element)
+		elem_bytes_c : pointer_sized = bytes_for_bits(elem_bits)
+		prefix_c : pointer_sized = prefix_bytes(Element)
+		align_c : pointer_sized = max_alignment(Element)
+		z_c : pointer_sized = 0
+		one_c : pointer_sized = 1
+		zero : pointer_sized = std.comptime_to_runtime_if_needed(z_c)
+		one : pointer_sized = std.comptime_to_runtime_if_needed(one_c)
+		elem_bytes : pointer_sized = std.comptime_to_runtime_if_needed(elem_bytes_c)
+		prefix : pointer_sized = std.comptime_to_runtime_if_needed(prefix_c)
+		align : pointer_sized = std.comptime_to_runtime_if_needed(align_c)
+		null_c : Tret = std.pointers.null()
+		null_res : Tret = std.comptime_to_runtime_if_needed(null_c)
+		is_zero : u1 = std.integer.is_equal(count, zero)
+		ov_mul : u1 = std.would_overflow.multiply(count, elem_bytes)
+		payload : pointer_sized = std.integer.multiply(count, elem_bytes)
+		ov_a1 : u1 = std.would_overflow.add(prefix, payload)
+		with_prefix : pointer_sized = std.integer.add(prefix, payload)
+		ov_a2 : u1 = std.would_overflow.add(with_prefix, one)
+		total : pointer_sized = std.integer.add(with_prefix, one)
+		ov_01 : u1 = std.logical_or(is_zero, ov_mul)
+		ov_23 : u1 = std.logical_or(ov_a1, ov_a2)
+		bad : u1 = std.logical_or(ov_01, ov_23)
+		fail_blk : block = { _ : _ = std.block_result(null_res) ; }
+		push_blk : block = {
+			raw : byte_pointer = std.stack.push(total, align)
+			tag : pointer_sized = std.comptime_to_runtime_if_needed(pointer_type.stack)
+			res : Tret = init_block(raw, count, tag)
+			_ : _ = std.block_result(res)
+		}
+		out : Tret = std.if(bad, fail_blk, push_blk)
+		_ : _ = std.return(out)
+	}
+
+	internal restore_stack_t : type = (Tptr: deduced type, pointer: Tptr) -> void
+	_ : type = std.functions.always_inline(restore_stack_t)
+	// Reclaims a stack fat pointer previously allocated by `std.fat_pointers.allocate_on_stack` via `std.stack.restore`.
+	export restore_stack : restore_stack_t = {
+		is_nil : u1 = std.pointers.is_null(pointer)
+		skip : block = { _ : _ = std.block_result(std.nothing) ; }
+		do_restore : block = {
+			Element : type = std.types.element_type(Tptr)
+			prefix_c : pointer_sized = prefix_bytes(Element)
+			back_c : pointer_difference = neg_diff(prefix_c)
+			back : pointer_difference = std.comptime_to_runtime_if_needed(back_c)
+			raw_elem : byte_pointer = std.reinterpret_bits(pointer)
+			raw_base : byte_pointer = std.pointers.offset(raw_elem, back)
+			_ : void = std.stack.restore(raw_base)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_nil, skip, do_restore)
+		_ : _ = std.return(std.nothing)
+	}
+}

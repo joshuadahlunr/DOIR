@@ -2,6 +2,7 @@
 module doir.core.syntax.literals;
 
 static import doir.core.strings;
+static import fp.pointer;
 static import fp.string;
 static import fp.string.ascii;
 static import fp.string.numbers;
@@ -105,23 +106,33 @@ package(doir) struct ParsedInteger {
 	bool overflow; /// True when the value needs more than 64 bits (or 63 for negative).
 }
 
-/// Parses an integer literal's magnitude, flagging overflow when it does not fit in 64 bits (or 63 for negative).
+/// Parses an integer literal's magnitude (`0x`, `0b`, `0o`, or decimal, ignoring `_` digit separators), flagging overflow when it does not fit in 64 bits (or 63 for negative).
 package(doir) ParsedInteger integerValue(const(char)[] text) {
 	immutable negative = text.length > 0 && text[0] == '-';
 	size_t index = negative ? 1 : 0;
 	uint base = 10;
 	if (text.length - index > 2 && text[index] == '0' && text[index + 1] == 'x') { base = 16; index += 2; }
 	else if (text.length - index > 2 && text[index] == '0' && text[index + 1] == 'b') { base = 2; index += 2; }
-	else if (text.length - index > 1 && text[index] == '0') { base = 8; index += 1; }
+	else if (text.length - index > 2 && text[index] == '0' && text[index + 1] == 'o') { base = 8; index += 2; }
 	ulong value = 0;
 	bool overflow = false;
 	for (; index < text.length; ++index) {
+		if (text[index] == '_') continue;
 		immutable digit = fp.string.numbers.hexDigitValue(text[index]);
 		if (value > (ulong.max - digit) / base) overflow = true;
 		value = value * base + digit;
 	}
 	if (negative && value > (ulong(1) << 63)) overflow = true;
 	return ParsedInteger(value, overflow);
+}
+
+/// Copies `spelled` into `out_` omitting `_` digit separators, returning true on success or false on refusal.
+package(doir) bool stripNumericUnderscores(const(char)[] spelled, ref fp.string.String out_) {
+	foreach (character; spelled) {
+		if (character == '_') continue;
+		if (!fp.string.append(out_, character)) return false;
+	}
+	return true;
 }
 
 /// Returns the inner text of a raw string literal token without its delimiters.
@@ -150,14 +161,38 @@ package(doir) const(char)[] rawContent(const(char)[] text) {
 /// assert(doir.core.strings.text(strings, internSpelling("std.u8", strings)) == "std.u8");
 /// ---
 doir.core.strings.StringId internSpelling(const(char)[] spelled, ref doir.core.strings.Strings strings) {
-	doir.core.strings.StringId id;
-	if (spelled.length >= 3 && spelled[0] == '%' && spelled[1] == '"') {
-		fp.string.String decoded;
-		scope(exit) fp.string.free(decoded);
-		if (decodeString(spelled[2 .. $ - 1], &decoded).refused) return doir.core.strings.refused;
-		id = doir.core.strings.intern(strings, fp.string.slice(decoded));
-	} else id = doir.core.strings.intern(strings, spelled);
-	return id;
+	if (fp.string.find(spelled, "%\"") == fp.pointer.notFound)
+		return doir.core.strings.intern(strings, spelled);
+	if (spelled.length >= 3 && spelled[0] == '%' && spelled[1] == '"' && spelled[$ - 1] == '"') {
+		size_t scan = 2;
+		bool singleQuoted = true;
+		while (scan + 1 < spelled.length) {
+			if (spelled[scan] == '"') { singleQuoted = false; break; }
+			scan += spelled[scan] == '\\' ? 2 : 1;
+		}
+		if (singleQuoted) {
+			fp.string.String decoded;
+			scope(exit) fp.string.free(decoded);
+			if (decodeString(spelled[2 .. $ - 1], &decoded).refused) return doir.core.strings.refused;
+			return doir.core.strings.intern(strings, fp.string.slice(decoded));
+		}
+	}
+	fp.string.String joined;
+	scope(exit) fp.string.free(joined);
+	size_t i = 0;
+	while (i < spelled.length) {
+		if (i + 1 < spelled.length && spelled[i] == '%' && spelled[i + 1] == '"') {
+			size_t close = i + 2;
+			while (close < spelled.length && spelled[close] != '"')
+				close += spelled[close] == '\\' ? 2 : 1;
+			if (close >= spelled.length || decodeString(spelled[i + 2 .. close], &joined).refused)
+				return doir.core.strings.refused;
+			i = close + 1;
+		} else {
+			if (!fp.string.append(joined, spelled[i++])) return doir.core.strings.refused;
+		}
+	}
+	return doir.core.strings.intern(strings, fp.string.slice(joined));
 }
 
 

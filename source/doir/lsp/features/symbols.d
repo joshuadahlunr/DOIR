@@ -35,9 +35,10 @@ private void symbols(ref doir.lsp.session.Session session, bc.json.Value list, c
 		immutable start = starts[step.depth] = starts[step.depth - 1] + span.offset, end = start + span.length;
 		auto count = ecrs.context.findComponent!(doir.core.components.ast.Name)(*session.engine.store, child);
 		const name = count is null ? "_" : doir.core.strings.text(*session.strings, count.value);
-		// The name is the declaration's first word, after `export` if it has one.
+		// The name is the declaration's first word, after `export` or `internal` if it has one.
 		immutable afterExport = !fp.rope.equalAt(text, start, name) && fp.rope.equalAt(text, start, "export ");
-		immutable at = afterExport ? start + 7 : start;
+		immutable afterInternal = !afterExport && !fp.rope.equalAt(text, start, name) && fp.rope.equalAt(text, start, "internal ");
+		immutable at = afterExport ? start + 7 : (afterInternal ? start + 9 : start);
 		auto symbol = bc.json.appendObject(lists[step.depth - 1]);
 		bc.json.set(symbol, "name", name);
 		if (auto target = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*session.engine.store, child))

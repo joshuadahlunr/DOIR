@@ -1,34 +1,39 @@
-// A calling-convention ABI's starter template (`T-Sig`, `REG-Phys`, `T-Bridge`): register classes, frame setup/teardown, spills, and calls.
+// A calling-convention ABI's starter template (`T-Sig`, `REG-Phys`, `T-Bridge`, `ABI-Override`, `ABI-Ptr`): register classes, frame setup/teardown, spills, and calls.
 // Copy this file when defining a new calling convention for an ISA, and pair it in a backends file with an architecture (`reference/architecture.doir`), an operating system (`reference/operating_system.doir`) and a format (`reference/format.doir`).
-// Its `machine` and `compiler_impl` namespaces merge with the architecture's (`R-Merge`), and its signatures name only level-0 and `machine` entities (`L-Mono`).
+// When pasted at target root, its `machine` and `compiler_impl` namespaces merge with the architecture's (`R-Merge`) to define the target's default ABI; when declared inside a named namespace, it acts as a first-class ABI entity attachable to namespaces, functions, or function types via `std.functions.set_abi` (`ABI-Override`).
+// Its signatures name only level-0 and `machine` entities (`L-Mono`).
 
 // ABI register classes merged into `machine` (`R-Merge`, `REG-Phys`).
 export machine : namespace = {
-	// General-purpose register classes; omit `argument_registers` on stack-only ABIs such as System V i386.
-	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(t0, t19)
-	_ : compiler.assembler.register = compiler.assembler.argument_registers(a0, a7)
-	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(a8, a234)
+	// General-purpose register classes; use `*_registers(r0, r1, ...)` for explicit lists or `*_register_range(first, last)` for contiguous ranges.
+	// Omit `argument_registers` / `argument_register_range` on stack-only ABIs such as System V i386.
+	_ : compiler.assembler.register = compiler.assembler.caller_saved_register_range(t0, t19)
+	_ : compiler.assembler.register = compiler.assembler.argument_register_range(a0, a7)
+	_ : compiler.assembler.register = compiler.assembler.callee_saved_register_range(a8, a234)
+
+	// Optional hardware register aliases that overlap physically (e.g. `xmm0`/`ymm0`/`zmm0` or `rax`/`eax`) (`REG-Phys`):
+	//   _ : compiler.assembler.register = compiler.assembler.alias_registers(r0_wide, r0_narrow)
 
 	// Optional scratch registers reserved for spill reloads/stores (`REG-Phys`):
 	//   _ : compiler.assembler.register = compiler.assembler.scratch_registers(s0, s1)
 
 	// Optional floating-point argument and caller-saved registers (`REG-Phys`):
-	//   _ : compiler.assembler.register = compiler.assembler.float_argument_registers(f0, f7)
-	//   _ : compiler.assembler.register = compiler.assembler.float_caller_saved_registers(f0, f12)
+	//   _ : compiler.assembler.register = compiler.assembler.float_argument_register_range(f0, f7)
+	//   _ : compiler.assembler.register = compiler.assembler.float_caller_saved_register_range(f0, f12)
 
 	// Optional floating-point callee-saved and scratch registers (`REG-Phys`):
-	//   _ : compiler.assembler.register = compiler.assembler.float_callee_saved_registers(f13, f15)
+	//   _ : compiler.assembler.register = compiler.assembler.float_callee_saved_register_range(f13, f15)
 	//   _ : compiler.assembler.register = compiler.assembler.float_scratch_registers(f14, f15)
 
 	// Optional SIMD vector argument and caller-saved registers (`REG-Phys`, `SIMD-Legalize`):
-	//   _ : compiler.assembler.register = compiler.assembler.vector_argument_registers(v0, v7)
-	//   _ : compiler.assembler.register = compiler.assembler.vector_caller_saved_registers(v0, v15)
+	//   _ : compiler.assembler.register = compiler.assembler.vector_argument_register_range(v0, v7)
+	//   _ : compiler.assembler.register = compiler.assembler.vector_caller_saved_register_range(v0, v15)
 
 	// Optional SIMD vector callee-saved and scratch registers (`REG-Phys`, `SIMD-Legalize`):
-	//   _ : compiler.assembler.register = compiler.assembler.vector_callee_saved_registers(v16, v29)
+	//   _ : compiler.assembler.register = compiler.assembler.vector_callee_saved_register_range(v16, v29)
 	//   _ : compiler.assembler.register = compiler.assembler.vector_scratch_registers(v30, v31)
 
-	// Optional unified positional argument slot numbering (for ABIs like Win64):
+	// Optional unified positional argument slot numbering (for ABIs sharing integer/float slot indices):
 	//   _ : compiler.pointer_sized = compiler.assembler.unified_argument_slots()
 
 	// Closes the register classes (`REG-Phys`); every ABI calls this last.
@@ -79,6 +84,9 @@ export compiler_impl : namespace = {
 	store_spill : spill_t
 	// Loads incoming stack-passed argument `index` (zero-based past register arguments) into `register`.
 	load_stack_argument : spill_t
+
+	// Optional pure-DOIR ABI lowering pass (`lower_abi`, before `assign_registers`) rewriting aggregates and variadics into scalar/pointer IR:
+	//   lower_abi : (lowered_root: compiler.entity) -> void
 
 	// Optional cross-target bridge hooks (`T-Bridge`; needed only in multi-target bridged builds):
 	//   export_entry : frame_t

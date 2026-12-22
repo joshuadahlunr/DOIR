@@ -77,7 +77,11 @@ enum VectorShiftDirection : ubyte {
 /// Lane-wise comparison operator selector.
 enum VectorCompareOp : ubyte {
 	equal, /// Ordered equality (`==`).
+	notEqual, /// Unordered inequality (`!=`).
 	less, /// Ordered less-than (`<`).
+	greater, /// Ordered greater-than (`>`).
+	lessEqual, /// Ordered less-or-equal (`<=`).
+	greaterEqual, /// Ordered greater-or-equal (`>=`).
 }
 
 /// Lane-wise integer overflow predicate selector (`N-Overflow`).
@@ -636,7 +640,15 @@ doir.core.primitives.Status evalShift(VectorShiftDirection direction, ref const 
 /// ---
 doir.core.primitives.Status evalCompare(VectorCompareOp comparison, ref const VectorDescriptor descriptor, ref const VectorDescriptor maskDescriptor, const(ubyte)[] left, const(ubyte)[] right, ubyte[] output) {
 	if (descriptor.laneCount != maskDescriptor.laneCount) return doir.core.primitives.Status.unsupported;
-	immutable operation = comparison == VectorCompareOp.less ? doir.core.primitives.Operation.isLess : doir.core.primitives.Operation.isEqual;
+	static immutable doir.core.primitives.Operation[6] compareOps = [
+		doir.core.primitives.Operation.isEqual,
+		doir.core.primitives.Operation.isNotEqual,
+		doir.core.primitives.Operation.isLess,
+		doir.core.primitives.Operation.isGreater,
+		doir.core.primitives.Operation.isLessEqual,
+		doir.core.primitives.Operation.isGreaterEqual,
+	];
+	immutable operation = compareOps[cast(size_t) comparison];
 	immutable ulong allOnes = doir.core.primitives.maskOf(maskDescriptor.element.width);
 	foreach (lane; 0 .. descriptor.laneCount) {
 		immutable answer = doir.core.primitives.evaluate(operation, descriptor.element, readLaneBits(left, lane, descriptor.laneBytes), readLaneBits(right, lane, descriptor.laneBytes));
@@ -827,7 +839,7 @@ package(doir.core) extern(C) doir.core.host.HookResult vectorTypeHook(void* host
 		return doir.core.host.HookResult.pending;
 	immutable elemType = doir.core.types.demandThrough(*evaluation, given[0].entity);
 	if (doir.core.types.shapeOf(*evaluation.store, elemType) != doir.core.types.Shape.base) {
-		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "SIMD-Vector: vector element type must be a scalar numeric base type", "pass an integer or floating-point base type such as `std.numbers.f32` or `std.numbers.u32`");
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "SIMD-Vector: vector element type must be a scalar numeric base type", "pass an integer or floating-point base type such as `std.f32` or `std.u32`");
 		return doir.core.host.HookResult.failed;
 	}
 	immutable elemLayout = doir.core.types.layoutOf(*evaluation, elemType);
@@ -1031,7 +1043,7 @@ package(doir.core) extern(C) doir.core.host.HookResult vectorShiftHook(bool shif
 }
 
 /// Package-internal `HostServices` hook `vectorCompareHook`.
-package(doir.core) extern(C) doir.core.host.HookResult vectorCompareHook(bool lessThan)(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+package(doir.core) extern(C) doir.core.host.HookResult vectorCompareHook(VectorCompareOp comparison)(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.vector || given[1].kind != doir.core.components.semantics.ComptimeKind.vector)
@@ -1043,7 +1055,6 @@ package(doir.core) extern(C) doir.core.host.HookResult vectorCompareHook(bool le
 	immutable size_t byteLength = cast(size_t) descriptor.totalBytes;
 	if (!readVectorBytes(*evaluation, given[0], leftBuf[0 .. byteLength]) || !readVectorBytes(*evaluation, given[1], rightBuf[0 .. byteLength]))
 		return doir.core.host.HookResult.pending;
-	immutable comparison = lessThan ? VectorCompareOp.less : VectorCompareOp.equal;
 	if (evalCompare(comparison, descriptor, maskDescriptor, leftBuf[0 .. byteLength], rightBuf[0 .. byteLength], outBuf[0 .. cast(size_t) maskDescriptor.totalBytes]) != doir.core.primitives.Status.defined)
 		return doir.core.host.HookResult.pending;
 	return finishVector(*evaluation, maskDescriptor.vectorType, outBuf[0 .. cast(size_t) maskDescriptor.totalBytes], result);
@@ -1287,110 +1298,110 @@ private uint float32ToBits(float value) @trusted {
 		"b16 : std.pointer_sized = 16\n"
 		~ "has_f16 : std.u1 = std.numbers.float_available(b16)\n"
 		~ "has_bf16 : std.u1 = std.numbers.bfloat_available(b16)\n"
-		~ "f16_is_bf : std.u1 = std.numbers.is_bfloat(std.numbers.f16)\n"
-		~ "bf16_is_bf : std.u1 = std.numbers.is_bfloat(std.numbers.bf16)\n"
-		~ "h1 : std.numbers.f16 = 1.5\n"
-		~ "h2 : std.numbers.f16 = 2.0\n"
-		~ "h_prod : std.numbers.f16 = std.float.multiply(h1, h2)\n"
-		~ "h_as_u16 : std.numbers.u16 = std.reinterpret_bits(h_prod)\n"
-		~ "b1 : std.numbers.bf16 = 1.5\n"
-		~ "b2 : std.numbers.bf16 = 2.0\n"
-		~ "b_prod : std.numbers.bf16 = std.float.multiply(b1, b2)\n"
-		~ "b_as_u16 : std.numbers.u16 = std.reinterpret_bits(b_prod)\n"
+		~ "f16_is_bf : std.u1 = std.numbers.is_bfloat(std.f16)\n"
+		~ "bf16_is_bf : std.u1 = std.numbers.is_bfloat(std.bf16)\n"
+		~ "h1 : std.f16 = 1.5\n"
+		~ "h2 : std.f16 = 2.0\n"
+		~ "h_prod : std.f16 = std.float.multiply(h1, h2)\n"
+		~ "h_as_u16 : std.u16 = std.reinterpret_bits(h_prod)\n"
+		~ "b1 : std.bf16 = 1.5\n"
+		~ "b2 : std.bf16 = 2.0\n"
+		~ "b_prod : std.bf16 = std.float.multiply(b1, b2)\n"
+		~ "b_as_u16 : std.u16 = std.reinterpret_bits(b_prod)\n"
 		~ "n3 : std.pointer_sized = 3\n"
 		~ "n4 : std.pointer_sized = 4\n"
 		~ "n8 : std.pointer_sized = 8\n"
-		~ "v3f32 : type = std.types.vector(std.numbers.f32, n3)\n"
-		~ "v4f32 : type = std.types.vector(std.numbers.f32, n4)\n"
-		~ "v4u32 : type = std.types.vector(std.numbers.u32, n4)\n"
-		~ "v8f16 : type = std.types.vector(std.numbers.f16, n8)\n"
+		~ "v3f32 : type = std.types.vector(std.f32, n3)\n"
+		~ "v4f32 : type = std.types.vector(std.f32, n4)\n"
+		~ "v4u32 : type = std.types.vector(std.u32, n4)\n"
+		~ "v8f16 : type = std.types.vector(std.f16, n8)\n"
 		~ "v3_size : std.pointer_sized = std.types.size_bits(v3f32)\n"
 		~ "v3_align : std.pointer_sized = std.types.align_bits(v3f32)\n"
 		~ "v3_stride : std.pointer_sized = std.types.stride_bits(v3f32)\n"
 		~ "v3_is_vec : std.u1 = std.types.is_vector(v3f32)\n"
-		~ "v3_lanes : std.pointer_sized = std.types.vector_lane_count(v3f32)\n"
-		~ "f2 : std.numbers.f32 = 2.0\n"
-		~ "f3 : std.numbers.f32 = 3.0\n"
-		~ "f1 : std.numbers.f32 = 1.0\n"
+		~ "v3_lanes : std.pointer_sized = std.types.element_count(v3f32)\n"
+		~ "f2 : std.f32 = 2.0\n"
+		~ "f3 : std.f32 = 3.0\n"
+		~ "f1 : std.f32 = 1.0\n"
 		~ "vf_a : v4f32 = std.vector.splat(f2)\n"
 		~ "vf_b : v4f32 = std.vector.splat(f3)\n"
 		~ "vf_c : v4f32 = std.vector.splat(f1)\n"
 		~ "vf_fma : v4f32 = std.vector.fused_multiply_add(vf_c, vf_a, vf_b)\n"
 		~ "idx0 : std.pointer_sized = 0\n"
 		~ "idx2 : std.pointer_sized = 2\n"
-		~ "f_lane0 : std.numbers.f32 = std.vector.extract_lane(vf_fma, idx0)\n"
-		~ "f_lane0_bits : std.numbers.u32 = std.reinterpret_bits(f_lane0)\n"
+		~ "f_lane0 : std.f32 = std.vector.extract_lane(vf_fma, idx0)\n"
+		~ "f_lane0_bits : std.u32 = std.reinterpret_bits(f_lane0)\n"
 		~ "vf_less : v4u32 = std.vector.is_less(vf_a, vf_b)\n"
 		~ "vf_mask : std.pointer_sized = std.vector.lane_bitmask(vf_less)\n"
 		~ "packed_h : v8f16 = std.vector.pack_lanes(vf_a, vf_b)\n"
 		~ "promoted_h : v4f32 = std.vector.promote_lanes(packed_h)\n"
-		~ "prom_lane2 : std.numbers.f32 = std.vector.extract_lane(promoted_h, idx2)\n"
-		~ "prom_lane2_bits : std.numbers.u32 = std.reinterpret_bits(prom_lane2)\n"
-		~ "check_all : () -> std.numbers.u64 = {\n"
-		~ "\tc1 : std.numbers.u16 = std.comptime_to_runtime(h_as_u16)\n"
-		~ "\tc2 : std.numbers.u16 = std.comptime_to_runtime(b_as_u16)\n"
+		~ "prom_lane2 : std.f32 = std.vector.extract_lane(promoted_h, idx2)\n"
+		~ "prom_lane2_bits : std.u32 = std.reinterpret_bits(prom_lane2)\n"
+		~ "check_all : () -> std.u64 = {\n"
+		~ "\tc1 : std.u16 = std.comptime_to_runtime(h_as_u16)\n"
+		~ "\tc2 : std.u16 = std.comptime_to_runtime(b_as_u16)\n"
 		~ "\tc3 : std.pointer_sized = std.comptime_to_runtime(v3_size)\n"
 		~ "\tc4 : std.pointer_sized = std.comptime_to_runtime(v3_align)\n"
 		~ "\tc5 : std.pointer_sized = std.comptime_to_runtime(v3_stride)\n"
-		~ "\tc6 : std.numbers.u32 = std.comptime_to_runtime(f_lane0_bits)\n"
+		~ "\tc6 : std.u32 = std.comptime_to_runtime(f_lane0_bits)\n"
 		~ "\tc7 : std.pointer_sized = std.comptime_to_runtime(vf_mask)\n"
-		~ "\tc8 : std.numbers.u32 = std.comptime_to_runtime(prom_lane2_bits)\n"
+		~ "\tc8 : std.u32 = std.comptime_to_runtime(prom_lane2_bits)\n"
 		~ "\tflag_a : std.u1 = std.logical_and(has_f16, has_bf16)\n"
 		~ "\tflag_b : std.u1 = std.logical_not(f16_is_bf)\n"
 		~ "\tflag_c : std.u1 = std.logical_and(flag_a, flag_b)\n"
 		~ "\tflag_d : std.u1 = std.logical_and(flag_c, bf16_is_bf)\n"
 		~ "\tflag_e : std.u1 = std.logical_and(flag_d, v3_is_vec)\n"
 		~ "\tflag_rt : std.u1 = std.comptime_to_runtime(flag_e)\n"
-		~ "\tmsg : std.c_string = \"flags\"\n"
+		~ "\tmsg : std.null_terminated_string = \"flags\"\n"
 		~ "\t_ : void = std.diagnostics.assert(flag_rt, msg)\n"
 		~ "\tlanes_rt : std.pointer_sized = std.comptime_to_runtime(v3_lanes)\n"
-		~ "\tu1 : std.numbers.u64 = std.numbers.widen(c1)\n"
-		~ "\tu2 : std.numbers.u64 = std.numbers.widen(c2)\n"
-		~ "\tu3 : std.numbers.u64 = std.numbers.widen(c3)\n"
-		~ "\tu4 : std.numbers.u64 = std.numbers.widen(c4)\n"
-		~ "\tu5 : std.numbers.u64 = std.numbers.widen(c5)\n"
-		~ "\tu6 : std.numbers.u64 = std.numbers.widen(c6)\n"
-		~ "\tu7 : std.numbers.u64 = std.numbers.widen(c7)\n"
-		~ "\tu8 : std.numbers.u64 = std.numbers.widen(c8)\n"
-		~ "\tu9 : std.numbers.u64 = std.numbers.widen(lanes_rt)\n"
-		~ "\ts1 : std.numbers.u64 = std.integer.add(u1, u2)\n"
-		~ "\ts2 : std.numbers.u64 = std.integer.add(s1, u3)\n"
-		~ "\ts3 : std.numbers.u64 = std.integer.add(s2, u4)\n"
-		~ "\ts4 : std.numbers.u64 = std.integer.add(s3, u5)\n"
-		~ "\ts5 : std.numbers.u64 = std.integer.add(s4, u6)\n"
-		~ "\ts6 : std.numbers.u64 = std.integer.add(s5, u7)\n"
-		~ "\ts7 : std.numbers.u64 = std.integer.add(s6, u8)\n"
-		~ "\ts8 : std.numbers.u64 = std.integer.add(s7, u9)\n"
+		~ "\tu1 : std.u64 = std.numbers.widen(c1)\n"
+		~ "\tu2 : std.u64 = std.numbers.widen(c2)\n"
+		~ "\tu3 : std.u64 = std.numbers.widen(c3)\n"
+		~ "\tu4 : std.u64 = std.numbers.widen(c4)\n"
+		~ "\tu5 : std.u64 = std.numbers.widen(c5)\n"
+		~ "\tu6 : std.u64 = std.numbers.widen(c6)\n"
+		~ "\tu7 : std.u64 = std.numbers.widen(c7)\n"
+		~ "\tu8 : std.u64 = std.numbers.widen(c8)\n"
+		~ "\tu9 : std.u64 = std.numbers.widen(lanes_rt)\n"
+		~ "\ts1 : std.u64 = std.integer.add(u1, u2)\n"
+		~ "\ts2 : std.u64 = std.integer.add(s1, u3)\n"
+		~ "\ts3 : std.u64 = std.integer.add(s2, u4)\n"
+		~ "\ts4 : std.u64 = std.integer.add(s3, u5)\n"
+		~ "\ts5 : std.u64 = std.integer.add(s4, u6)\n"
+		~ "\ts6 : std.u64 = std.integer.add(s5, u7)\n"
+		~ "\ts7 : std.u64 = std.integer.add(s6, u8)\n"
+		~ "\ts8 : std.u64 = std.integer.add(s7, u9)\n"
 		~ "\t_ : _ = std.return(s8)\n"
 		~ "}\n"
-		~ "runtime_half : (a_raw: std.numbers.u64, b_raw: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\ta16 : std.numbers.u16 = std.numbers.truncate(a_raw)\n"
-		~ "\tb16 : std.numbers.u16 = std.numbers.truncate(b_raw)\n"
-		~ "\ta : std.numbers.f16 = std.reinterpret_bits(a16)\n"
-		~ "\tb : std.numbers.bf16 = std.reinterpret_bits(b16)\n"
-		~ "\ta32 : std.numbers.f32 = std.numbers.float_convert(a)\n"
-		~ "\tb32 : std.numbers.f32 = std.numbers.float_convert(b)\n"
-		~ "\tsum : std.numbers.f32 = std.float.add(a32, b32)\n"
-		~ "\tback : std.numbers.f16 = std.numbers.float_convert(sum)\n"
-		~ "\tbits16 : std.numbers.u16 = std.reinterpret_bits(back)\n"
-		~ "\tout : std.numbers.u64 = std.numbers.widen(bits16)\n"
+		~ "runtime_half : (a_raw: std.u64, b_raw: std.u64) -> std.u64 = {\n"
+		~ "\ta16 : std.u16 = std.numbers.truncate(a_raw)\n"
+		~ "\tb16 : std.u16 = std.numbers.truncate(b_raw)\n"
+		~ "\ta : std.f16 = std.reinterpret_bits(a16)\n"
+		~ "\tb : std.bf16 = std.reinterpret_bits(b16)\n"
+		~ "\ta32 : std.f32 = std.numbers.float_convert(a)\n"
+		~ "\tb32 : std.f32 = std.numbers.float_convert(b)\n"
+		~ "\tsum : std.f32 = std.float.add(a32, b32)\n"
+		~ "\tback : std.f16 = std.numbers.float_convert(sum)\n"
+		~ "\tbits16 : std.u16 = std.reinterpret_bits(back)\n"
+		~ "\tout : std.u64 = std.numbers.widen(bits16)\n"
 		~ "\t_ : _ = std.return(out)\n"
 		~ "}\n"
-		~ "v4i32 : type = std.types.vector(std.numbers.i32, n4)\n"
+		~ "v4i32 : type = std.types.vector(std.i32, n4)\n"
 		~ "v3f32_ptr : type = compiler.pointer(v3f32)\n"
 		~ "vec_helper : (x: v4f32, y: v4f32) -> v4f32 = {\n"
-		~ "\tone_c : std.numbers.f32 = 1.0\n"
+		~ "\tone_c : std.f32 = 1.0\n"
 		~ "\tone_v : v4f32 = std.vector.splat(one_c)\n"
 		~ "\tone_rt : v4f32 = std.comptime_to_runtime(one_v)\n"
 		~ "\tr : v4f32 = std.vector.fused_multiply_add(one_rt, x, y)\n"
 		~ "\t_ : _ = std.return(r)\n"
 		~ "}\n"
-		~ "runtime_simd : (seed_raw: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\ts32 : std.numbers.u32 = std.numbers.truncate(seed_raw)\n"
-		~ "\tsf : std.numbers.f32 = std.numbers.float_convert(s32)\n"
+		~ "runtime_simd : (seed_raw: std.u64) -> std.u64 = {\n"
+		~ "\ts32 : std.u32 = std.numbers.truncate(seed_raw)\n"
+		~ "\tsf : std.f32 = std.numbers.float_convert(s32)\n"
 		~ "\tva : v4f32 = std.vector.splat(sf)\n"
-		~ "\tthree_c : std.numbers.f32 = 3.0\n"
-		~ "\tthree_rt : std.numbers.f32 = std.comptime_to_runtime(three_c)\n"
+		~ "\tthree_c : std.f32 = 3.0\n"
+		~ "\tthree_rt : std.f32 = std.comptime_to_runtime(three_c)\n"
 		~ "\tvb : v4f32 = std.vector.splat(three_rt)\n"
 		~ "\ti1_c : std.pointer_sized = 1\n"
 		~ "\ti1 : std.pointer_sized = std.comptime_to_runtime(i1_c)\n"
@@ -1408,15 +1419,15 @@ private uint float32ToBits(float value) @trusted {
 		~ "\tv3_back : v3f32 = std.pointers.load(slot)\n"
 		~ "\tzero_c : std.pointer_sized = 0\n"
 		~ "\tzero_rt : std.pointer_sized = std.comptime_to_runtime(zero_c)\n"
-		~ "\tl0 : std.numbers.f32 = std.vector.extract_lane(q_f, zero_rt)\n"
-		~ "\tl1 : std.numbers.f32 = std.vector.extract_lane(v3_back, i1)\n"
-		~ "\tsum_f : std.numbers.f32 = std.float.add(l0, l1)\n"
-		~ "\tsum_u : std.numbers.u64 = std.numbers.float_convert(sum_f)\n"
+		~ "\tl0 : std.f32 = std.vector.extract_lane(q_f, zero_rt)\n"
+		~ "\tl1 : std.f32 = std.vector.extract_lane(v3_back, i1)\n"
+		~ "\tsum_f : std.f32 = std.float.add(l0, l1)\n"
+		~ "\tsum_u : std.u64 = std.numbers.float_convert(sum_f)\n"
 		~ "\t// sum_u = 7 + 2 = 9; 9 * 100 + 15 = 915\n"
-		~ "\thundred_c : std.numbers.u64 = 100\n"
-		~ "\thundred : std.numbers.u64 = std.comptime_to_runtime(hundred_c)\n"
-		~ "\tscaled : std.numbers.u64 = std.integer.multiply(sum_u, hundred)\n"
-		~ "\tout : std.numbers.u64 = std.integer.add(scaled, bm)\n"
+		~ "\thundred_c : std.u64 = 100\n"
+		~ "\thundred : std.u64 = std.comptime_to_runtime(hundred_c)\n"
+		~ "\tscaled : std.u64 = std.integer.multiply(sum_u, hundred)\n"
+		~ "\tout : std.u64 = std.integer.add(scaled, bm)\n"
 		~ "\t_ : _ = std.return(out)\n"
 		~ "}\n";
 

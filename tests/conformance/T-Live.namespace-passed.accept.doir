@@ -1,0 +1,5 @@
+// T-Live: `std.targets.compile_for` accepts a namespace and restricts its members to the named target. backends: support/two-targets.doir
+kernels : namespace = {
+	width : std.u8 = 8
+}
+_ : _ = std.targets.compile_for(kernels, targets.a)

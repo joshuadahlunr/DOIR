@@ -1,0 +1,298 @@
+// backends: backends.linux_elf.doir
+// End-to-end test for Phase 4C DOIR middleware & safety features:
+// - `std.slices.*`: `slice(T)`, `make`, `empty`, `pointer`, `length`, `is_empty`, `at`, `subslice`, `fill`, `copy`, `equal`
+// - `std.equals`: scalars, pointers, arrays, structs (skipping padding), and `std.types.tagged_union` (active variant only)
+// - `std.defer_on_return`: skips normal block exit and intra-function `jump_to`, runs on `std.return`
+// - `std.types.move_only` + stack-slot `std.move` + re-init `std.pointers.store`
+
+u64_ptr : type = std.types.pointer(std.u64)
+u64_slice : type = std.slices.slice(std.u64)
+len4 : std.pointer_sized = 4
+u64_arr4 : type = std.types.array(std.u64, len4)
+u64_arr4_ptr : type = std.types.pointer(u64_arr4)
+
+// Struct with padding bytes (`u8` + `u64`).
+PaddedPair : type = {
+	flag : std.u8
+	value : std.u64
+}
+PaddedPair_ptr : type = std.types.pointer(PaddedPair)
+
+// Tagged union: tag 0 -> `u32`, tag 1 -> `PaddedPair`.
+TaggedPayload : type = {
+	as_u32 : std.u32
+	as_pair : PaddedPair
+}
+_ : type = std.types.union(TaggedPayload)
+TaggedVal : type = {
+	tag : std.u8
+	payload : TaggedPayload
+}
+_ : type = std.types.tagged_union(TaggedVal)
+TaggedVal_ptr : type = std.types.pointer(TaggedVal)
+TaggedPayload_ptr : type = std.types.pointer(TaggedPayload)
+
+// Move-only resource handle.
+MoveHandle : type = {
+	id : std.u64
+}
+_ : type = std.types.move_only(MoveHandle)
+MoveHandle_ptr : type = std.types.pointer(MoveHandle)
+
+// Compile-time checks for `std.types.is_tagged_union` and `std.types.is_move_only`.
+ct_tu : std.u1 = std.types.is_tagged_union(TaggedVal)
+ct_mo : std.u1 = std.types.is_move_only(MoveHandle)
+ct_pair_mo : std.u1 = std.types.is_move_only(PaddedPair)
+ct_not_mo : std.u1 = std.logical_not(ct_pair_mo)
+m_flags : std.null_terminated_string = "is_tagged_union / is_move_only failed"
+_ : void = std.diagnostics.assert(ct_tu, m_flags)
+_ : void = std.diagnostics.assert(ct_mo, m_flags)
+_ : void = std.diagnostics.assert(ct_not_mo, m_flags)
+
+// 1. Test `std.slices.*`.
+test_slices_t : type = () -> std.u1
+_ : type = std.types.never_comptime(test_slices_t)
+test_slices : test_slices_t = {
+	c0 : std.pointer_sized = 0
+	c1 : std.pointer_sized = 1
+	c2 : std.pointer_sized = 2
+	c3 : std.pointer_sized = 3
+	c4 : std.pointer_sized = 4
+	r0 : std.pointer_sized = std.comptime_to_runtime(c0)
+	r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+	r2 : std.pointer_sized = std.comptime_to_runtime(c2)
+	r3 : std.pointer_sized = std.comptime_to_runtime(c3)
+	r4 : std.pointer_sized = std.comptime_to_runtime(c4)
+
+	emp : u64_slice = std.slices.empty()
+	ok_emp : std.u1 = std.slices.is_empty(emp)
+
+	a_slot : u64_arr4_ptr = std.stack.allocate(u64_arr4)
+	b_slot : u64_arr4_ptr = std.stack.allocate(u64_arr4)
+	ap : u64_ptr = std.reinterpret_bits(a_slot)
+	bp : u64_ptr = std.reinterpret_bits(b_slot)
+	sa : u64_slice = std.slices.make(ap, r4)
+	sb : u64_slice = std.slices.make(bp, r4)
+
+	v7_c : std.u64 = 7
+	v7 : std.u64 = std.comptime_to_runtime(v7_c)
+	_ : void = std.slices.fill(sa, v7)
+	v99_c : std.u64 = 99
+	v99 : std.u64 = std.comptime_to_runtime(v99_c)
+	p2 : u64_ptr = std.slices.at(sa, r2)
+	_ : std.u64 = std.pointers.store(p2, v99)
+
+	copied : std.pointer_sized = std.slices.copy(sb, sa)
+	ok_cp : std.u1 = std.integer.is_equal(copied, r4)
+	ok_eq1 : std.u1 = std.slices.equal(sa, sb)
+
+	sub_a : u64_slice = std.slices.subslice(sa, r1, r3)
+	sub_b : u64_slice = std.slices.subslice(sb, r1, r3)
+	sub_len : std.pointer_sized = std.slices.length(sub_a)
+	ok_sublen : std.u1 = std.integer.is_equal(sub_len, r2)
+	ok_subeq : std.u1 = std.slices.equal(sub_a, sub_b)
+	sp1 : u64_ptr = std.slices.at(sub_a, r1)
+	sv1 : std.u64 = std.pointers.load(sp1)
+	ok_sv : std.u1 = std.integer.is_equal(sv1, v99)
+
+	a0 : std.u1 = std.logical_and(ok_emp, ok_cp)
+	a1 : std.u1 = std.logical_and(ok_eq1, ok_sublen)
+	a2 : std.u1 = std.logical_and(ok_subeq, ok_sv)
+	a01 : std.u1 = std.logical_and(a0, a1)
+	out : std.u1 = std.logical_and(a01, a2)
+	_ : _ = std.return(out)
+}
+
+// 2. Test structural & tagged-union `std.equals` (ignoring inactive union bytes and struct padding).
+test_equals_t : type = () -> std.u1
+_ : type = std.types.never_comptime(test_equals_t)
+test_equals : test_equals_t = {
+	f_tag : std.meta.entity = std.meta.entity_of(TaggedVal.tag)
+	f_pay : std.meta.entity = std.meta.entity_of(TaggedVal.payload)
+	f_u32 : std.meta.entity = std.meta.entity_of(TaggedPayload.as_u32)
+	f_pair : std.meta.entity = std.meta.entity_of(TaggedPayload.as_pair)
+	f_pflag : std.meta.entity = std.meta.entity_of(PaddedPair.flag)
+	f_pval : std.meta.entity = std.meta.entity_of(PaddedPair.value)
+
+	// Fill slot A with 0xAA and slot B with 0x55 so inactive union & padding bytes differ!
+	sa : TaggedVal_ptr = std.stack.allocate(TaggedVal)
+	sb : TaggedVal_ptr = std.stack.allocate(TaggedVal)
+	sz_c : std.pointer_sized = 24
+	sz : std.pointer_sized = std.comptime_to_runtime(sz_c)
+	b_aa_c : std.u8 = 0xAA
+	b_55_c : std.u8 = 0x55
+	b_aa : std.u8 = std.comptime_to_runtime(b_aa_c)
+	b_55 : std.u8 = std.comptime_to_runtime(b_55_c)
+	raw_a : std.byte_pointer = std.reinterpret_bits(sa)
+	raw_b : std.byte_pointer = std.reinterpret_bits(sb)
+	_ : std.byte_pointer = std.memory.set(raw_a, b_aa, sz)
+	_ : std.byte_pointer = std.memory.set(raw_b, b_55, sz)
+
+	// Variant 0 (`as_u32 = 12345`) with different garbage in remaining payload bytes.
+	t0_c : std.u8 = 0
+	t0 : std.u8 = std.comptime_to_runtime(t0_c)
+	u_val_c : std.u32 = 12345
+	u_val : std.u32 = std.comptime_to_runtime(u_val_c)
+	_ : std.u8 = std.pointers.store_field(sa, f_tag, t0)
+	_ : std.u8 = std.pointers.store_field(sb, f_tag, t0)
+	pa_p : TaggedPayload_ptr = std.types.field_pointer(sa, f_pay)
+	pb_p : TaggedPayload_ptr = std.types.field_pointer(sb, f_pay)
+	_ : std.u32 = std.pointers.store_field(pa_p, f_u32, u_val)
+	_ : std.u32 = std.pointers.store_field(pb_p, f_u32, u_val)
+	va : TaggedVal = std.pointers.load(sa)
+	vb : TaggedVal = std.pointers.load(sb)
+	ok_v0_eq : std.u1 = std.equals(va, vb)
+
+	// Variant 1 (`PaddedPair { flag = 1, value = 777 }`) with different padding bytes -> still equal!
+	t1_c : std.u8 = 1
+	t1 : std.u8 = std.comptime_to_runtime(t1_c)
+	v777_c : std.u64 = 777
+	v777 : std.u64 = std.comptime_to_runtime(v777_c)
+	_ : std.u8 = std.pointers.store_field(sa, f_tag, t1)
+	_ : std.u8 = std.pointers.store_field(sb, f_tag, t1)
+	ppa : PaddedPair_ptr = std.types.field_pointer(pa_p, f_pair)
+	ppb : PaddedPair_ptr = std.types.field_pointer(pb_p, f_pair)
+	_ : std.u8 = std.pointers.store_field(ppa, f_pflag, t1)
+	_ : std.u64 = std.pointers.store_field(ppa, f_pval, v777)
+	_ : std.u8 = std.pointers.store_field(ppb, f_pflag, t1)
+	_ : std.u64 = std.pointers.store_field(ppb, f_pval, v777)
+	va1 : TaggedVal = std.pointers.load(sa)
+	vb1 : TaggedVal = std.pointers.load(sb)
+	ok_v1_eq : std.u1 = std.equals(va1, vb1)
+
+	// Different tags -> not equal!
+	_ : std.u8 = std.pointers.store_field(sb, f_tag, t0)
+	vb_diff : TaggedVal = std.pointers.load(sb)
+	eq_diff : std.u1 = std.equals(va1, vb_diff)
+	ok_diff : std.u1 = std.logical_not(eq_diff)
+
+	a0 : std.u1 = std.logical_and(ok_v0_eq, ok_v1_eq)
+	out : std.u1 = std.logical_and(a0, ok_diff)
+	_ : _ = std.return(out)
+}
+
+// 3. Test `std.defer_on_return` (skips normal block exit & `jump_to`, runs on `std.return`).
+test_defer_on_return : (take_early: std.u1, log_slot: u64_ptr) -> std.u64 = {
+	c0 : std.u64 = 0
+	c10 : std.u64 = 10
+	c100 : std.u64 = 100
+	r0 : std.u64 = std.comptime_to_runtime(c0)
+	r10 : std.u64 = std.comptime_to_runtime(c10)
+	r100 : std.u64 = std.comptime_to_runtime(c100)
+	_ : std.u64 = std.pointers.store(log_slot, r0)
+
+	// Inner block with `defer_on_return(+100)` and normal `defer(+10)`:
+	// - When `take_early == false`, inner block finishes normally -> +10 runs, +100 MUST NOT run!
+	// - When `take_early == true`, inner block executes `std.return` -> BOTH +10 and +100 run!
+	inner : block = {
+		add100 : block = {
+			cur : std.u64 = std.pointers.load(log_slot)
+			nxt : std.u64 = std.integer.add(cur, r100)
+			_ : std.u64 = std.pointers.store(log_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		add10 : block = {
+			cur : std.u64 = std.pointers.load(log_slot)
+			nxt : std.u64 = std.integer.add(cur, r10)
+			_ : std.u64 = std.pointers.store(log_slot, nxt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.defer_on_return(add100)
+		_ : void = std.defer(add10)
+		early_b : block = {
+			c1 : std.u64 = 1
+			r1 : std.u64 = std.comptime_to_runtime(c1)
+			_ : _ = std.return(r1)
+		}
+		norm_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(take_early, early_b, norm_b)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.run_block(inner)
+	c2 : std.u64 = 2
+	r2 : std.u64 = std.comptime_to_runtime(c2)
+	_ : _ = std.return(r2)
+}
+
+// 4. Test `std.types.move_only` + stack-slot `std.move` + re-init `std.pointers.store` + reuse.
+consume_handle : (h: MoveHandle) -> std.u64 = {
+	f_id : std.meta.entity = std.meta.entity_of(MoveHandle.id)
+	out : std.u64 = std.extract_field(h, f_id)
+	_ : _ = std.return(out)
+}
+
+test_move_only_t : type = () -> std.u1
+_ : type = std.types.never_comptime(test_move_only_t)
+test_move_only : test_move_only_t = {
+	c11 : std.u64 = 11
+	c31 : std.u64 = 31
+	c42 : std.u64 = 42
+	r11 : std.u64 = std.comptime_to_runtime(c11)
+	r31 : std.u64 = std.comptime_to_runtime(c31)
+	r42 : std.u64 = std.comptime_to_runtime(c42)
+	slot : MoveHandle_ptr = std.stack.allocate(MoveHandle)
+	h1 : MoveHandle = MoveHandle(r11)
+	_ : MoveHandle = std.pointers.store(slot, h1)
+	l1 : MoveHandle = std.pointers.load(slot)
+	m1 : MoveHandle = std.move(l1)
+	a : std.u64 = consume_handle(m1)
+	// Re-initializing moved slot restores usability:
+	h2 : MoveHandle = MoveHandle(r31)
+	_ : MoveHandle = std.pointers.store(slot, h2)
+	l2 : MoveHandle = std.pointers.load(slot)
+	m2 : MoveHandle = std.move(l2)
+	b : std.u64 = consume_handle(m2)
+	sum : std.u64 = std.integer.add(a, b)
+	out : std.u1 = std.integer.is_equal(sum, r42)
+	_ : _ = std.return(out)
+}
+
+ok_s : std.u1 = test_slices()
+ok_e : std.u1 = test_equals()
+log_slot : u64_ptr = std.stack.allocate(std.u64)
+f_c : std.u1 = 0
+t_c : std.u1 = 1
+f_r : std.u1 = std.comptime_to_runtime(f_c)
+t_r : std.u1 = std.comptime_to_runtime(t_c)
+_ : std.u64 = test_defer_on_return(f_r, log_slot)
+log_norm : std.u64 = std.pointers.load(log_slot)
+_ : std.u64 = test_defer_on_return(t_r, log_slot)
+log_early : std.u64 = std.pointers.load(log_slot)
+e10_c : std.u64 = 10
+e110_c : std.u64 = 110
+e10 : std.u64 = std.comptime_to_runtime(e10_c)
+e110 : std.u64 = std.comptime_to_runtime(e110_c)
+ok_d1 : std.u1 = std.integer.is_equal(log_norm, e10)
+ok_d2 : std.u1 = std.integer.is_equal(log_early, e110)
+ok_d : std.u1 = std.logical_and(ok_d1, ok_d2)
+ok_m : std.u1 = test_move_only()
+
+ok_01 : std.u1 = std.logical_and(ok_s, ok_e)
+ok_23 : std.u1 = std.logical_and(ok_d, ok_m)
+all_ok : std.u1 = std.logical_and(ok_01, ok_23)
+
+ok_lit : std.byte_pointer = "phase4c ok\n"
+ok_static : std.byte_pointer = std.static.allocate_read_only(ok_lit)
+bad_lit : std.byte_pointer = "phase4c FAIL\n"
+bad_static : std.byte_pointer = std.static.allocate_read_only(bad_lit)
+ok_len_c : std.pointer_sized = 11
+bad_len_c : std.pointer_sized = 13
+stdout : std.pointer_difference = std.os.files.standard_output()
+pass_blk : block = {
+	msg : std.byte_pointer = std.comptime_to_runtime(ok_static)
+	len : std.pointer_sized = std.comptime_to_runtime(ok_len_c)
+	_ : std.pointer_difference = std.os.files.write(stdout, msg, len)
+	c0 : std.u8 = 0
+	code0 : std.u8 = std.comptime_to_runtime(c0)
+	_ : _ = std.block_result(code0)
+}
+fail_blk : block = {
+	msg : std.byte_pointer = std.comptime_to_runtime(bad_static)
+	len : std.pointer_sized = std.comptime_to_runtime(bad_len_c)
+	_ : std.pointer_difference = std.os.files.write(stdout, msg, len)
+	c1 : std.u8 = 1
+	code1 : std.u8 = std.comptime_to_runtime(c1)
+	_ : _ = std.block_result(code1)
+}
+exit_code : std.u8 = std.if(all_ok, pass_blk, fail_blk)
+_ : void = std.os.process.exit(exit_code)

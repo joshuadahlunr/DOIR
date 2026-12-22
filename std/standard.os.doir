@@ -59,15 +59,15 @@ os : namespace = {
 
 		standard_stream_t : type = () -> result
 		// `permissions` are the POSIX mode bits (0o644, say), used only with `flags.create`; an operating system without them ignores them.
-		open_t : type = (path: std.c_string, flags: std.pointer_sized, permissions: std.pointer_sized) -> result
+		open_t : type = (path: std.null_terminated_string, flags: std.pointer_sized, permissions: std.pointer_sized) -> result
 		handle_t : type = (h: handle) -> result
 		// Moves up to `size` bytes between the file and `buffer`, and returns how many moved; 0 from `read` is the end of the file.
 		transfer_t : type = (h: handle, buffer: std.byte_pointer, size: std.pointer_sized) -> result
 		// Returns the new position, in bytes from the start of the file.
 		seek_t : type = (h: handle, offset: std.pointer_difference, origin: std.pointer_sized) -> result
-		path_t : type = (path: std.c_string) -> result
-		rename_t : type = (from: std.c_string, to: std.c_string) -> result
-		print_t : type = (message: std.c_string) -> result
+		path_t : type = (path: std.null_terminated_string) -> result
+		rename_t : type = (from: std.null_terminated_string, to: std.null_terminated_string) -> result
+		print_t : type = (message: std.null_terminated_string) -> result
 		_ : type = std.types.never_comptime(standard_stream_t)
 		_ : type = std.types.never_comptime(open_t)
 		_ : type = std.types.never_comptime(handle_t)
@@ -104,8 +104,8 @@ os : namespace = {
 
 	// The calls that copy a name into the caller's `buffer` return the name's size, and add a zero byte only when the size is below `capacity`, so a result of at least `capacity` asks for a larger buffer.
 	directories : namespace = {
-		create_t : type = (path: std.c_string, permissions: std.pointer_sized) -> result
-		path_t : type = (path: std.c_string) -> result
+		create_t : type = (path: std.null_terminated_string, permissions: std.pointer_sized) -> result
+		path_t : type = (path: std.null_terminated_string) -> result
 		handle_t : type = (h: handle) -> result
 		name_t : type = (h: handle, buffer: std.byte_pointer, capacity: std.pointer_sized) -> result
 		current_t : type = (buffer: std.byte_pointer, capacity: std.pointer_sized) -> result
@@ -133,7 +133,7 @@ os : namespace = {
 		exit_t : type = (status: std.u8) -> void
 		count_t : type = () -> std.pointer_sized
 		argument_t : type = (index: std.pointer_sized, buffer: std.byte_pointer, capacity: std.pointer_sized) -> result
-		environment_t : type = (name: std.c_string, buffer: std.byte_pointer, capacity: std.pointer_sized) -> result
+		environment_t : type = (name: std.null_terminated_string, buffer: std.byte_pointer, capacity: std.pointer_sized) -> result
 		_ : type = std.types.never_comptime(exit_t)
 		_ : type = std.types.never_comptime(count_t)
 		_ : type = std.types.never_comptime(argument_t)
@@ -199,7 +199,7 @@ os : namespace = {
 	}
 
 	threads : namespace = {
-		// What a thread runs, handed `create`'s `argument`; it returns nothing, since Windows keeps only 32 bits of a thread's result, so a result goes back through `argument`.
+		// What a thread runs, handed `create`'s `argument`; it returns nothing so any result goes back through `argument`.
 		export entry_t : type = (argument: std.byte_pointer) -> void
 		export entry_pointer : type = std.types.function_pointer(entry_t)
 
@@ -346,16 +346,16 @@ os : namespace = {
 			out : result = repeat(writing, h, buffer, size)
 			_ : _ = std.return(out)
 		}
-		write_all_symbol : std.c_string = "std.os.files.write_all"
-		_ : _ = std.functions.set_symbol_name(write_all, write_all_symbol)
+		write_all_symbol : std.null_terminated_string = "std.os.files.write_all"
+		_ : _ = std.symbols.set_symbol_name(write_all, write_all_symbol)
 
 		read_all : files.transfer_t = {
 			writing : std.u1 = std.false
 			out : result = repeat(writing, h, buffer, size)
 			_ : _ = std.return(out)
 		}
-		read_all_symbol : std.c_string = "std.os.files.read_all"
-		_ : _ = std.functions.set_symbol_name(read_all, read_all_symbol)
+		read_all_symbol : std.null_terminated_string = "std.os.files.read_all"
+		_ : _ = std.symbols.set_symbol_name(read_all, read_all_symbol)
 
 		// Seeks to the current position to learn it, to the end to learn the size, then back.
 		size : files.handle_t = {
@@ -379,8 +379,8 @@ os : namespace = {
 			out : result = std.if(lost, report_here, measure)
 			_ : _ = std.return(out)
 		}
-		size_symbol : std.c_string = "std.os.files.size"
-		_ : _ = std.functions.set_symbol_name(size, size_symbol)
+		size_symbol : std.null_terminated_string = "std.os.files.size"
+		_ : _ = std.symbols.set_symbol_name(size, size_symbol)
 
 		// Counts the bytes before the zero terminator, then writes them all.
 		print : files.print_t = {
@@ -417,7 +417,7 @@ os : namespace = {
 			out : result = std.if(bad_output, report_bad, write_message)
 			_ : _ = std.return(out)
 		}
-		print_symbol : std.c_string = "std.os.files.print"
-		_ : _ = std.functions.set_symbol_name(print, print_symbol)
+		print_symbol : std.null_terminated_string = "std.os.files.print"
+		_ : _ = std.symbols.set_symbol_name(print, print_symbol)
 	}
 }

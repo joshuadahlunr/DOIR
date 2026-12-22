@@ -1,0 +1,8 @@
+// Passing a false condition to `std.assume(...)` during comptime evaluation is a compile error (`C-Interpret`).
+bad_assume : () -> std.u64 = {
+	_ : void = std.assume(std.false)
+	z : std.u64 = 0
+	_ : _ = std.return(z)
+}
+bad : std.u64 = bad_assume()
+_ : void = std.halt()

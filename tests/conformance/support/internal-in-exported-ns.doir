@@ -1,0 +1,9 @@
+// Support file for `I-ExportNS` + `internal` visibility tests.
+export pkg : namespace = {
+	public_val : std.u8 = 7
+	internal secret_val : std.u8 = 9
+	internal nested : namespace = {
+		still_hidden : std.u8 = 11
+		export reexported : std.u8 = 13
+	}
+}

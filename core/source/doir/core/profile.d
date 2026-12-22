@@ -248,6 +248,6 @@ bool allowed(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 	assert(builtinPath(evaluation, doir.core.types.through(store, call.callee), buffer) == "sections.make", "a builtin's path is below compiler");
 	assert(builtinPath(evaluation, entries[0], buffer).length == 0, "a program declaration has no builtin path");
 	assert(namesStandard("standard.doir"), "plain standard.doir matches");
-	assert(namesStandard("a\\standard.doir"), "windows path standard.doir matches");
+	assert(namesStandard("a\\standard.doir"), "backslash path standard.doir matches");
 	assert(!namesStandard("standard.doir.bak"), "non-standard suffix does not match");
 }

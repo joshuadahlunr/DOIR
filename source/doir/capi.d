@@ -260,7 +260,7 @@ export extern(C) int doir_register_frontend_extension(doir.core.capi.DoirContext
 ///   block = Target enclosing block entity.
 ///   insert_before = Existing sibling entity or `DOIR_INVALID_ENTITY` to append.
 ///   name = Optional NUL-terminated declaration name.
-///   type_path = NUL-terminated declared type path (e.g. `"_"` or `"std.numbers.u64"`).
+///   type_path = NUL-terminated declared type path (e.g. `"_"` or `"std.u64"`).
 ///   callee_path = NUL-terminated dotted callee path.
 ///
 /// Returns: Created entity id, or `DOIR_INVALID_ENTITY` on failure.
@@ -1423,16 +1423,16 @@ private void collectFullDiagnostics(ref FullContext context) @trusted {
 
 	// 1. Incremental edit re-JITs only the edited function and bumps doir_full_revision.
 	static immutable string initialSrc =
-		"alpha : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tk : std.numbers.u64 = 10\n"
-		~ "\tkr : std.numbers.u64 = std.comptime_to_runtime(k)\n"
-		~ "\tsum : std.numbers.u64 = std.integer.add(x, kr)\n"
+		"alpha : (x: std.u64) -> std.u64 = {\n"
+		~ "\tk : std.u64 = 10\n"
+		~ "\tkr : std.u64 = std.comptime_to_runtime(k)\n"
+		~ "\tsum : std.u64 = std.integer.add(x, kr)\n"
 		~ "\t_ : _ = std.return(sum)\n}\n"
-		~ "beta : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\ta : std.numbers.u64 = alpha(x)\n"
-		~ "\tone : std.numbers.u64 = 1\n"
-		~ "\toner : std.numbers.u64 = std.comptime_to_runtime(one)\n"
-		~ "\tsum : std.numbers.u64 = std.integer.add(a, oner)\n"
+		~ "beta : (x: std.u64) -> std.u64 = {\n"
+		~ "\ta : std.u64 = alpha(x)\n"
+		~ "\tone : std.u64 = 1\n"
+		~ "\toner : std.u64 = std.comptime_to_runtime(one)\n"
+		~ "\tsum : std.u64 = std.integer.add(a, oner)\n"
 		~ "\t_ : _ = std.return(sum)\n}\n";
 	assert(doir.core.capi.doir_load_source(context, "inc.doir", initialSrc.ptr, initialSrc.length) == doir.core.capi.DoirStatus.DOIR_OK, "loads initial incremental script");
 	immutable rev1 = doir_full_revision(context);
@@ -1457,40 +1457,40 @@ private void collectFullDiagnostics(ref FullContext context) @trusted {
 	// 2. Custom P-Full tower with `bind_pass` + `until_stable` rewrites `dsl.add_twenty(x)` and executes via Full JIT!
 	static immutable string dslScript =
 		"dsl : namespace = {\n"
-		~ "\tadd_ten : (x: std.numbers.u64) -> std.numbers.u64\n"
-		~ "\tadd_twenty : (x: std.numbers.u64) -> std.numbers.u64\n"
+		~ "\tadd_ten : (x: std.u64) -> std.u64\n"
+		~ "\tadd_twenty : (x: std.u64) -> std.u64\n"
 		~ "\tlower_step : (entity: std.meta.entity) -> void = {\n"
-		~ "\t\tis_c : std.u1 = std.meta.ir.is_call(entity)\n"
+		~ "\t\tis_c : std.u1 = std.meta.builder.is_call(entity)\n"
 		~ "\t\tcheck_call : block = {\n"
-		~ "\t\t\tcallee : std.meta.entity = std.meta.ir.callee(entity)\n"
+		~ "\t\t\tcallee : std.meta.entity = std.meta.builder.callee(entity)\n"
 		~ "\t\t\ttarget20 : std.meta.entity = std.meta.entity_of(add_twenty)\n"
 		~ "\t\t\tis20 : std.u1 = std.integer.is_equal(callee, target20)\n"
 		~ "\t\t\tstep20 : block = {\n"
-		~ "\t\t\t\tblk : std.meta.entity = std.meta.ir.parent(entity)\n"
-		~ "\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
+		~ "\t\t\t\tblk : std.meta.entity = std.meta.builder.parent(entity)\n"
+		~ "\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.u64)\n"
 		~ "\t\t\t\ta10 : std.meta.entity = std.meta.entity_of(add_ten)\n"
-		~ "\t\t\t\tzero_idx : std.numbers.u64 = 0\n"
+		~ "\t\t\t\tzero_idx : std.u64 = 0\n"
 		~ "\t\t\t\torig_arg : std.meta.entity = std.meta.argument(entity, zero_idx)\n"
-		~ "\t\t\t\tinner : std.meta.entity = std.meta.ir.create_call(blk, entity, u64_t, a10)\n"
-		~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(inner, orig_arg)\n"
-		~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, a10)\n"
-		~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_argument(entity, zero_idx, inner)\n"
+		~ "\t\t\t\tinner : std.meta.entity = std.meta.builder.create_call(blk, entity, u64_t, a10)\n"
+		~ "\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(inner, orig_arg)\n"
+		~ "\t\t\t\t_ : std.meta.entity = std.meta.builder.replace_callee(entity, a10)\n"
+		~ "\t\t\t\t_ : std.meta.entity = std.meta.builder.replace_argument(entity, zero_idx, inner)\n"
 		~ "\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
 		~ "\t\t\t}\n"
 		~ "\t\t\tcheck10 : block = {\n"
 		~ "\t\t\t\ttarget10 : std.meta.entity = std.meta.entity_of(add_ten)\n"
 		~ "\t\t\t\tis10 : std.u1 = std.integer.is_equal(callee, target10)\n"
 		~ "\t\t\t\tstep10 : block = {\n"
-		~ "\t\t\t\t\tblk : std.meta.entity = std.meta.ir.parent(entity)\n"
-		~ "\t\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
-		~ "\t\t\t\t\tten_val : std.numbers.u64 = 10\n"
-		~ "\t\t\t\t\tten_c : std.meta.entity = std.meta.ir.create_constant(blk, entity, u64_t, ten_val)\n"
+		~ "\t\t\t\t\tblk : std.meta.entity = std.meta.builder.parent(entity)\n"
+		~ "\t\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.u64)\n"
+		~ "\t\t\t\t\tten_val : std.u64 = 10\n"
+		~ "\t\t\t\t\tten_c : std.meta.entity = std.meta.builder.create_integer_constant(blk, entity, u64_t, ten_val)\n"
 		~ "\t\t\t\t\tc2r : std.meta.entity = std.meta.entity_of(std.comptime_to_runtime)\n"
-		~ "\t\t\t\t\tten_rt : std.meta.entity = std.meta.ir.create_call(blk, entity, u64_t, c2r)\n"
-		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(ten_rt, ten_c)\n"
+		~ "\t\t\t\t\tten_rt : std.meta.entity = std.meta.builder.create_call(blk, entity, u64_t, c2r)\n"
+		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(ten_rt, ten_c)\n"
 		~ "\t\t\t\t\tstd_add : std.meta.entity = std.meta.entity_of(std.integer.add)\n"
-		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, std_add)\n"
-		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(entity, ten_rt)\n"
+		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.builder.replace_callee(entity, std_add)\n"
+		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.builder.append_argument(entity, ten_rt)\n"
 		~ "\t\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
 		~ "\t\t\t\t}\n"
 		~ "\t\t\t\tskip10 : block = { _ : _ = std.block_result(std.nothing) ; }\n"
@@ -1513,8 +1513,8 @@ private void collectFullDiagnostics(ref FullContext context) @trusted {
 		~ "empty_sched : compiler.byte_pointer = \"\"\n"
 		~ "_ : compiler.level = compiler.levels.lower_to(prog_level, dsl_level, dsl.sched)\n"
 		~ "_ : compiler.level = compiler.levels.lower_to(dsl_level, std.level, empty_sched)\n"
-		~ "run_dsl : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
-		~ "\tr : std.numbers.u64 = dsl.add_twenty(x)\n"
+		~ "run_dsl : (x: std.u64) -> std.u64 = {\n"
+		~ "\tr : std.u64 = dsl.add_twenty(x)\n"
 		~ "\t_ : _ = std.return(r)\n}\n";
 	assert(doir.core.capi.doir_load_source(context, "dsl.doir", dslScript.ptr, dslScript.length) == doir.core.capi.DoirStatus.DOIR_OK, "loads custom tower DSL script");
 	argument.as.u64 = 22;
@@ -1534,11 +1534,11 @@ private void collectFullDiagnostics(ref FullContext context) @trusted {
 	assert(doir_full_jit_create(&builderOpts, &builderCtx) == doir.core.capi.DoirStatus.DOIR_OK, "creates Full JIT builder context");
 	scope(exit) doir.core.capi.doir_context_destroy(builderCtx);
 	immutable root = doir.core.capi_builder.doir_builder_root(builderCtx);
-	immutable u64Ty = doir.core.capi_builder.doir_builder_lookup(builderCtx, "std.numbers.u64");
+	immutable u64Ty = doir.core.capi_builder.doir_builder_lookup(builderCtx, "std.u64");
 	immutable addFn = doir.core.capi_builder.doir_builder_lookup(builderCtx, "std.integer.add");
 	immutable retFn = doir.core.capi_builder.doir_builder_lookup(builderCtx, "std.return");
 	assert(root != doir.core.capi_builder.invalidEntityHandle, "builder root created");
-	assert(u64Ty != doir.core.capi_builder.invalidEntityHandle, "lookup std.numbers.u64");
+	assert(u64Ty != doir.core.capi_builder.invalidEntityHandle, "lookup std.u64");
 	assert(addFn != doir.core.capi_builder.invalidEntityHandle, "lookup std.integer.add");
 	assert(retFn != doir.core.capi_builder.invalidEntityHandle, "lookup std.return");
 	immutable fnType = doir.core.capi_builder.doir_builder_create_function_type(builderCtx, root, 0, "sum_t", u64Ty);

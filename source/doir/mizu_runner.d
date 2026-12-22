@@ -1,5 +1,5 @@
 /// Portable in-process Mizu binary runner (`O-Format`, `mizu.portable_format`).
-/// Decodes and executes compiled `.mizu` bytecode images directly on the embedded Mizu VM regardless of host platform (x86-64, ARM64, Windows, macOS, Linux, or wasm32-wasi).
+/// Decodes and executes compiled `.mizu` bytecode images directly on the embedded Mizu VM regardless of host platform (x86-64, ARM64, macOS, Linux, or wasm32-wasi).
 ///
 /// Examples:
 /// ---

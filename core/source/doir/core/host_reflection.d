@@ -3,6 +3,7 @@ module doir.core.host_reflection;
 
 static import diagnose;
 static import doir.core.components.ast;
+static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.components.types;
@@ -424,6 +425,26 @@ package(doir.core) extern(C) doir.core.host.HookResult copyHook(void*, ecrs.regi
 
 // --- Group B: irreducible reflection hooks -----------------------------------
 
+/// Package-internal `HostServices` hook `thisFileHook`, returning the enclosing file's root scope entity (`AT-Inherit`).
+package(doir.core) extern(C) doir.core.host.HookResult thisFileHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)*, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto evaluation = &evaluationOf(host);
+	if (count != 0) return doir.core.host.HookResult.pending;
+	ecrs.registry.EntityId at = site != ecrs.registry.invalidEntity ? site : call;
+	if (at == ecrs.registry.invalidEntity) return doir.core.host.HookResult.pending;
+	foreach (climb; 0 .. doir.core.locations.maxClimb) {
+		if (const loweredFrom = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*evaluation.store, at)) {
+			if (loweredFrom.source != ecrs.registry.invalidEntity && loweredFrom.source != at) {
+				at = loweredFrom.source;
+				continue;
+			}
+		}
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*evaluation.store, at);
+		if (parent is null || parent.parent == ecrs.registry.invalidEntity || parent.parent == at) break;
+		at = parent.parent;
+	}
+	return answer(result, doir.core.components.semantics.Comptime([at], 0, doir.core.components.semantics.ComptimeKind.entity));
+}
+
 /// Package-internal `HostServices` hook `callBeingInlinedHook`.
 package(doir.core) extern(C) doir.core.host.HookResult callBeingInlinedHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)*, size_t count, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
@@ -464,6 +485,10 @@ package(doir.core) extern(C) doir.core.host.HookResult convertsImplicitlyHook(vo
 private bool resolveLocationValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ref doir.core.components.types.SourceLocationValue output) {
 	auto store = evaluation.store;
 	if (evaluation.strings is null) return false;
+	if (const stored = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*store, target)) {
+		output = *stored;
+		return true;
+	}
 	if (const annotated = ecrs.context.findComponent!(doir.core.components.source.SourceAnnotation)(*store, target)) {
 		const lc = annotated.location;
 		output.file = doir.core.strings.intern(*evaluation.strings, lc.file);

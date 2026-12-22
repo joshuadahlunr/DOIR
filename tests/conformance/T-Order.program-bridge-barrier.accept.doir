@@ -1,19 +1,19 @@
 // T-Order: a cross-target bridge call acts as an effect barrier between host memory writes and reads. backends: support/bridged-targets.doir
-i64_ptr : type = std.types.pointer(std.numbers.i64)
-bump : (cell: i64_ptr) -> std.numbers.i64 = {
-	old : std.numbers.i64 = std.pointers.load(cell)
-	ten : std.numbers.i64 = 10
-	ten_r : std.numbers.i64 = std.comptime_to_runtime(ten)
-	next : std.numbers.i64 = std.integer.add(old, ten_r)
-	_ : std.numbers.i64 = std.pointers.store(cell, next)
+i64_ptr : type = std.types.pointer(std.i64)
+bump : (cell: i64_ptr) -> std.i64 = {
+	old : std.i64 = std.pointers.load(cell)
+	ten : std.i64 = 10
+	ten_r : std.i64 = std.comptime_to_runtime(ten)
+	next : std.i64 = std.integer.add(old, ten_r)
+	_ : std.i64 = std.pointers.store(cell, next)
 	_ : _ = std.return(next)
 }
 _ : _ = std.targets.compile_for(bump, targets.b)
-slot : i64_ptr = std.stack.allocate(std.numbers.i64)
-init_v : std.numbers.i64 = 32
-init_r : std.numbers.i64 = std.comptime_to_runtime(init_v)
-_ : std.numbers.i64 = std.pointers.store(slot, init_r)
-res : std.numbers.i64 = bump(slot)
-after : std.numbers.i64 = std.pointers.load(slot)
+slot : i64_ptr = std.stack.allocate(std.i64)
+init_v : std.i64 = 32
+init_r : std.i64 = std.comptime_to_runtime(init_v)
+_ : std.i64 = std.pointers.store(slot, init_r)
+res : std.i64 = bump(slot)
+after : std.i64 = std.pointers.load(slot)
 code : std.u8 = std.numbers.truncate(after)
 _ : void = std.os.process.exit(code)

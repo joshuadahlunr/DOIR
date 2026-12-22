@@ -1,0 +1,25 @@
+// V-Move: moving `v` in one branch of `std.if` leaves `v` live in the mutually exclusive branch.
+pick : (cond: std.u1, v: std.u8) -> std.u8 = {
+	c1 : std.u8 = 1
+	c2 : std.u8 = 2
+	one : std.u8 = std.comptime_to_runtime(c1)
+	two : std.u8 = std.comptime_to_runtime(c2)
+	then_b : block = {
+		m1 : std.u8 = std.move(v)
+		r1 : std.u8 = std.integer.add(m1, one)
+		_ : _ = std.block_result(r1)
+	}
+	else_b : block = {
+		m2 : std.u8 = std.move(v)
+		r2 : std.u8 = std.integer.add(m2, two)
+		_ : _ = std.block_result(r2)
+	}
+	out : std.u8 = std.if(cond, then_b, else_b)
+	_ : _ = std.return(out)
+}
+c0 : std.u1 = 0
+c7 : std.u8 = 7
+cond : std.u1 = std.comptime_to_runtime(c0)
+x : std.u8 = std.comptime_to_runtime(c7)
+r : std.u8 = pick(cond, x)
+_ : _ = std.halt()

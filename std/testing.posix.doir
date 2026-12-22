@@ -1,44 +1,44 @@
 // POSIX trap-isolation companion for `std/testing.doir` (`fork()` / `waitpid()` death tests on Linux/POSIX).
 // Separated from portable `std/testing.doir` so targets with `object.dynamic_imports = 0` (`mizu`, freestanding) never pull in `libc.so.6`.
 
-testing_path : std.c_string = "testing.doir"
+testing_path : std.null_terminated_string = "testing.doir"
 _ : std.pointer_sized = std.import(testing_path)
 testing_ref : alias = testing
 
 // POSIX `fork()` / `waitpid()` death-test isolation helpers for `std/testing.doir`.
 export testing_posix : namespace = {
-	c_int : alias = std.numbers.i32
+	c_int : alias = std.i32
 	c_int_ptr : type = std.types.pointer(c_int)
 
-	libc_name : std.c_string = "libc.so.6"
+	libc_name : std.null_terminated_string = "libc.so.6"
 	libc : std.library = std.load_library(libc_name)
 
 	fork_t : type = () -> c_int
 	_ : type = std.types.never_comptime(fork_t)
 	libc_fork : fork_t
-	s_fork : std.c_string = "fork"
-	_ : fork_t = std.functions.set_symbol_name(libc_fork, s_fork)
+	s_fork : std.null_terminated_string = "fork"
+	_ : fork_t = std.symbols.set_symbol_name(libc_fork, s_fork)
 	_ : fork_t = std.functions.load_from_library(libc, libc_fork)
 
 	waitpid_t : type = (pid: c_int, status: c_int_ptr, options: c_int) -> c_int
 	_ : type = std.types.never_comptime(waitpid_t)
 	libc_waitpid : waitpid_t
-	s_waitpid : std.c_string = "waitpid"
-	_ : waitpid_t = std.functions.set_symbol_name(libc_waitpid, s_waitpid)
+	s_waitpid : std.null_terminated_string = "waitpid"
+	_ : waitpid_t = std.symbols.set_symbol_name(libc_waitpid, s_waitpid)
 	_ : waitpid_t = std.functions.load_from_library(libc, libc_waitpid)
 
 	exit_raw_t : type = (status: c_int) -> void
 	_ : type = std.types.never_comptime(exit_raw_t)
 	libc_exit_raw : exit_raw_t
-	s_exit_raw : std.c_string = "_exit"
-	_ : exit_raw_t = std.functions.set_symbol_name(libc_exit_raw, s_exit_raw)
+	s_exit_raw : std.null_terminated_string = "_exit"
+	_ : exit_raw_t = std.symbols.set_symbol_name(libc_exit_raw, s_exit_raw)
 	_ : exit_raw_t = std.functions.load_from_library(libc, libc_exit_raw)
 
 	fflush_t : type = (stream: std.byte_pointer) -> c_int
 	_ : type = std.types.never_comptime(fflush_t)
 	libc_fflush : fflush_t
-	s_fflush : std.c_string = "fflush"
-	_ : fflush_t = std.functions.set_symbol_name(libc_fflush, s_fflush)
+	s_fflush : std.null_terminated_string = "fflush"
+	_ : fflush_t = std.symbols.set_symbol_name(libc_fflush, s_fflush)
 	_ : fflush_t = std.functions.load_from_library(libc, libc_fflush)
 
 	// Runs `fn_addr` inside a `fork()`ed child process; returns `1` if the child trapped or exited non-zero, `0` if it returned cleanly.
@@ -108,7 +108,7 @@ export testing_posix : namespace = {
 	}
 
 	// Asserts that invoking `fn_ptr` traps or aborts inside an isolated `fork()` child process (`expect_trap`).
-	expect_trap_t : type = (ctx: testing_ref.context_ptr, fn_ptr: testing_ref.void_test_ptr, msg: std.c_string) -> std.u1
+	expect_trap_t : type = (ctx: testing_ref.context_ptr, fn_ptr: testing_ref.void_test_ptr, msg: std.null_terminated_string) -> std.u1
 	_ : type = std.functions.always_inline(expect_trap_t)
 	// Executes `fn_ptr` in a `fork()`ed child and softly records failure on `ctx` if it does not trap.
 	export expect_trap : expect_trap_t = {

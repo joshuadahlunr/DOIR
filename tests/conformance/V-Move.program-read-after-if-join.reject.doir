@@ -1,0 +1,21 @@
+// V-Move: moving `v` on one incoming path of `std.if` makes reading `v` after the join ill-formed.
+bad_join : (cond: std.u1, v: std.u8) -> std.u8 = {
+	then_b : block = {
+		m : std.u8 = std.move(v)
+		_ : _ = std.block_result(m)
+	}
+	else_b : block = {
+		c0 : std.u8 = 0
+		z : std.u8 = std.comptime_to_runtime(c0)
+		_ : _ = std.block_result(z)
+	}
+	part : std.u8 = std.if(cond, then_b, else_b)
+	again : std.u8 = std.integer.add(part, v)
+	_ : _ = std.return(again)
+}
+c1 : std.u1 = 1
+c7 : std.u8 = 7
+cond : std.u1 = std.comptime_to_runtime(c1)
+x : std.u8 = std.comptime_to_runtime(c7)
+r : std.u8 = bad_join(cond, x)
+_ : _ = std.halt()

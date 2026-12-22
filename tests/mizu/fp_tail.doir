@@ -2,18 +2,18 @@
 // expect: u64 = 550365,
 
 _ : compiler.level = compiler.levels.set_host(targets.mizu)
-u64_ptr : type = std.types.pointer(std.numbers.u64)
+u64_ptr : type = std.types.pointer(std.u64)
 
-affine_t : type = (k: std.numbers.u64, b: std.numbers.u64, x: std.numbers.u64) -> std.numbers.u64
+affine_t : type = (k: std.u64, b: std.u64, x: std.u64) -> std.u64
 affine : affine_t = {
-	prod : std.numbers.u64 = std.integer.multiply(k, x)
-	sum : std.numbers.u64 = std.integer.add(prod, b)
+	prod : std.u64 = std.integer.multiply(k, x)
+	sum : std.u64 = std.integer.add(prod, b)
 	_ : _ = std.return(sum)
 }
 
-c3 : std.numbers.u64 = 3
-c7 : std.numbers.u64 = 7
-unary_t : type = (x: std.numbers.u64) -> std.numbers.u64
+c3 : std.u64 = 3
+c7 : std.u64 = 7
+unary_t : type = (x: std.u64) -> std.u64
 unary_ptr : type = std.types.function_pointer(unary_t)
 affine_3_7 : unary_t = std.functions.bind_arguments(affine, c3, c7)
 affine_3_7_inferred : _ = std.functions.bind_arguments(affine, c3, c7)
@@ -23,20 +23,20 @@ c7_ent : std.meta.entity = std.meta.entity_of(c7)
 meta_bound_ent : std.meta.entity = std.meta.functions.bind_arguments(affine_ent, c3_ent, c7_ent)
 meta_bound : unary_t = std.meta.from_entity(meta_bound_ent)
 
-bin_t : type = (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64
+bin_t : type = (a: std.u64, b: std.u64) -> std.u64
 bin_ptr : type = std.types.function_pointer(bin_t)
 
 add_op : bin_t = {
-	r : std.numbers.u64 = std.integer.add(a, b)
+	r : std.u64 = std.integer.add(a, b)
 	_ : _ = std.return(r)
 }
 
 mul_op : bin_t = {
-	r : std.numbers.u64 = std.integer.multiply(a, b)
+	r : std.u64 = std.integer.multiply(a, b)
 	_ : _ = std.return(r)
 }
 
-pick_and_call : (use_mul: std.u1, a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {
+pick_and_call : (use_mul: std.u1, a: std.u64, b: std.u64) -> std.u64 = {
 	p_add_ct : bin_ptr = std.functions.address(add_op)
 	p_mul_ct : bin_ptr = std.functions.address(mul_op)
 	p_add : bin_ptr = std.comptime_to_runtime(p_add_ct)
@@ -44,22 +44,22 @@ pick_and_call : (use_mul: std.u1, a: std.numbers.u64, b: std.numbers.u64) -> std
 	choose_mul : block = { _ : _ = std.block_result(p_mul) ; }
 	choose_add : block = { _ : _ = std.block_result(p_add) ; }
 	chosen : bin_ptr = std.if(use_mul, choose_mul, choose_add)
-	res : std.numbers.u64 = chosen(a, b)
+	res : std.u64 = chosen(a, b)
 	_ : _ = std.return(res)
 }
 
 // Direct mutual tail recursion across 100,000 frames on Mizu's small fixed stack.
-pair_tail_t : type = (n: std.numbers.u64, acc: std.numbers.u64) -> std.numbers.u64
+pair_tail_t : type = (n: std.u64, acc: std.u64) -> std.u64
 even_sum : pair_tail_t = {
-	c0 : std.numbers.u64 = 0
-	c1 : std.numbers.u64 = 1
-	zero : std.numbers.u64 = std.comptime_to_runtime(c0)
-	one : std.numbers.u64 = std.comptime_to_runtime(c1)
+	c0 : std.u64 = 0
+	c1 : std.u64 = 1
+	zero : std.u64 = std.comptime_to_runtime(c0)
+	one : std.u64 = std.comptime_to_runtime(c1)
 	done : std.u1 = std.integer.is_equal(n, zero)
 	ret_b : block = { _ : _ = std.return(acc) ; }
 	go_b : block = {
-		n1 : std.numbers.u64 = std.integer.subtract(n, one)
-		acc1 : std.numbers.u64 = std.integer.add(acc, one)
+		n1 : std.u64 = std.integer.subtract(n, one)
+		acc1 : std.u64 = std.integer.add(acc, one)
 		_ : _ = tail odd_sum(n1, acc1)
 	}
 	_ : void = std.if(done, ret_b, go_b)
@@ -67,17 +67,17 @@ even_sum : pair_tail_t = {
 }
 
 odd_sum : pair_tail_t = {
-	c0 : std.numbers.u64 = 0
-	c1 : std.numbers.u64 = 1
-	c2 : std.numbers.u64 = 2
-	zero : std.numbers.u64 = std.comptime_to_runtime(c0)
-	one : std.numbers.u64 = std.comptime_to_runtime(c1)
-	two : std.numbers.u64 = std.comptime_to_runtime(c2)
+	c0 : std.u64 = 0
+	c1 : std.u64 = 1
+	c2 : std.u64 = 2
+	zero : std.u64 = std.comptime_to_runtime(c0)
+	one : std.u64 = std.comptime_to_runtime(c1)
+	two : std.u64 = std.comptime_to_runtime(c2)
 	done : std.u1 = std.integer.is_equal(n, zero)
 	ret_b : block = { _ : _ = std.return(acc) ; }
 	go_b : block = {
-		n1 : std.numbers.u64 = std.integer.subtract(n, one)
-		acc2 : std.numbers.u64 = std.integer.add(acc, two)
+		n1 : std.u64 = std.integer.subtract(n, one)
+		acc2 : std.u64 = std.integer.add(acc, two)
 		_ : _ = tail even_sum(n1, acc2)
 	}
 	_ : void = std.if(done, ret_b, go_b)
@@ -85,21 +85,21 @@ odd_sum : pair_tail_t = {
 }
 
 // Indirect mutual tail recursion across 100,000 frames swapping two argument registers every hop.
-hop_t : type = (n: std.numbers.u64, acc: std.numbers.u64, cur_raw: std.numbers.u64, next_raw: std.numbers.u64) -> std.numbers.u64
+hop_t : type = (n: std.u64, acc: std.u64, cur_raw: std.u64, next_raw: std.u64) -> std.u64
 hop_ptr : type = std.types.function_pointer(hop_t)
 
 hop_a : hop_t = {
-	c0 : std.numbers.u64 = 0
-	c1 : std.numbers.u64 = 1
-	c3 : std.numbers.u64 = 3
-	zero : std.numbers.u64 = std.comptime_to_runtime(c0)
-	one : std.numbers.u64 = std.comptime_to_runtime(c1)
-	three : std.numbers.u64 = std.comptime_to_runtime(c3)
+	c0 : std.u64 = 0
+	c1 : std.u64 = 1
+	c3 : std.u64 = 3
+	zero : std.u64 = std.comptime_to_runtime(c0)
+	one : std.u64 = std.comptime_to_runtime(c1)
+	three : std.u64 = std.comptime_to_runtime(c3)
 	done : std.u1 = std.integer.is_equal(n, zero)
 	ret_b : block = { _ : _ = std.return(acc) ; }
 	go_b : block = {
-		n1 : std.numbers.u64 = std.integer.subtract(n, one)
-		acc3 : std.numbers.u64 = std.integer.add(acc, three)
+		n1 : std.u64 = std.integer.subtract(n, one)
+		acc3 : std.u64 = std.integer.add(acc, three)
 		callee : hop_ptr = std.reinterpret_bits(next_raw)
 		_ : _ = tail callee(n1, acc3, next_raw, cur_raw)
 	}
@@ -108,17 +108,17 @@ hop_a : hop_t = {
 }
 
 hop_b : hop_t = {
-	c0 : std.numbers.u64 = 0
-	c1 : std.numbers.u64 = 1
-	c5 : std.numbers.u64 = 5
-	zero : std.numbers.u64 = std.comptime_to_runtime(c0)
-	one : std.numbers.u64 = std.comptime_to_runtime(c1)
-	five : std.numbers.u64 = std.comptime_to_runtime(c5)
+	c0 : std.u64 = 0
+	c1 : std.u64 = 1
+	c5 : std.u64 = 5
+	zero : std.u64 = std.comptime_to_runtime(c0)
+	one : std.u64 = std.comptime_to_runtime(c1)
+	five : std.u64 = std.comptime_to_runtime(c5)
 	done : std.u1 = std.integer.is_equal(n, zero)
 	ret_b : block = { _ : _ = std.return(acc) ; }
 	go_b : block = {
-		n1 : std.numbers.u64 = std.integer.subtract(n, one)
-		acc5 : std.numbers.u64 = std.integer.add(acc, five)
+		n1 : std.u64 = std.integer.subtract(n, one)
+		acc5 : std.u64 = std.integer.add(acc, five)
 		callee : hop_ptr = std.reinterpret_bits(next_raw)
 		_ : _ = tail callee(n1, acc5, next_raw, cur_raw)
 	}
@@ -126,89 +126,89 @@ hop_b : hop_t = {
 	_ : _ = std.return(acc)
 }
 
-read_plus_hundred : (log: u64_ptr, x: std.numbers.u64) -> std.numbers.u64 = {
-	c100 : std.numbers.u64 = 100
-	hundred : std.numbers.u64 = std.comptime_to_runtime(c100)
-	seen : std.numbers.u64 = std.pointers.load(log)
-	s1 : std.numbers.u64 = std.integer.add(seen, hundred)
-	res : std.numbers.u64 = std.integer.add(s1, x)
+read_plus_hundred : (log: u64_ptr, x: std.u64) -> std.u64 = {
+	c100 : std.u64 = 100
+	hundred : std.u64 = std.comptime_to_runtime(c100)
+	seen : std.u64 = std.pointers.load(log)
+	s1 : std.u64 = std.integer.add(seen, hundred)
+	res : std.u64 = std.integer.add(s1, x)
 	_ : _ = std.return(res)
 }
 
-defer_before_tail : (log: u64_ptr, x: std.numbers.u64) -> std.numbers.u64 = {
-	c10 : std.numbers.u64 = 10
-	ten : std.numbers.u64 = std.comptime_to_runtime(c10)
+defer_before_tail : (log: u64_ptr, x: std.u64) -> std.u64 = {
+	c10 : std.u64 = 10
+	ten : std.u64 = std.comptime_to_runtime(c10)
 	cleanup : block = {
-		val : std.numbers.u64 = std.integer.add(x, ten)
-		_ : std.numbers.u64 = std.pointers.store(log, val)
+		val : std.u64 = std.integer.add(x, ten)
+		_ : std.u64 = std.pointers.store(log, val)
 		_ : _ = std.block_result(std.nothing)
 	}
 	_ : void = std.defer(cleanup)
 	_ : _ = tail read_plus_hundred(log, x)
 }
 
-run_all_t : type = () -> std.numbers.u64
+run_all_t : type = () -> std.u64
 _ : type = std.types.never_comptime(run_all_t)
 run_all : run_all_t = {
-	c0 : std.numbers.u64 = 0
-	c5 : std.numbers.u64 = 5
-	c6 : std.numbers.u64 = 6
-	c7_v : std.numbers.u64 = 7
-	c10 : std.numbers.u64 = 10
-	c100000 : std.numbers.u64 = 100000
-	zero : std.numbers.u64 = std.comptime_to_runtime(c0)
-	v5 : std.numbers.u64 = std.comptime_to_runtime(c5)
-	v6 : std.numbers.u64 = std.comptime_to_runtime(c6)
-	v7 : std.numbers.u64 = std.comptime_to_runtime(c7_v)
-	v10 : std.numbers.u64 = std.comptime_to_runtime(c10)
-	steps : std.numbers.u64 = std.comptime_to_runtime(c100000)
+	c0 : std.u64 = 0
+	c5 : std.u64 = 5
+	c6 : std.u64 = 6
+	c7_v : std.u64 = 7
+	c10 : std.u64 = 10
+	c100000 : std.u64 = 100000
+	zero : std.u64 = std.comptime_to_runtime(c0)
+	v5 : std.u64 = std.comptime_to_runtime(c5)
+	v6 : std.u64 = std.comptime_to_runtime(c6)
+	v7 : std.u64 = std.comptime_to_runtime(c7_v)
+	v10 : std.u64 = std.comptime_to_runtime(c10)
+	steps : std.u64 = std.comptime_to_runtime(c100000)
 	rt_t : std.u1 = std.comptime_to_runtime(std.true)
 	rt_f : std.u1 = std.comptime_to_runtime(std.false)
 
 	// 37 + 37 + 37 + 37 = 148.
-	b1 : std.numbers.u64 = affine_3_7(v10)
-	b2 : std.numbers.u64 = affine_3_7_inferred(v10)
-	b3 : std.numbers.u64 = meta_bound(v10)
+	b1 : std.u64 = affine_3_7(v10)
+	b2 : std.u64 = affine_3_7_inferred(v10)
+	b3 : std.u64 = meta_bound(v10)
 	bp_ct : unary_ptr = std.functions.address(affine_3_7)
 	bp_rt : unary_ptr = std.comptime_to_runtime(bp_ct)
-	b4 : std.numbers.u64 = bp_rt(v10)
+	b4 : std.u64 = bp_rt(v10)
 
 	// 13 + 42 + 42 = 97.
-	f1 : std.numbers.u64 = pick_and_call(rt_f, v6, v7)
-	f2 : std.numbers.u64 = pick_and_call(rt_t, v6, v7)
+	f1 : std.u64 = pick_and_call(rt_f, v6, v7)
+	f2 : std.u64 = pick_and_call(rt_t, v6, v7)
 	devirt_ct : bin_ptr = std.functions.address(mul_op)
-	f3 : std.numbers.u64 = devirt_ct(v6, v7)
+	f3 : std.u64 = devirt_ct(v6, v7)
 
 	// Direct mutual tail recursion: 50000*1 + 50000*2 = 150000.
-	d_res : std.numbers.u64 = even_sum(steps, zero)
+	d_res : std.u64 = even_sum(steps, zero)
 
 	// Indirect mutual tail recursion: 50000*3 + 50000*5 = 400000.
 	ha_ct : hop_ptr = std.functions.address(hop_a)
 	hb_ct : hop_ptr = std.functions.address(hop_b)
 	ha_rt : hop_ptr = std.comptime_to_runtime(ha_ct)
 	hb_rt : hop_ptr = std.comptime_to_runtime(hb_ct)
-	ha_raw : std.numbers.u64 = std.reinterpret_bits(ha_rt)
-	hb_raw : std.numbers.u64 = std.reinterpret_bits(hb_rt)
-	i_res : std.numbers.u64 = hop_a(steps, zero, ha_raw, hb_raw)
+	ha_raw : std.u64 = std.reinterpret_bits(ha_rt)
+	hb_raw : std.u64 = std.reinterpret_bits(hb_rt)
+	i_res : std.u64 = hop_a(steps, zero, ha_raw, hb_raw)
 
 	// Defer before tail: 120.
-	log_cell : u64_ptr = std.stack.allocate(std.numbers.u64)
-	_ : std.numbers.u64 = std.pointers.store(log_cell, zero)
-	dt_res : std.numbers.u64 = defer_before_tail(log_cell, v5)
+	log_cell : u64_ptr = std.stack.allocate(std.u64)
+	_ : std.u64 = std.pointers.store(log_cell, zero)
+	dt_res : std.u64 = defer_before_tail(log_cell, v5)
 
 	// Total = 148 + 97 + 150000 + 400000 + 120 = 550365.
-	s0 : std.numbers.u64 = std.integer.add(b1, b2)
-	s1 : std.numbers.u64 = std.integer.add(s0, b3)
-	s2 : std.numbers.u64 = std.integer.add(s1, b4)
-	s3 : std.numbers.u64 = std.integer.add(s2, f1)
-	s4 : std.numbers.u64 = std.integer.add(s3, f2)
-	s5 : std.numbers.u64 = std.integer.add(s4, f3)
-	s6 : std.numbers.u64 = std.integer.add(s5, d_res)
-	s7 : std.numbers.u64 = std.integer.add(s6, i_res)
-	total : std.numbers.u64 = std.integer.add(s7, dt_res)
+	s0 : std.u64 = std.integer.add(b1, b2)
+	s1 : std.u64 = std.integer.add(s0, b3)
+	s2 : std.u64 = std.integer.add(s1, b4)
+	s3 : std.u64 = std.integer.add(s2, f1)
+	s4 : std.u64 = std.integer.add(s3, f2)
+	s5 : std.u64 = std.integer.add(s4, f3)
+	s6 : std.u64 = std.integer.add(s5, d_res)
+	s7 : std.u64 = std.integer.add(s6, i_res)
+	total : std.u64 = std.integer.add(s7, dt_res)
 	_ : _ = std.return(total)
 }
 
-ans : std.numbers.u64 = run_all()
+ans : std.u64 = run_all()
 _ : void = mizu.debug_print(ans)
 _ : void = std.halt()

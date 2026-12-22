@@ -1,5 +1,5 @@
-/// Level-0 direct ECRS attribute gateway, pinned core component projection (`AT-Core`, IDs `1..35`), and zero-allocation flat-slice store queries (`AT-Query`, `AT-Id`, `AT-Set`, `MEM-Escape`, `L-Mono`).
-/// For pinned core IDs `1..35`, `getAttribute` returns a zero-allocation POD virtual handle (`ComptimeKind.coreAttribute`) whose fields project directly from `libECRS`; user-defined struct attributes (`id >= 64`) store a `ComptimeAggregate` so `entity`-typed fields remap under `E-Remap` without entering comptime memory.
+/// Level-0 direct ECRS attribute gateway, lexical `Parent`-chain property inheritance (`AT-Inherit`), pinned core component projection (`AT-Core`, IDs `1..37`), and zero-allocation flat-slice store queries (`AT-Query`, `AT-Id`, `AT-Set`, `MEM-Escape`, `L-Mono`).
+/// For pinned core IDs `1..37`, `getAttribute` returns a zero-allocation POD virtual handle (`ComptimeKind.coreAttribute`) whose fields project directly from `libECRS`; user-defined struct attributes (`id >= 64`) store a `ComptimeAggregate` so `entity`-typed fields remap under `E-Remap` without entering comptime memory.
 ///
 /// Examples:
 /// ---
@@ -27,6 +27,7 @@ static import doir.core.locations;
 static import doir.core.logs;
 static import doir.core.modifiers;
 static import doir.core.positions;
+static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
 static import doir.core.wide_numbers;
@@ -37,6 +38,7 @@ static import ecrs.storage;
 static import fp.dynarray;
 static import fp.pointer;
 static import fp.string;
+static import std.typecons;
 
 version(unittest) static import fp.testing;
 
@@ -45,22 +47,33 @@ version(unittest) static import fp.testing;
 
 // --- public types ------------------------------------------------------------
 
+/// Metadata flag bit in `Comptime.bits` (bit 31, sitting at bit 63 in 64-bit register words) marking an effective field-merged core attribute handle (`AT-Inherit`).
+enum ulong coreHandleEffectiveBit = 1UL << 31;
+
+/// Scope mode carried by a `CoreHandle` (`AT-Core`, `AT-Inherit`).
+enum CoreHandleScope : ubyte {
+	direct, /// Project directly from the target entity's own core component.
+	effective, /// Project effective inherited / field-merged values up the `Parent` chain.
+}
+
 /// Decoded zero-allocation Level-0 core attribute virtual handle (`ComptimeKind.coreAttribute`, `AT-Core`).
 struct CoreHandle {
 	ecrs.registry.EntityId target = ecrs.registry.invalidEntity; /// Entity whose core component is being viewed.
 	uint targetIndex = 0; /// Zero-based target index for target-keyed core components (`T-Split`).
-	ubyte coreId = 0; /// Pinned core attribute id in `1..35`.
+	ubyte coreId = 0; /// Pinned core attribute id in `1..37`.
+	bool effective = false; /// Whether fields project effective inherited values (`AT-Inherit`).
 }
 
 
 // --- virtual handle packing --------------------------------------------------
 
-/// Packs `(target, coreId, targetIndex)` into a single 64-bit register word for zero-allocation JIT/VM passing (`AT-Core`).
+/// Packs `(target, coreId, targetIndex, scopeMode)` into a single 64-bit register word for zero-allocation JIT/VM passing (`AT-Core`, `AT-Inherit`).
 ///
 /// Params:
 ///   target = Entity id being viewed.
-///   coreId = Pinned core attribute id (`1..21`).
-///   targetIndex = Zero-based target index (fits in 24 bits).
+///   coreId = Pinned core attribute id (`1..37`).
+///   targetIndex = Zero-based target index (fits in 23 bits).
+///   scopeMode = Whether fields project direct or effective inherited values (`AT-Inherit`).
 ///
 /// Returns: Packed 64-bit handle word.
 ///
@@ -71,12 +84,17 @@ struct CoreHandle {
 /// assert(unpackCoreHandle(word).target == 12);
 /// assert(unpackCoreHandle(word).coreId == 16);
 /// assert(unpackCoreHandle(word).targetIndex == 1);
+/// assert(!unpackCoreHandle(word).effective);
+/// assert(unpackCoreHandle(packCoreHandle(ecrs.registry.EntityId(5), 19, 0, CoreHandleScope.effective)).effective);
 /// ---
-ulong packCoreHandle(ecrs.registry.EntityId target, ubyte coreId, uint targetIndex) {
-	return cast(ulong) target | (cast(ulong) coreId << 32) | ((cast(ulong) targetIndex & 0xFF_FFFFUL) << 40);
+ulong packCoreHandle(ecrs.registry.EntityId target, ubyte coreId, uint targetIndex, CoreHandleScope scopeMode = CoreHandleScope.direct) {
+	return cast(ulong) target
+		| (cast(ulong) coreId << 32)
+		| ((cast(ulong) targetIndex & 0x7F_FFFFUL) << 40)
+		| (scopeMode == CoreHandleScope.effective ? (1UL << 63) : 0UL);
 }
 
-/// Unpacks a 64-bit `ComptimeKind.coreAttribute` register word back into its `CoreHandle` fields (`AT-Core`).
+/// Unpacks a 64-bit `ComptimeKind.coreAttribute` register word back into its `CoreHandle` fields (`AT-Core`, `AT-Inherit`).
 ///
 /// Params:
 ///   packed = 64-bit packed handle word returned by `packCoreHandle`.
@@ -90,28 +108,282 @@ ulong packCoreHandle(ecrs.registry.EntityId target, ubyte coreId, uint targetInd
 /// assert(handle.target == 3);
 /// assert(handle.coreId == 2);
 /// assert(handle.targetIndex == 0);
+/// assert(!handle.effective);
 /// ---
 CoreHandle unpackCoreHandle(ulong packed) {
-	return CoreHandle(cast(ecrs.registry.EntityId) (packed & 0xFFFF_FFFFUL), cast(uint) ((packed >> 40) & 0xFF_FFFFUL), cast(ubyte) ((packed >> 32) & 0xFFUL));
+	return CoreHandle(
+		cast(ecrs.registry.EntityId) (packed & 0xFFFF_FFFFUL),
+		cast(uint) ((packed >> 40) & 0x7F_FFFFUL),
+		cast(ubyte) ((packed >> 32) & 0xFFUL),
+		(packed & (1UL << 63)) != 0,
+	);
 }
 
-/// Reports whether `attributeId` is one of the 35 pinned Level-0 core component IDs (`AT-Core`).
+/// Reports whether `attributeId` is one of the 37 pinned Level-0 core component IDs (`AT-Core`).
 ///
 /// Params:
 ///   attributeId = Positive attribute id.
 ///
-/// Returns: True when `1 <= attributeId <= 35`.
+/// Returns: True when `1 <= attributeId <= 37`.
 ///
 /// Examples:
 /// ---
 /// assert(isCoreAttributeId(1));
-/// assert(isCoreAttributeId(35));
+/// assert(isCoreAttributeId(37));
 /// assert(!isCoreAttributeId(0));
-/// assert(!isCoreAttributeId(36));
+/// assert(!isCoreAttributeId(38));
 /// assert(!isCoreAttributeId(64));
 /// ---
 bool isCoreAttributeId(ulong attributeId) {
-	return attributeId >= doir.core.components.types.CoreAttributeId.location && attributeId <= doir.core.components.types.CoreAttributeId.unwindLsda;
+	return attributeId >= doir.core.components.types.CoreAttributeId.location && attributeId <= doir.core.components.types.CoreAttributeId.mangler;
+}
+
+/// Reports whether pinned core attribute `attributeId` inherits lexically up the `Parent` chain (`AT-Inherit`).
+///
+/// Params:
+///   attributeId = Positive attribute id.
+///
+/// Returns: True for `blockPasses` (18), `linkerMetadata` (19), `exceptionPersonality` (20), `abi` (36), and `mangler` (37).
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.types;
+/// assert(isInheritableCoreAttributeId(doir.core.components.types.CoreAttributeId.abi));
+/// assert(isInheritableCoreAttributeId(doir.core.components.types.CoreAttributeId.mangler));
+/// assert(isInheritableCoreAttributeId(doir.core.components.types.CoreAttributeId.linkerMetadata));
+/// assert(!isInheritableCoreAttributeId(doir.core.components.types.CoreAttributeId.symbolName));
+/// ---
+bool isInheritableCoreAttributeId(ulong attributeId) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	return attributeId == Core.blockPasses
+		|| attributeId == Core.linkerMetadata
+		|| attributeId == Core.exceptionPersonality
+		|| attributeId == Core.abi
+		|| attributeId == Core.mangler;
+}
+
+/// Resolves the effective ABI namespace entity for `entity` (`ABI-Override`, `ABI-Ptr`, `AT-Inherit`).
+/// Checks direct `AbiOverride` on `entity`, then (for non-type entities) direct `AbiOverride` on `TypeOf(entity)`, then enclosing `Parent` scopes; an `AbiOverride` holding `invalidEntity` explicitly resets to the target default ABI.
+///
+/// Params:
+///   store = ECRS context containing AST and `AbiOverride` components.
+///   entity = Namespace, function, prototype, or function type entity to inspect.
+///
+/// Returns: Resolved ABI namespace entity id, or `ecrs.registry.invalidEntity` for the target default ABI.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.components.types;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable abiNs = ecrs.context.addEntity(store);
+/// immutable outer = ecrs.context.addEntity(store);
+/// immutable fn = ecrs.context.addEntity(store);
+/// *ecrs.context.addComponent!(doir.core.components.types.AbiOverride)(store, outer) = doir.core.components.types.AbiOverride([abiNs]);
+/// *ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, fn) = doir.core.components.ast.Parent([outer]);
+/// assert(effectiveAbiOf(store, fn) == abiNs);
+/// ---
+ecrs.registry.EntityId effectiveAbiOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	immutable resolved = doir.core.types.through(store, entity);
+	if (const direct = ecrs.context.findComponent!(doir.core.components.types.AbiOverride)(store, resolved))
+		return direct.abiNamespace == ecrs.registry.invalidEntity ? ecrs.registry.invalidEntity : doir.core.types.through(store, direct.abiNamespace);
+	if (ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(store, resolved))
+		return ecrs.registry.invalidEntity;
+	if (const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(store, resolved)) {
+		immutable typeEntity = doir.core.types.through(store, declared.type);
+		if (typeEntity != ecrs.registry.invalidEntity) {
+			if (const typeOv = ecrs.context.findComponent!(doir.core.components.types.AbiOverride)(store, typeEntity))
+				return typeOv.abiNamespace == ecrs.registry.invalidEntity ? ecrs.registry.invalidEntity : doir.core.types.through(store, typeOv.abiNamespace);
+		}
+	}
+	ecrs.registry.EntityId cursor = resolved;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, cursor);
+		if (parent is null || parent.parent == ecrs.registry.invalidEntity || parent.parent == cursor) break;
+		cursor = parent.parent;
+		if (const inherited = ecrs.context.findComponent!(doir.core.components.types.AbiOverride)(store, cursor))
+			return inherited.abiNamespace == ecrs.registry.invalidEntity ? ecrs.registry.invalidEntity : doir.core.types.through(store, inherited.abiNamespace);
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+/// Resolves the effective `ManglerOverride` for `entity` by walking `entity` (stepping `StaticSlot.site` when present) and its lexical `Parent` chain (`SYM-Mangle`, `AT-Inherit`).
+///
+/// Params:
+///   store = ECRS context containing AST and `ManglerOverride` components.
+///   entity = Declaration, static slot, or namespace entity to inspect.
+///
+/// Returns: Winning `ManglerOverride` with any alias on `mangler` resolved, or a null `Nullable` when none applies.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.components.types;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable hook = ecrs.context.addEntity(store);
+/// immutable ns = ecrs.context.addEntity(store);
+/// immutable fn = ecrs.context.addEntity(store);
+/// *ecrs.context.addComponent!(doir.core.components.types.ManglerOverride)(store, ns) = doir.core.components.types.ManglerOverride([hook], doir.core.components.types.ManglerMode.hook);
+/// *ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, fn) = doir.core.components.ast.Parent([ns]);
+/// assert(effectiveManglerOf(store, fn).get.mangler == hook);
+/// ---
+std.typecons.Nullable!(doir.core.components.types.ManglerOverride) effectiveManglerOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return typeof(return).init;
+	ecrs.registry.EntityId cursor = staticMetadataTarget(store, doir.core.types.through(store, entity));
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		if (const ov = ecrs.context.findComponent!(doir.core.components.types.ManglerOverride)(store, cursor)) {
+			doir.core.components.types.ManglerOverride resolved = *ov;
+			if (resolved.mangler != ecrs.registry.invalidEntity)
+				resolved.mangler = doir.core.types.through(store, resolved.mangler);
+			return typeof(return)(resolved);
+		}
+		immutable next = metadataParentOf(store, cursor);
+		if (next == ecrs.registry.invalidEntity || next == cursor) break;
+		cursor = next;
+	}
+	return typeof(return).init;
+}
+
+/// Resolves the effective field-merged `LinkerMetadata` for `entity` up its lexical `Parent` chain, normalizing `strong` and `explicitDefault` override sentinels to `default_` (`O-Visibility`, `AT-Inherit`).
+///
+/// Params:
+///   store = ECRS context containing AST and `LinkerMetadata` components.
+///   entity = Declaration, static slot, or namespace entity to inspect.
+///
+/// Returns: Merged, normalized `LinkerMetadata`, or a null `Nullable` when neither `entity` nor any enclosing scope carries `LinkerMetadata`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.components.types;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable ns = ecrs.context.addEntity(store);
+/// immutable fn = ecrs.context.addEntity(store);
+/// doir.core.components.types.LinkerMetadata nsMeta;
+/// nsMeta.visibility = doir.core.components.types.LinkerVisibility.hidden;
+/// doir.core.components.types.LinkerMetadata fnMeta;
+/// fnMeta.binding = doir.core.components.types.LinkerBinding.weak;
+/// *ecrs.context.addComponent!(doir.core.components.types.LinkerMetadata)(store, ns) = nsMeta;
+/// *ecrs.context.addComponent!(doir.core.components.types.LinkerMetadata)(store, fn) = fnMeta;
+/// *ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, fn) = doir.core.components.ast.Parent([ns]);
+/// immutable effective = effectiveLinkerMetadataOf(store, fn);
+/// assert(!effective.isNull);
+/// assert(effective.get.binding == doir.core.components.types.LinkerBinding.weak);
+/// assert(effective.get.visibility == doir.core.components.types.LinkerVisibility.hidden);
+/// ---
+std.typecons.Nullable!(doir.core.components.types.LinkerMetadata) effectiveLinkerMetadataOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return typeof(return).init;
+	doir.core.components.types.LinkerMetadata merged;
+	bool found = false;
+	ecrs.registry.EntityId cursor = staticMetadataTarget(store, doir.core.types.through(store, entity));
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		if (const meta = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(store, cursor)) {
+			found = true;
+			if (merged.binding == doir.core.components.types.LinkerBinding.default_ && meta.binding != doir.core.components.types.LinkerBinding.default_)
+				merged.binding = meta.binding;
+			if (merged.visibility == doir.core.components.types.LinkerVisibility.default_ && meta.visibility != doir.core.components.types.LinkerVisibility.default_)
+				merged.visibility = meta.visibility;
+			if (merged.sectionGroup == doir.core.strings.unnamed && meta.sectionGroup != doir.core.strings.unnamed)
+				merged.sectionGroup = meta.sectionGroup;
+			if (merged.symbolVersion == doir.core.strings.unnamed && meta.symbolVersion != doir.core.strings.unnamed)
+				merged.symbolVersion = meta.symbolVersion;
+			if (merged.sectionName == doir.core.strings.unnamed && meta.sectionName != doir.core.strings.unnamed)
+				merged.sectionName = meta.sectionName;
+			if (climb == 0 && meta.aliasTarget != doir.core.strings.unnamed)
+				merged.aliasTarget = meta.aliasTarget;
+			if (merged.initializationPriority == 0 && meta.initializationPriority != 0)
+				merged.initializationPriority = meta.initializationPriority;
+			if (merged.isUsed == 0 && meta.isUsed != 0)
+				merged.isUsed = meta.isUsed;
+		}
+		immutable next = metadataParentOf(store, cursor);
+		if (next == ecrs.registry.invalidEntity || next == cursor) break;
+		cursor = next;
+	}
+	if (!found) return typeof(return).init;
+	if (merged.binding == doir.core.components.types.LinkerBinding.strong)
+		merged.binding = doir.core.components.types.LinkerBinding.default_;
+	if (merged.visibility == doir.core.components.types.LinkerVisibility.explicitDefault)
+		merged.visibility = doir.core.components.types.LinkerVisibility.default_;
+	return typeof(return)(merged);
+}
+
+/// Resolves the effective `ExceptionPersonality` function entity for `entity` up its lexical `Parent` chain (`AT-Inherit`).
+///
+/// Params:
+///   store = ECRS context containing AST and `ExceptionPersonality` components.
+///   entity = Function or namespace entity to inspect.
+///
+/// Returns: Personality function entity id, or `ecrs.registry.invalidEntity` when absent or reset.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.components.types;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable pers = ecrs.context.addEntity(store);
+/// immutable ns = ecrs.context.addEntity(store);
+/// immutable fn = ecrs.context.addEntity(store);
+/// *ecrs.context.addComponent!(doir.core.components.types.ExceptionPersonality)(store, ns) = doir.core.components.types.ExceptionPersonality([pers]);
+/// *ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, fn) = doir.core.components.ast.Parent([ns]);
+/// assert(effectiveExceptionPersonalityOf(store, fn) == pers);
+/// ---
+ecrs.registry.EntityId effectiveExceptionPersonalityOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId cursor = doir.core.types.through(store, entity);
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		if (const pers = ecrs.context.findComponent!(doir.core.components.types.ExceptionPersonality)(store, cursor))
+			return pers.personalityFunction == ecrs.registry.invalidEntity ? ecrs.registry.invalidEntity : doir.core.types.through(store, pers.personalityFunction);
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, cursor);
+		if (parent is null || parent.parent == ecrs.registry.invalidEntity || parent.parent == cursor) break;
+		cursor = parent.parent;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+/// Resolves the effective `BlockPasses` schedule for `entity` up its lexical `Parent` chain (`OPT-Block`, `AT-Inherit`).
+///
+/// Params:
+///   store = ECRS context containing AST and `BlockPasses` components.
+///   entity = Block, function, or namespace entity to inspect.
+///
+/// Returns: Winning `BlockPasses` component, or a null `Nullable` when none applies.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.components.types;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable ns = ecrs.context.addEntity(store);
+/// immutable fn = ecrs.context.addEntity(store);
+/// *ecrs.context.addComponent!(doir.core.components.types.BlockPasses)(store, ns) = doir.core.components.types.BlockPasses(doir.core.strings.StringId(3));
+/// *ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, fn) = doir.core.components.ast.Parent([ns]);
+/// assert(effectiveBlockPassesOf(store, fn).get.passNames.value == 3);
+/// ---
+std.typecons.Nullable!(doir.core.components.types.BlockPasses) effectiveBlockPassesOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return typeof(return).init;
+	ecrs.registry.EntityId cursor = doir.core.types.through(store, entity);
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		if (const bp = ecrs.context.findComponent!(doir.core.components.types.BlockPasses)(store, cursor))
+			return typeof(return)(*bp);
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, cursor);
+		if (parent is null || parent.parent == ecrs.registry.invalidEntity || parent.parent == cursor) break;
+		cursor = parent.parent;
+	}
+	return typeof(return).init;
 }
 
 
@@ -267,7 +539,7 @@ package(doir.core) extern(C) doir.core.host.HookResult compilerFromEntityHook(vo
 	auto evaluation = evaluationOf(host);
 	if (count != 1 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity)
 		return doir.core.host.HookResult.pending;
-	if (const folded = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*evaluation.store, arguments[0].entity, evaluation.activeTarget)) {
+	if (const folded = findComptimeForTarget(*evaluation.store, arguments[0].entity, evaluation.activeTarget)) {
 		if (folded.kind != doir.core.components.semantics.ComptimeKind.none) {
 			*result = *folded;
 			return doir.core.host.HookResult.done;
@@ -283,6 +555,51 @@ package(doir.core) extern(C) doir.core.host.HookResult compilerFieldOfHook(void*
 	if (count != 2 || arguments is null || arguments[1].kind != doir.core.components.semantics.ComptimeKind.entity)
 		return doir.core.host.HookResult.pending;
 	return projectField(*evaluation, site, arguments[0], arguments[1].entity, *result);
+}
+
+/// Package-internal `std.insert_field` comptime hook (`TF-Construct`).
+package(doir.core) extern(C) doir.core.host.HookResult stdInsertFieldHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 3 || arguments is null
+		|| arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| arguments[0].entity == ecrs.registry.invalidEntity
+		|| arguments[1].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	return updateAggregateEntityField(*evaluation, site, arguments[0].entity, arguments[1].entity, arguments[2], *result);
+}
+
+/// Package-internal `std.extract_element` comptime hook (`TF-Construct`).
+package(doir.core) extern(C) doir.core.host.HookResult stdExtractElementHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || arguments is null || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	if (arguments[0].kind == doir.core.components.semantics.ComptimeKind.vector)
+		return doir.core.std.vector.vectorExtractLaneHook(host, site, call, callee, arguments, count, result);
+	if (arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[0].entity == ecrs.registry.invalidEntity)
+		return doir.core.host.HookResult.pending;
+	const agg = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(*evaluation.store, arguments[0].entity);
+	if (agg is null) return doir.core.host.HookResult.pending;
+	immutable index = arguments[1].bits;
+	if (index >= fp.dynarray.size(agg.items)) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "TF-Construct: `std.extract_element` index is out of bounds", "pass an index strictly less than the array length");
+		return doir.core.host.HookResult.failed;
+	}
+	*result = agg.items[cast(size_t) index];
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal `std.insert_element` comptime hook (`TF-Construct`).
+package(doir.core) extern(C) doir.core.host.HookResult stdInsertElementHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 3 || arguments is null || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	if (arguments[0].kind == doir.core.components.semantics.ComptimeKind.vector) {
+		doir.core.components.semantics.Comptime[3] reordered = [arguments[0], arguments[2], arguments[1]];
+		return doir.core.std.vector.vectorInsertLaneHook(host, site, call, callee, reordered.ptr, 3, result);
+	}
+	if (arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[0].entity == ecrs.registry.invalidEntity)
+		return doir.core.host.HookResult.pending;
+	return cloneAggregateWithItem(*evaluation, site, arguments[0].entity, arguments[1].bits, arguments[2], *result);
 }
 
 /// Package-internal Level-0 `compiler.retype_string` hook (`H-Target`).
@@ -390,6 +707,26 @@ package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesSetAttr
 	return doir.core.host.HookResult.done;
 }
 
+/// Package-internal Level-0 `compiler.attributes.set_inheritable` hook (`AT-Inherit`, `M-Freeze`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesSetInheritableHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 1 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable typeEntity = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	if (doir.core.types.shapeOf(*evaluation.store, typeEntity) == doir.core.types.Shape.none) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Inherit: `compiler.attributes.set_inheritable` expects a type entity", "pass an entity naming a user-defined attribute type");
+		return doir.core.host.HookResult.failed;
+	}
+	if (evaluation.readOnlyIr || isFrozenTarget(*evaluation, site, typeEntity)) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "M-Freeze: cannot mark a frozen attribute type as inheritable", "call `set_inheritable` in the level that declares the attribute type");
+		return doir.core.host.HookResult.failed;
+	}
+	if (!writeOwnedComponent(*evaluation, typeEntity, doir.core.components.types.InheritableAttribute.init))
+		return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([typeEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
 /// Package-internal Level-0 `compiler.attributes.has` hook (`AT-Core`, `AT-Type`).
 package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesHasHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = evaluationOf(host);
@@ -403,6 +740,21 @@ package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesHasHook
 		? hasCoreAttribute(*evaluation, target, attrId, at)
 		: hasUserAttributeById(*evaluation, target, attrId, at);
 	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], present ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.attributes.has_effective` hook (`AT-Inherit`, `AT-Core`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesHasEffectiveHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable target = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	immutable attrId = arguments[1].bits;
+	immutable owner = isCoreAttributeId(attrId)
+		? findEffectiveCoreOwner(*evaluation, site, target, attrId)
+		: findEffectiveUserOwner(*evaluation, site, target, attrId);
+	if (evaluation.refused) return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], owner != ecrs.registry.invalidEntity ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
 	return doir.core.host.HookResult.done;
 }
 
@@ -420,11 +772,41 @@ package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesGetHook
 			cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Core: entity does not carry this core attribute", "check `compiler.attributes.has` before calling `compiler.attributes.get`");
 			return doir.core.host.HookResult.failed;
 		}
-		immutable packedMeta = (attrId & 0xFFUL) | ((cast(ulong) evaluation.activeTarget & 0xFF_FFFFUL) << 8);
+		immutable packedMeta = (attrId & 0xFFUL) | ((cast(ulong) evaluation.activeTarget & 0x7F_FFFFUL) << 8);
 		*result = doir.core.components.semantics.Comptime([target], packedMeta, doir.core.components.semantics.ComptimeKind.coreAttribute);
 		return doir.core.host.HookResult.done;
 	}
 	return readUserAttributeById(*evaluation, site, target, attrId, at, *result);
+}
+
+/// Package-internal Level-0 `compiler.attributes.get_effective` hook (`AT-Inherit`, `AT-Core`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesGetEffectiveHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable target = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	immutable attrId = arguments[1].bits;
+	if (isCoreAttributeId(attrId)) {
+		immutable owner = findEffectiveCoreOwner(*evaluation, site, target, attrId);
+		if (evaluation.refused) return doir.core.host.HookResult.failed;
+		if (owner == ecrs.registry.invalidEntity) {
+			cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Core: entity does not carry this effective core attribute", "check `compiler.attributes.has_effective` before calling `compiler.attributes.get_effective`");
+			return doir.core.host.HookResult.failed;
+		}
+		immutable isMergedLinker = attrId == doir.core.components.types.CoreAttributeId.linkerMetadata;
+		immutable packedMeta = (attrId & 0xFFUL)
+			| ((cast(ulong) evaluation.activeTarget & 0x7F_FFFFUL) << 8)
+			| (isMergedLinker ? coreHandleEffectiveBit : 0UL);
+		*result = doir.core.components.semantics.Comptime([isMergedLinker ? target : owner], packedMeta, doir.core.components.semantics.ComptimeKind.coreAttribute);
+		return doir.core.host.HookResult.done;
+	}
+	immutable owner = findEffectiveUserOwner(*evaluation, site, target, attrId);
+	if (evaluation.refused) return doir.core.host.HookResult.failed;
+	if (owner == ecrs.registry.invalidEntity) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Get: entity does not carry the requested effective attribute", "check `std.attributes.has_effective` before calling `std.attributes.get_effective`");
+		return doir.core.host.HookResult.failed;
+	}
+	return readUserAttributeById(*evaluation, site, owner, attrId, readPositionFor(*evaluation, site, owner), *result);
 }
 
 /// Package-internal Level-0 `compiler.attributes.mark` hook (`AT-Set`, `M-Freeze`).
@@ -551,12 +933,26 @@ private bool entryVisible(ref const doir.core.evaluation.Evaluation evaluation, 
 	return doir.core.positions.compare(*evaluation.positions, entryAt, readAt) <= 0;
 }
 
+private bool isOwnedByEvaluation(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (fp.dynarray.size(evaluation.levels) == 0 && fp.dynarray.size(evaluation.files) == 0)
+		return true;
+	immutable root = doir.core.modifiers.rootOf(*evaluation.store, entity);
+	foreach (level; fp.dynarray.slice(evaluation.levels))
+		if (level != ecrs.registry.invalidEntity && root == level) return true;
+	foreach (ref imported; fp.dynarray.slice(evaluation.imports))
+		if (imported.root != ecrs.registry.invalidEntity && root == imported.root) return true;
+	foreach (ref file; fp.dynarray.slice(evaluation.files))
+		if (file.root != ecrs.registry.invalidEntity && root == file.root) return true;
+	return false;
+}
+
 private bool isAttributeIdTaken(ref const doir.core.evaluation.Evaluation evaluation, ulong wanted, ecrs.registry.EntityId excluding) {
 	immutable compId = ecrs.registry.componentId!(doir.core.components.types.AttributeId)();
 	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(*evaluation.store, compId);
 	if (storage !is null) {
 		foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
 			if (owner == ecrs.registry.invalidEntity || owner == excluding) continue;
+			if (!isOwnedByEvaluation(evaluation, owner)) continue;
 			if (ecrs.context.getComponent!(doir.core.components.types.AttributeId)(*evaluation.store, owner).value == wanted) return true;
 		}
 	}
@@ -579,10 +975,23 @@ private ecrs.registry.EntityId findTypeForAttributeId(ref const doir.core.evalua
 	if (storage is null) return ecrs.registry.invalidEntity;
 	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
 		if (owner == ecrs.registry.invalidEntity) continue;
+		if (!isOwnedByEvaluation(evaluation, owner)) continue;
 		if (ecrs.context.getComponent!(doir.core.components.types.AttributeId)(*evaluation.store, owner).value == attrId)
 			return owner;
 	}
 	return ecrs.registry.invalidEntity;
+}
+
+private const(doir.core.components.ast.TypeOf)* findTypeOfForTarget(ref const ecrs.context.Context store, ecrs.registry.EntityId target, uint targetIndex) {
+	if (const perTarget = doir.core.components.lowering.findPerTarget!(doir.core.components.ast.TypeOf)(store, target, targetIndex))
+		return perTarget;
+	return targetIndex == 0 ? null : ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(store, target);
+}
+
+private const(doir.core.components.semantics.Comptime)* findComptimeForTarget(ref const ecrs.context.Context store, ecrs.registry.EntityId target, uint targetIndex) {
+	if (const perTarget = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(store, target, targetIndex))
+		return perTarget;
+	return targetIndex == 0 ? null : ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(store, target);
 }
 
 private bool hasCoreAstAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, doir.core.positions.Position at) {
@@ -604,7 +1013,7 @@ private bool hasCoreAstAttribute(ref doir.core.evaluation.Evaluation evaluation,
 	if (coreId == Core.parent) return ecrs.context.hasComponent!(doir.core.components.ast.Parent)(*store, target);
 	if (coreId == Core.block) return doir.core.evaluation.hasBody(*store, target);
 	if (coreId == Core.typeOf)
-		return doir.core.components.lowering.findPerTarget!(doir.core.components.ast.TypeOf)(*store, target, evaluation.activeTarget) !is null;
+		return findTypeOfForTarget(*store, target, evaluation.activeTarget) !is null;
 	return false;
 }
 
@@ -620,7 +1029,7 @@ private bool hasCoreTypeAttribute(ref doir.core.evaluation.Evaluation evaluation
 			&& ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, target)
 			&& !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, target);
 	if (coreId == Core.comptimeValue)
-		return doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*store, target, evaluation.activeTarget) !is null
+		return findComptimeForTarget(*store, target, evaluation.activeTarget) !is null
 			|| ecrs.context.hasComponent!(doir.core.components.ast.ConstantVal)(*store, target);
 	if (coreId == Core.fieldLayout) {
 		if (doir.core.components.lowering.findPerTarget!(doir.core.components.types.FieldLayout)(*store, target, evaluation.activeTarget) !is null)
@@ -667,7 +1076,81 @@ private bool hasCoreExtendedAttribute(ref const ecrs.context.Context store, ecrs
 		return doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.GcSafepoint)(store, target, activeTarget) !is null;
 	if (coreId == Core.unwindLsda)
 		return doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.UnwindLsda)(store, target, activeTarget) !is null;
+	if (coreId == Core.abi) return ecrs.context.hasComponent!(doir.core.components.types.AbiOverride)(store, target);
+	if (coreId == Core.mangler) return ecrs.context.hasComponent!(doir.core.components.types.ManglerOverride)(store, staticMetadataTarget(store, target));
 	return false;
+}
+
+private ecrs.registry.EntityId metadataParentOf(ref const ecrs.context.Context store, ecrs.registry.EntityId cursor) {
+	if (const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, cursor))
+		return parent.parent;
+	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(store, cursor))
+		return slot.site;
+	return ecrs.registry.invalidEntity;
+}
+
+private ecrs.registry.EntityId findEffectiveAbiOwner(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
+	auto store = evaluation.store;
+	if (!doir.core.evaluation.recordRead(evaluation, target)) return ecrs.registry.invalidEntity;
+	if (ecrs.context.hasComponent!(doir.core.components.types.AbiOverride)(*store, target)) return target;
+	if (ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, target))
+		return ecrs.registry.invalidEntity;
+	if (const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, target)) {
+		immutable typeEntity = doir.core.types.demandThrough(evaluation, declared.type);
+		if (typeEntity != ecrs.registry.invalidEntity) {
+			if (!doir.core.evaluation.recordRead(evaluation, typeEntity)) return ecrs.registry.invalidEntity;
+			if (ecrs.context.hasComponent!(doir.core.components.types.AbiOverride)(*store, typeEntity)) return typeEntity;
+		}
+	}
+	ecrs.registry.EntityId cursor = target;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, cursor);
+		if (parent is null || parent.parent == ecrs.registry.invalidEntity || parent.parent == cursor) break;
+		cursor = parent.parent;
+		if (!doir.core.evaluation.recordRead(evaluation, cursor)) return ecrs.registry.invalidEntity;
+		if (ecrs.context.hasComponent!(doir.core.components.types.AbiOverride)(*store, cursor)) return cursor;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private ecrs.registry.EntityId findEffectiveCoreOwner(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong coreId) {
+	if (target == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.abi) return findEffectiveAbiOwner(evaluation, target);
+	if (!isInheritableCoreAttributeId(coreId)) {
+		if (!doir.core.evaluation.recordRead(evaluation, target)) return ecrs.registry.invalidEntity;
+		return hasCoreAttribute(evaluation, target, coreId, readPositionFor(evaluation, site, target)) ? target : ecrs.registry.invalidEntity;
+	}
+	auto store = evaluation.store;
+	immutable useStaticStart = coreId == Core.linkerMetadata || coreId == Core.mangler;
+	ecrs.registry.EntityId cursor = useStaticStart ? staticMetadataTarget(*store, target) : target;
+	if (cursor != target && !doir.core.evaluation.recordRead(evaluation, target)) return ecrs.registry.invalidEntity;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		if (!doir.core.evaluation.recordRead(evaluation, cursor)) return ecrs.registry.invalidEntity;
+		if (hasCoreAttribute(evaluation, cursor, coreId, readPositionFor(evaluation, site, cursor))) return cursor;
+		immutable next = useStaticStart ? metadataParentOf(*store, cursor) : (ecrs.context.hasComponent!(doir.core.components.ast.Parent)(*store, cursor) ? ecrs.context.getComponent!(doir.core.components.ast.Parent)(*store, cursor).parent : ecrs.registry.invalidEntity);
+		if (next == ecrs.registry.invalidEntity || next == cursor) break;
+		cursor = next;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private ecrs.registry.EntityId findEffectiveUserOwner(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong attrId) {
+	if (target == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (!doir.core.evaluation.recordRead(evaluation, target)) return ecrs.registry.invalidEntity;
+	if (hasUserAttributeById(evaluation, target, attrId, readPositionFor(evaluation, site, target))) return target;
+	immutable attrType = findTypeForAttributeId(evaluation, attrId);
+	if (attrType == ecrs.registry.invalidEntity || !ecrs.context.hasComponent!(doir.core.components.types.InheritableAttribute)(*evaluation.store, attrType))
+		return ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId cursor = target;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*evaluation.store, cursor);
+		if (parent is null || parent.parent == ecrs.registry.invalidEntity || parent.parent == cursor) break;
+		cursor = parent.parent;
+		if (!doir.core.evaluation.recordRead(evaluation, cursor)) return ecrs.registry.invalidEntity;
+		if (hasUserAttributeById(evaluation, cursor, attrId, readPositionFor(evaluation, site, cursor))) return cursor;
+	}
+	return ecrs.registry.invalidEntity;
 }
 
 private bool hasUserAttributeById(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong attrId, doir.core.positions.Position at) {
@@ -736,7 +1219,7 @@ private bool checkWritable(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 		|| attrId == Core.syntaxNode
 		|| attrId == Core.syntaxParent
 		|| attrId == Core.syntaxDiagnostic
-		|| (attrId >= Core.aliasScope && attrId <= Core.unwindLsda);
+		|| (attrId >= Core.aliasScope && attrId <= Core.mangler);
 	if (writable) return true;
 	cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: this pinned core attribute is read-only", "use `compiler.builder` or language modifiers instead of `compiler.attributes.set`");
 	return false;
@@ -779,6 +1262,15 @@ private ecrs.registry.EntityId staticMetadataTarget(ref const ecrs.context.Conte
 	return target;
 }
 
+private doir.core.strings.StringId nonEmptyStringId(ref const doir.core.evaluation.Evaluation evaluation, ref const doir.core.components.semantics.Comptime field) {
+	if (field.kind != doir.core.components.semantics.ComptimeKind.bytes) return doir.core.strings.unnamed;
+	immutable id = doir.core.strings.StringId(cast(uint) field.bits);
+	if (id == doir.core.strings.unnamed) return doir.core.strings.unnamed;
+	if (evaluation.strings !is null && doir.core.strings.text(*evaluation.strings, id).length == 0)
+		return doir.core.strings.unnamed;
+	return id;
+}
+
 private bool writeCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong coreId, doir.core.components.semantics.Comptime value) {
 	auto store = evaluation.store;
 	alias Core = doir.core.components.types.CoreAttributeId;
@@ -808,9 +1300,15 @@ private bool writeCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, 
 		doir.core.components.types.LinkerMetadata metadata;
 		metadata.binding = cast(doir.core.components.types.LinkerBinding) fields[0].bits;
 		metadata.visibility = cast(doir.core.components.types.LinkerVisibility) fields[1].bits;
-		metadata.sectionGroup = fields[2].kind == doir.core.components.semantics.ComptimeKind.bytes ? doir.core.strings.StringId(cast(uint) fields[2].bits) : doir.core.strings.unnamed;
-		metadata.symbolVersion = fields[3].kind == doir.core.components.semantics.ComptimeKind.bytes ? doir.core.strings.StringId(cast(uint) fields[3].bits) : doir.core.strings.unnamed;
+		metadata.sectionGroup = nonEmptyStringId(evaluation, fields[2]);
+		metadata.symbolVersion = nonEmptyStringId(evaluation, fields[3]);
 		metadata.initializationPriority = cast(int) fields[4].bits;
+		if (fields.length >= 6)
+			metadata.sectionName = nonEmptyStringId(evaluation, fields[5]);
+		if (fields.length >= 7)
+			metadata.aliasTarget = nonEmptyStringId(evaluation, fields[6]);
+		if (fields.length >= 8)
+			metadata.isUsed = cast(ubyte) (fields[7].bits != 0 ? 1 : 0);
 		return writeOwnedComponent(evaluation, staticMetadataTarget(*store, target), metadata);
 	}
 	if (coreId == Core.physicalRegister || coreId == Core.frameLayout || coreId == Core.stackOffset)
@@ -819,7 +1317,29 @@ private bool writeCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, 
 		return writeSyntaxCoreAttribute(evaluation, site, target, coreId, value, fields);
 	if (coreId >= Core.aliasScope && coreId <= Core.unwindLsda)
 		return writeSemanticCoreAttribute(evaluation, site, target, coreId, value, fields);
+	if (coreId == Core.abi || coreId == Core.mangler)
+		return writeOverrideCoreAttribute(evaluation, site, target, coreId, value, fields);
 	return reportCoreWriteError(evaluation, site, "linker_metadata");
+}
+
+private bool writeOverrideCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong coreId, doir.core.components.semantics.Comptime value, const(doir.core.components.semantics.Comptime)[] fields) {
+	auto store = evaluation.store;
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.abi) {
+		ecrs.registry.EntityId abiNs = ecrs.registry.invalidEntity;
+		if (fields.length >= 1 && fields[0].kind == doir.core.components.semantics.ComptimeKind.entity) abiNs = fields[0].entity;
+		else if (value.kind == doir.core.components.semantics.ComptimeKind.entity) abiNs = value.entity;
+		else return reportCoreWriteError(evaluation, site, "abi");
+		if (abiNs != ecrs.registry.invalidEntity) abiNs = doir.core.types.demandThrough(evaluation, abiNs);
+		return writeOwnedComponent(evaluation, target, doir.core.components.types.AbiOverride([abiNs]));
+	}
+	if (coreId == Core.mangler && fields.length >= 2 && fields[0].kind == doir.core.components.semantics.ComptimeKind.entity) {
+		ecrs.registry.EntityId manglerEnt = fields[0].entity;
+		if (manglerEnt != ecrs.registry.invalidEntity) manglerEnt = doir.core.types.demandThrough(evaluation, manglerEnt);
+		immutable mode = fields[1].bits != 0 ? doir.core.components.types.ManglerMode.hook : doir.core.components.types.ManglerMode.unmangled;
+		return writeOwnedComponent(evaluation, staticMetadataTarget(*store, target), doir.core.components.types.ManglerOverride([manglerEnt], mode));
+	}
+	return reportCoreWriteError(evaluation, site, "mangler");
 }
 
 private bool writePerTargetOwned(C)(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, C component) {
@@ -1034,6 +1554,8 @@ private size_t storageComponentIdForExtendedCore(ulong coreId, uint activeTarget
 	if (coreId == Core.gcRoot) return ecrs.registry.componentId!(doir.core.components.types.GcRoot)();
 	if (coreId == Core.gcSafepoint) return doir.core.components.lowering.perTargetComponent!(doir.core.components.lowering.GcSafepoint)(activeTarget);
 	if (coreId == Core.unwindLsda) return doir.core.components.lowering.perTargetComponent!(doir.core.components.lowering.UnwindLsda)(activeTarget);
+	if (coreId == Core.abi) return ecrs.registry.componentId!(doir.core.components.types.AbiOverride)();
+	if (coreId == Core.mangler) return ecrs.registry.componentId!(doir.core.components.types.ManglerOverride)();
 	return fp.pointer.notFound;
 }
 
@@ -1075,13 +1597,14 @@ private doir.core.host.HookResult projectCoreField(ref doir.core.evaluation.Eval
 	if (fieldNameComp is null) return doir.core.host.HookResult.pending;
 	const fieldName = doir.core.strings.text(*evaluation.strings, fieldNameComp.value);
 	immutable coreId = handle.bits & 0xFFUL;
-	immutable targetIndex = cast(uint) ((handle.bits >> 8) & 0xFF_FFFFUL);
+	immutable targetIndex = cast(uint) ((handle.bits >> 8) & 0x7F_FFFFUL);
+	immutable effective = (handle.bits & coreHandleEffectiveBit) != 0;
 	immutable at = readPositionFor(evaluation, site, handle.entity);
 	if (coreId <= doir.core.components.types.CoreAttributeId.typeOf)
 		return projectCoreAstField(evaluation, handle.entity, coreId, targetIndex, at, fieldName, outValue);
 	if (coreId <= doir.core.components.types.CoreAttributeId.comptimeValue || coreId == doir.core.components.types.CoreAttributeId.fieldLayout)
 		return projectCoreTypeField(evaluation, site, handle.entity, coreId, targetIndex, at, fieldName, outValue);
-	return projectCoreLoweringField(evaluation, handle.entity, coreId, targetIndex, fieldName, outValue);
+	return projectCoreLoweringField(evaluation, handle.entity, coreId, targetIndex, effective, fieldName, outValue);
 }
 
 private doir.core.host.HookResult projectCoreAstField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, doir.core.positions.Position at, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
@@ -1118,7 +1641,7 @@ private doir.core.host.HookResult projectCoreAstField(ref doir.core.evaluation.E
 		return doir.core.host.HookResult.done;
 	}
 	if (coreId == Core.typeOf && fieldName == "type_entity") {
-		const typeOf = doir.core.components.lowering.findPerTarget!(doir.core.components.ast.TypeOf)(*store, target, targetIndex);
+		const typeOf = findTypeOfForTarget(*store, target, targetIndex);
 		if (typeOf is null) return doir.core.host.HookResult.pending;
 		outValue = doir.core.components.semantics.Comptime([doir.core.types.demandThrough(evaluation, typeOf.type)], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return doir.core.host.HookResult.done;
@@ -1301,7 +1824,7 @@ private doir.core.host.HookResult projectCoreTypeField(ref doir.core.evaluation.
 private doir.core.host.HookResult projectComptimeValueField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
 	auto store = evaluation.store;
 	doir.core.components.semantics.Comptime value;
-	if (const folded = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*store, target, targetIndex)) {
+	if (const folded = findComptimeForTarget(*store, target, targetIndex)) {
 		value = *folded;
 	} else if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, target)) {
 		value = comptimeFromLiteral(evaluation, target, *literal);
@@ -1387,7 +1910,7 @@ private ulong comptimeKindCode(doir.core.components.semantics.ComptimeKind kind)
 	}
 }
 
-private doir.core.host.HookResult projectCoreLoweringField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+private doir.core.host.HookResult projectCoreLoweringField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, bool effective, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
 	auto store = evaluation.store;
 	alias Core = doir.core.components.types.CoreAttributeId;
 	if (coreId == Core.loweredFrom) {
@@ -1436,7 +1959,7 @@ private doir.core.host.HookResult projectCoreLoweringField(ref doir.core.evaluat
 		return projectSyntaxCoreField(evaluation, target, coreId, fieldName, outValue);
 	if (coreId >= Core.aliasScope && coreId <= Core.unwindLsda)
 		return projectSemanticCoreField(evaluation, target, coreId, targetIndex, fieldName, outValue);
-	return projectCoreMetadataField(evaluation, target, coreId, fieldName, outValue);
+	return projectCoreMetadataField(evaluation, target, coreId, effective, fieldName, outValue);
 }
 
 private doir.core.host.HookResult projectRegallocCoreField(ref const ecrs.context.Context store, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
@@ -1595,7 +2118,7 @@ private doir.core.host.HookResult projectStringIdField(ref doir.core.evaluation.
 	return doir.core.host.HookResult.done;
 }
 
-private doir.core.host.HookResult projectCoreMetadataField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+private doir.core.host.HookResult projectCoreMetadataField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, bool effective, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
 	auto store = evaluation.store;
 	alias Core = doir.core.components.types.CoreAttributeId;
 	if (coreId == Core.blockPasses && fieldName == "pass_names") {
@@ -1604,13 +2127,24 @@ private doir.core.host.HookResult projectCoreMetadataField(ref doir.core.evaluat
 		return projectStringIdField(evaluation, passes.passNames, outValue);
 	}
 	if (coreId == Core.linkerMetadata) {
-		const meta = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(*store, staticMetadataTarget(*store, target));
-		if (meta is null) return doir.core.host.HookResult.pending;
+		doir.core.components.types.LinkerMetadata meta;
+		if (effective) {
+			immutable merged = effectiveLinkerMetadataOf(*store, target);
+			if (merged.isNull) return doir.core.host.HookResult.pending;
+			meta = merged.get;
+		} else {
+			const direct = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(*store, staticMetadataTarget(*store, target));
+			if (direct is null) return doir.core.host.HookResult.pending;
+			meta = *direct;
+		}
 		if (fieldName == "binding") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) meta.binding, doir.core.components.semantics.ComptimeKind.integer);
 		else if (fieldName == "visibility") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) meta.visibility, doir.core.components.semantics.ComptimeKind.integer);
 		else if (fieldName == "section_group") return projectStringIdField(evaluation, meta.sectionGroup, outValue);
 		else if (fieldName == "symbol_version") return projectStringIdField(evaluation, meta.symbolVersion, outValue);
+		else if (fieldName == "section_name") return projectStringIdField(evaluation, meta.sectionName, outValue);
+		else if (fieldName == "alias_target") return projectStringIdField(evaluation, meta.aliasTarget, outValue);
 		else if (fieldName == "initialization_priority") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) cast(long) meta.initializationPriority, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "is_used") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) meta.isUsed, doir.core.components.semantics.ComptimeKind.integer);
 		else return doir.core.host.HookResult.pending;
 		return doir.core.host.HookResult.done;
 	}
@@ -1620,19 +2154,35 @@ private doir.core.host.HookResult projectCoreMetadataField(ref doir.core.evaluat
 		outValue = doir.core.components.semantics.Comptime([personality.personalityFunction], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return doir.core.host.HookResult.done;
 	}
+	if (coreId == Core.abi && fieldName == "abi_namespace") {
+		const ov = ecrs.context.findComponent!(doir.core.components.types.AbiOverride)(*store, target);
+		if (ov is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([ov.abiNamespace], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.mangler) {
+		const ov = ecrs.context.findComponent!(doir.core.components.types.ManglerOverride)(*store, staticMetadataTarget(*store, target));
+		if (ov is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "mangler_entity") outValue = doir.core.components.semantics.Comptime([ov.mangler], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "mode") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) ov.mode, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
 	return doir.core.host.HookResult.pending;
 }
 
 private doir.core.host.HookResult projectAggregateEntityField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId valueEntity, ecrs.registry.EntityId field, ref doir.core.components.semantics.Comptime outValue) {
 	auto store = evaluation.store;
-	if (ecrs.context.hasComponent!(doir.core.components.types.SourceLocationValue)(*store, valueEntity)) {
-		const fieldNameComp = evaluation.strings is null ? null : ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, field);
-		if (fieldNameComp is null) return doir.core.host.HookResult.pending;
-		return projectLocationField(evaluation, valueEntity, doir.core.strings.text(*evaluation.strings, fieldNameComp.value), outValue);
-	}
 	const agg = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, valueEntity);
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, valueEntity);
-	if (agg is null || declared is null) return doir.core.host.HookResult.pending;
+	if (agg is null || declared is null) {
+		if (ecrs.context.hasComponent!(doir.core.components.types.SourceLocationValue)(*store, valueEntity)) {
+			const fieldNameComp = evaluation.strings is null ? null : ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, field);
+			if (fieldNameComp is null) return doir.core.host.HookResult.pending;
+			return projectLocationField(evaluation, valueEntity, doir.core.strings.text(*evaluation.strings, fieldNameComp.value), outValue);
+		}
+		return doir.core.host.HookResult.pending;
+	}
 	immutable aggType = doir.core.types.demandThrough(evaluation, declared.type);
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
 	scope(exit) fp.dynarray.free(fields);
@@ -1644,6 +2194,61 @@ private doir.core.host.HookResult projectAggregateEntityField(ref doir.core.eval
 		return doir.core.host.HookResult.done;
 	}
 	cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "AT-Core: field does not belong to this comptime aggregate", "pass a field declared on the aggregate's type");
+	return doir.core.host.HookResult.failed;
+}
+
+private doir.core.host.HookResult cloneAggregateWithItem(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId sourceEntity, ulong itemIndex, doir.core.components.semantics.Comptime replacement, ref doir.core.components.semantics.Comptime outValue) {
+	auto store = evaluation.store;
+	const sourceAgg = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, sourceEntity);
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, sourceEntity);
+	if (sourceAgg is null || declared is null) return doir.core.host.HookResult.pending;
+	immutable itemCount = fp.dynarray.size(sourceAgg.items);
+	if (itemIndex >= itemCount) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "TF-Construct: aggregate update index is out of bounds", "pass a valid field or element index for this aggregate");
+		return doir.core.host.HookResult.failed;
+	}
+	immutable aggType = doir.core.types.demandThrough(evaluation, declared.type);
+	doir.core.components.semantics.ComptimeAggregate updated;
+	bool ownsUpdated = true;
+	scope(exit) if (ownsUpdated) updated.finalize();
+	foreach (i; 0 .. itemCount) {
+		immutable nextItem = i == itemIndex ? replacement : sourceAgg.items[i];
+		if (!fp.dynarray.pushBack(updated.items, nextItem)) {
+			evaluation.refused = true;
+			return doir.core.host.HookResult.failed;
+		}
+	}
+	immutable holder = doir.core.evaluation.createEntity(evaluation, site);
+	if (holder == ecrs.registry.invalidEntity
+		|| !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, holder, doir.core.components.ast.TypeOf([aggType]))
+		|| !ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, holder, doir.core.components.semantics.MadeFor([site]))
+		|| !ecrs.context.setComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, holder, updated)) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	ownsUpdated = false;
+	if (!doir.core.evaluation.wrote!(doir.core.components.semantics.ComptimeAggregate)(evaluation, holder)) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	outValue = doir.core.components.semantics.Comptime([holder], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.host.HookResult updateAggregateEntityField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId valueEntity, ecrs.registry.EntityId fieldEntity, doir.core.components.semantics.Comptime replacement, ref doir.core.components.semantics.Comptime outValue) {
+	auto store = evaluation.store;
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, valueEntity);
+	if (declared is null || !ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, valueEntity))
+		return doir.core.host.HookResult.pending;
+	immutable field = doir.core.types.demandThrough(evaluation, fieldEntity);
+	immutable aggType = doir.core.types.demandThrough(evaluation, declared.type);
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	scope(exit) fp.dynarray.free(fields);
+	if (!doir.core.types.fieldsOf(evaluation, aggType, fields)) return doir.core.host.HookResult.failed;
+	foreach (index, candidate; fp.dynarray.slice(fields))
+		if (candidate == field)
+			return cloneAggregateWithItem(evaluation, site, valueEntity, index, replacement, outValue);
+	cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "TF-Construct: field does not belong to this comptime aggregate", "pass a field declared on the aggregate's type");
 	return doir.core.host.HookResult.failed;
 }
 
@@ -1765,4 +2370,137 @@ private doir.core.host.HookResult projectAggregateEntityField(ref doir.core.eval
 	immutable lsdaHandle = doir.core.components.semantics.Comptime([fnEntity], doir.core.components.types.CoreAttributeId.unwindLsda, doir.core.components.semantics.ComptimeKind.coreAttribute);
 	assert(projectField(evaluation, ecrs.registry.invalidEntity, lsdaHandle, landingPadField, projected) == doir.core.host.HookResult.done, "projects unwind landing_pad");
 	assert(projected.entity == padEntity, "unwind landing_pad matches padEntity");
+}
+
+@system unittest { // AT-Inherit, ABI-Override, SYM-Mangle: lexical Parent inheritance, field-merged LinkerMetadata, override sentinels, and opt-in user attributes
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable outerNs = ecrs.context.addEntity(store);
+	immutable innerNs = ecrs.context.addEntity(store);
+	immutable funcEntity = ecrs.context.addEntity(store);
+	immutable winAbi = ecrs.context.addEntity(store);
+	immutable manglerHook = ecrs.context.addEntity(store);
+	immutable personalityFn = ecrs.context.addEntity(store);
+	ecrs.context.addComponent!(doir.core.components.ast.Block)(store, outerNs);
+	ecrs.context.addComponent!(doir.core.components.ast.Block)(store, innerNs);
+	ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, innerNs).parent = outerNs;
+	ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, funcEntity).parent = innerNs;
+
+	// User attribute opt-in inheritance via compiler.attributes.set_inheritable (`AT-Inherit`).
+	immutable userAttrType = ecrs.context.addEntity(store);
+	*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, userAttrType) = doir.core.components.ast.TypeDefinition(0, 8);
+	ecrs.context.addComponent!(doir.core.components.ast.Block)(store, userAttrType);
+	immutable doir.core.components.semantics.Comptime[1] idArgs = [
+		doir.core.components.semantics.Comptime([userAttrType], 0, doir.core.components.semantics.ComptimeKind.entity),
+	];
+	doir.core.components.semantics.Comptime attrIdVal;
+	assert(compilerAttributesIdOfTypeHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, idArgs.ptr, 1, &attrIdVal) == doir.core.host.HookResult.done, "assigns user attribute id");
+	immutable doir.core.components.semantics.Comptime[2] markOuterArgs = [
+		doir.core.components.semantics.Comptime([outerNs], 0, doir.core.components.semantics.ComptimeKind.entity),
+		attrIdVal,
+	];
+	doir.core.components.semantics.Comptime hookOut;
+	assert(compilerAttributesMarkHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, markOuterArgs.ptr, 2, &hookOut) == doir.core.host.HookResult.done, "marks outerNs with user attribute");
+
+	immutable doir.core.components.semantics.Comptime[2] queryFuncUser = [
+		doir.core.components.semantics.Comptime([funcEntity], 0, doir.core.components.semantics.ComptimeKind.entity),
+		attrIdVal,
+	];
+	assert(compilerAttributesHasEffectiveHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, queryFuncUser.ptr, 2, &hookOut) == doir.core.host.HookResult.done, "has_effective runs before set_inheritable");
+	assert(hookOut.bits == 0, "user attribute does not inherit before set_inheritable");
+	assert(compilerAttributesSetInheritableHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, idArgs.ptr, 1, &hookOut) == doir.core.host.HookResult.done, "marks user attribute inheritable");
+	assert(compilerAttributesHasHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, queryFuncUser.ptr, 2, &hookOut) == doir.core.host.HookResult.done, "direct has still runs");
+	assert(hookOut.bits == 0, "direct has stays strictly local");
+	assert(compilerAttributesHasEffectiveHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, queryFuncUser.ptr, 2, &hookOut) == doir.core.host.HookResult.done, "has_effective runs after set_inheritable");
+	assert(hookOut.bits == 1, "inheritable user attribute propagates to nested funcEntity");
+
+	// Core AbiOverride (36), ManglerOverride (37), ExceptionPersonality (20), BlockPasses (18).
+	*ecrs.context.addComponent!(doir.core.components.types.AbiOverride)(store, outerNs) = doir.core.components.types.AbiOverride([winAbi]);
+	*ecrs.context.addComponent!(doir.core.components.types.ManglerOverride)(store, outerNs) = doir.core.components.types.ManglerOverride([manglerHook], doir.core.components.types.ManglerMode.hook);
+	*ecrs.context.addComponent!(doir.core.components.types.ExceptionPersonality)(store, outerNs) = doir.core.components.types.ExceptionPersonality([personalityFn]);
+	*ecrs.context.addComponent!(doir.core.components.types.BlockPasses)(store, outerNs) = doir.core.components.types.BlockPasses(doir.core.strings.intern(strings, "constant_fold"));
+	assert(effectiveAbiOf(store, funcEntity) == winAbi, "funcEntity inherits outerNs ABI");
+	assert(!effectiveManglerOf(store, funcEntity).isNull, "funcEntity inherits outerNs mangler");
+	assert(effectiveManglerOf(store, funcEntity).get.mangler == manglerHook, "inherited mangler points to manglerHook");
+	assert(effectiveExceptionPersonalityOf(store, funcEntity) == personalityFn, "funcEntity inherits personalityFn");
+	assert(doir.core.strings.text(strings, effectiveBlockPassesOf(store, funcEntity).get.passNames) == "constant_fold", "funcEntity inherits block_passes");
+
+	// Closer reset_abi (invalidEntity), set_unmangled (ManglerMode.unmangled), and empty block_passes block inheritance.
+	*ecrs.context.addComponent!(doir.core.components.types.AbiOverride)(store, innerNs) = doir.core.components.types.AbiOverride([ecrs.registry.invalidEntity]);
+	*ecrs.context.addComponent!(doir.core.components.types.ManglerOverride)(store, innerNs) = doir.core.components.types.ManglerOverride([ecrs.registry.invalidEntity], doir.core.components.types.ManglerMode.unmangled);
+	*ecrs.context.addComponent!(doir.core.components.types.BlockPasses)(store, innerNs) = doir.core.components.types.BlockPasses(doir.core.strings.intern(strings, ""));
+	assert(effectiveAbiOf(store, funcEntity) == ecrs.registry.invalidEntity, "inner reset_abi blocks outer ABI inheritance");
+	assert(effectiveManglerOf(store, funcEntity).get.mode == doir.core.components.types.ManglerMode.unmangled, "inner set_unmangled blocks outer mangler inheritance");
+	assert(doir.core.strings.text(strings, effectiveBlockPassesOf(store, funcEntity).get.passNames).length == 0, "inner empty block_passes clears outer schedule");
+
+	// Field-merged LinkerMetadata (19) with strong/explicitDefault override sentinels and zero-allocation get_effective.
+	doir.core.components.types.LinkerMetadata outerMeta;
+	outerMeta.binding = doir.core.components.types.LinkerBinding.weak;
+	outerMeta.visibility = doir.core.components.types.LinkerVisibility.hidden;
+	outerMeta.sectionGroup = doir.core.strings.intern(strings, "grp_outer");
+	outerMeta.symbolVersion = doir.core.strings.intern(strings, "VER_1");
+	*ecrs.context.addComponent!(doir.core.components.types.LinkerMetadata)(store, outerNs) = outerMeta;
+
+	doir.core.components.types.LinkerMetadata innerMeta;
+	innerMeta.binding = doir.core.components.types.LinkerBinding.strong;
+	innerMeta.visibility = doir.core.components.types.LinkerVisibility.explicitDefault;
+	innerMeta.initializationPriority = 101;
+	*ecrs.context.addComponent!(doir.core.components.types.LinkerMetadata)(store, innerNs) = innerMeta;
+
+	immutable bindingField = ecrs.context.addEntity(store);
+	immutable visibilityField = ecrs.context.addEntity(store);
+	immutable groupField = ecrs.context.addEntity(store);
+	immutable versionField = ecrs.context.addEntity(store);
+	immutable prioField = ecrs.context.addEntity(store);
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, bindingField).value = doir.core.strings.intern(strings, "binding");
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, visibilityField).value = doir.core.strings.intern(strings, "visibility");
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, groupField).value = doir.core.strings.intern(strings, "section_group");
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, versionField).value = doir.core.strings.intern(strings, "symbol_version");
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, prioField).value = doir.core.strings.intern(strings, "initialization_priority");
+
+	// Warm entity state table for already-evaluated declaration/field entities before testing zero-allocation reads.
+	cast(void) doir.core.types.demandThrough(evaluation, innerNs);
+	cast(void) doir.core.types.demandThrough(evaluation, funcEntity);
+	cast(void) doir.core.types.demandThrough(evaluation, bindingField);
+	cast(void) doir.core.types.demandThrough(evaluation, visibilityField);
+	cast(void) doir.core.types.demandThrough(evaluation, groupField);
+	cast(void) doir.core.types.demandThrough(evaluation, versionField);
+	cast(void) doir.core.types.demandThrough(evaluation, prioField);
+	assert(!evaluation.refused, "state warmup succeeds");
+
+	// Verify zero-allocation get_effective + field projection under 0-allocation budget.
+	auto previous = fp.testing.limitAllocations(0);
+	scope(exit) fp.testing.restoreAllocator(previous);
+
+	immutable doir.core.components.semantics.Comptime[2] localInnerArgs = [
+		doir.core.components.semantics.Comptime([innerNs], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], doir.core.components.types.CoreAttributeId.linkerMetadata, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	doir.core.components.semantics.Comptime localHandle, effectiveHandle, projected;
+	assert(compilerAttributesGetHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, localInnerArgs.ptr, 2, &localHandle) == doir.core.host.HookResult.done, "direct get on innerNs succeeds with zero allocations");
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, localHandle, bindingField, projected) == doir.core.host.HookResult.done, "projects raw local binding");
+	assert(projected.bits == cast(ulong) doir.core.components.types.LinkerBinding.strong, "direct get keeps raw strong sentinel");
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, localHandle, visibilityField, projected) == doir.core.host.HookResult.done, "projects raw local visibility");
+	assert(projected.bits == cast(ulong) doir.core.components.types.LinkerVisibility.explicitDefault, "direct get keeps raw explicitDefault sentinel");
+
+	immutable doir.core.components.semantics.Comptime[2] effFuncArgs = [
+		doir.core.components.semantics.Comptime([funcEntity], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], doir.core.components.types.CoreAttributeId.linkerMetadata, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	assert(compilerAttributesGetEffectiveHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, effFuncArgs.ptr, 2, &effectiveHandle) == doir.core.host.HookResult.done, "get_effective succeeds with zero allocations");
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, effectiveHandle, bindingField, projected) == doir.core.host.HookResult.done, "projects effective binding");
+	assert(projected.bits == cast(ulong) doir.core.components.types.LinkerBinding.default_, "strong sentinel normalizes to default binding");
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, effectiveHandle, visibilityField, projected) == doir.core.host.HookResult.done, "projects effective visibility");
+	assert(projected.bits == cast(ulong) doir.core.components.types.LinkerVisibility.default_, "explicitDefault sentinel normalizes to default visibility");
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, effectiveHandle, groupField, projected) == doir.core.host.HookResult.done, "projects inherited section_group");
+	assert(doir.core.strings.text(strings, doir.core.strings.StringId(cast(uint) projected.bits)) == "grp_outer", "section_group merges from outerNs");
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, effectiveHandle, versionField, projected) == doir.core.host.HookResult.done, "projects inherited symbol_version");
+	assert(doir.core.strings.text(strings, doir.core.strings.StringId(cast(uint) projected.bits)) == "VER_1", "symbol_version merges from outerNs");
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, effectiveHandle, prioField, projected) == doir.core.host.HookResult.done, "projects inner initialization_priority");
+	assert(projected.bits == 101, "initialization_priority merges from innerNs");
 }

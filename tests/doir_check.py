@@ -31,7 +31,7 @@ SCANNED_CALLS = frozenset({"compiler.levels.make", "compiler.levels.this_file", 
 CHECK_CALL = "compiler.levels.check"
 BIND_PASS_CALL = "compiler.levels.bind_pass"
 
-TERMINATORS = frozenset({"std.return", "std.block_result", "std.halt", "std.os.process.exit", "return", "block_result", "halt", "compiler.return", "compiler.block_result"})
+TERMINATORS = frozenset({"std.return", "std.block_result", "std.halt", "std.unreachable", "std.os.process.exit", "return", "block_result", "halt", "unreachable", "compiler.return", "compiler.block_result"})
 
 # Types whose names are not values, so they may be read above their declaration; a label may be named before it is placed (B-Label).
 NON_VALUE_TYPES = frozenset({"type", "namespace", "alias", "std.label"})
@@ -48,9 +48,9 @@ def is_terminator_call(call: str) -> bool:
 
 
 def call_arguments(call: doir_grammar.Node) -> list[doir_grammar.Node]:
-	"""The argument nodes of a call: every `Identifier` child but the callee.
-WF-Arg makes identifiers the only argument form, so arguments are direct children of the call."""
-	return call.children("Identifier")[1:]
+	"""The argument nodes of a call: every `Path` child but the callee.
+WF-Arg makes paths the only argument form, so arguments are direct children of the call."""
+	return [child for child in call.nodes if child.name in ("Path", "Identifier")][1:]
 
 
 def function_type_of(node: doir_grammar.Node) -> doir_grammar.Node | None:
@@ -101,13 +101,15 @@ class Checker:
 
 	def callee(self, call: doir_grammar.Node) -> str:
 		"""The name a call calls, or the empty string if it has none."""
-		ident = call.child("Identifier")
-		return self.text(ident) if ident else ""
+		for child in call.nodes:
+			if child.name in ("Path", "Identifier"):
+				return self.text(child)
+		return ""
 
 	def type_name(self, type_node: doir_grammar.Node) -> str:
-		"""The name a type position resolves to: an identifier, or `function` for a function type."""
+		"""The name a type position resolves to: a path, or `function` for a function type."""
 		for child in type_node.nodes:
-			if child.name == "Identifier":
+			if child.name in ("Path", "Identifier"):
 				return self.text(child)
 			if child.name == "FunctionType":
 				return "function"
@@ -125,7 +127,7 @@ class Checker:
 
 	def return_is_deduced(self, ft: doir_grammar.Node) -> bool:
 		"""D-Return: `_` in the return position is a leading deduced parameter that no argument binds, so only the destination at the call site can solve it (D-Deduce)."""
-		return any(self.text(ident) == "_" for t in ft.children("Type") for ident in t.children("Identifier"))
+		return any(self.text(ident) == "_" for t in ft.children("Type") for ident in t.nodes if ident.name in ("Path", "Identifier"))
 
 	# Signatures
 
@@ -169,7 +171,7 @@ class Checker:
 					yield callee
 				for arg in call_arguments(node):
 					yield from self.reads_of(arg)
-			case "Identifier":
+			case "Path" | "Identifier":
 				if (name := self.text(node)) != "_":
 					yield name
 			case "parameter":
@@ -187,7 +189,7 @@ class Checker:
 			match child.name:
 				case "function_call":
 					args = call_arguments(child)
-				case "Identifier":
+				case "Path" | "Identifier":
 					args = [child]
 				case "Block":
 					continue

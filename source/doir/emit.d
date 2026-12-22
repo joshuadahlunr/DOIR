@@ -15,10 +15,12 @@ static import diagnose;
 static import doir.components.lowering;
 static import doir.components.query;
 static import doir.comptime;
+static import doir.core.attributes;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.components.types;
+static import doir.core.comptime;
 static import doir.core.diagnostics;
 static import doir.core.emission;
 static import doir.core.emit;
@@ -26,6 +28,7 @@ static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.jit_loader;
+static import doir.core.limits;
 static import doir.core.lowering;
 static import doir.core.positions;
 static import doir.core.profile;
@@ -34,6 +37,7 @@ static import doir.core.resolution;
 static import doir.core.std.memory;
 static import doir.core.strings;
 static import doir.core.types;
+static import doir.core.verify;
 static import doir.passes;
 static import doir.query;
 static import doir.semantics;
@@ -356,6 +360,7 @@ struct EmitState {
 	bool emitProgramRoot = true; /// True when the active target runs top-level program statements; false on non-host targets or native libraries.
 	bool useExportEntryHook = true; /// True when `exportedEntries` emit through `compiler_impl.export_entry` (`T-Bridge`); false for native `.so`/`.o` library exports.
 	bool useExternalRegalloc = false; /// True while `lower_functions` emits from ECRS allocations written by a custom `bind_pass` allocator (`REG-Phys`).
+	bool skipWriteObject = false; /// True during `doir check` so format byte serialization is skipped while semantics, lowering, regalloc, and section placement still validate.
 	doir.core.lowering.BridgePredicate isBridgeCall = null; /// Optional predicate identifying cross-target bridge calls (`T-Order`, `T-Bridge`).
 	ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId callSite, ecrs.registry.EntityId callee) @nogc nothrow resolveBridgeHook = null; /// Optional resolver returning `compiler_impl.bridges.<peer>.call` for cross-target calls (`T-Bridge`).
 	void* bridgeContext = null; /// Opaque context forwarded to `isBridgeCall` and `resolveBridgeHook`.
@@ -647,6 +652,7 @@ struct EmitPipeline {
 	doir.core.jit_loader.HostSymbolResolver jitResolver = null; /// Optional host symbol resolver forwarded to `jit_load_memory`.
 	void* jitResolverContext = null; /// Opaque context forwarded to `jitResolver`.
 	bool inlined = false; /// True once `inline_functions` has collected reachable lowered IR.
+	bool abiLowered = false; /// True once `lower_abi` has run the target's `compiler_impl.lower_abi` pass.
 	bool registersAssigned = false; /// True once `assign_registers` has run `AllocateRegisters`.
 	bool immediatesMaterialized = false; /// True once `materialize_immediates` has run.
 	bool labelsMaterialized = false; /// True once `materialize_labels` has run.
@@ -692,6 +698,7 @@ void free(ref EmitPipeline pipeline) {
 /// ---
 bool registerCompilerPasses(ref doir.passes.PassRegistry registry) {
 	return doir.passes.registerCompilerPass(registry, "inline_functions", &passInlineFunctions)
+		&& doir.passes.registerCompilerPass(registry, "lower_abi", &passLowerAbi)
 		&& doir.passes.registerCompilerPass(registry, "assign_registers", &passAssignRegisters)
 		&& doir.passes.registerCompilerPass(registry, "materialize_immediates", &passMaterializeImmediates)
 		&& doir.passes.registerCompilerPass(registry, "materialize_labels", &passMaterializeLabels)
@@ -857,6 +864,197 @@ private doir.passes.PassOutcome passInlineFunctions(ref doir.passes.PassContext 
 	return doir.passes.PassOutcome.done;
 }
 
+private bool hasScalarAbiPassthrough(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
+	immutable flag = doir.core.emit.findTargetDecl(evaluation, target, "lower_abi_scalar_passthrough");
+	if (flag == ecrs.registry.invalidEntity) return false;
+	const value = doir.core.folding.valueOf(evaluation, flag);
+	return !value.isNull && value.get.kind == doir.core.components.semantics.ComptimeKind.integer && value.get.bits != 0;
+}
+
+private bool typeNeedsAbiLowering(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId rawType) {
+	if (rawType == ecrs.registry.invalidEntity) return false;
+	auto store = evaluation.store;
+	immutable resolved = doir.core.types.through(*store, rawType);
+	immutable shape = doir.core.types.shapeOf(*store, resolved);
+	if (shape == doir.core.types.Shape.aggregate) return true;
+	if (shape == doir.core.types.Shape.pointer) {
+		const info = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, resolved);
+		if (info is null) return false;
+		if (info.kind == doir.core.components.types.PointerKind.array) return true;
+		if (info.kind == doir.core.components.types.PointerKind.vector) {
+			const laid = doir.core.types.layoutOf(evaluation, resolved, doir.core.positions.end);
+			return laid.isNull || laid.get.size > 128;
+		}
+		return false;
+	}
+	if (shape == doir.core.types.Shape.base) {
+		if ((doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end) & doir.core.components.ast.Flags.ExtendedFloat) != 0)
+			return true;
+		const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, resolved);
+		immutable wordBits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : 64;
+		return definition !is null && definition.size > wordBits;
+	}
+	return false;
+}
+
+private size_t registerArgLimitOf(const(doir.core.regalloc.RegisterProfile)* profile) {
+	if (profile is null) return 0;
+	if (profile.generalArgRegs.length == 0) return size_t.max;
+	size_t limit = profile.generalArgRegs.length;
+	if (profile.floatArgRegs.length > 0 && profile.floatArgRegs.length < limit) limit = profile.floatArgRegs.length;
+	if (profile.vectorArgRegs.length > 0 && profile.vectorArgRegs.length < limit) limit = profile.vectorArgRegs.length;
+	return limit;
+}
+
+private bool signatureNeedsAbiLowering(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root, size_t regLimit) {
+	auto store = evaluation.store;
+	if (doir.core.attributes.effectiveAbiOf(*store, root) != ecrs.registry.invalidEntity)
+		return true;
+	if (const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*store, root))
+		if (prov.source != ecrs.registry.invalidEntity && doir.core.attributes.effectiveAbiOf(*store, prov.source) != ecrs.registry.invalidEntity)
+			return true;
+	if ((doir.core.types.flagsAt(evaluation, root, doir.core.positions.end) & doir.core.components.ast.Flags.RuntimeVariadic) != 0)
+		return true;
+	if (const returnType = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, root))
+		if (typeNeedsAbiLowering(evaluation, returnType.type)) return true;
+	if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, root)) {
+		const parameters = fp.dynarray.slice(inputs.related);
+		if (parameters.length > regLimit) return true;
+		foreach (parameter; parameters)
+			if (const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter))
+				if (typeNeedsAbiLowering(evaluation, typed.type)) return true;
+	}
+	return false;
+}
+
+private bool callStmtNeedsAbiLowering(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, size_t regLimit) {
+	auto store = evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+	if (call is null) return false;
+	immutable callee = doir.core.types.through(*store, call.callee);
+	char[256] pathBuf;
+	const stdPath = doir.core.folding.stdPath(evaluation, callee, pathBuf);
+	if (fp.string.startsWith(stdPath, "variadic.")) return true;
+	if (stdPath == "return") {
+		if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement))
+			foreach (argument; fp.dynarray.slice(inputs.related))
+				if (const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, argument))
+					if (typeNeedsAbiLowering(evaluation, typed.type)) return true;
+		return false;
+	}
+	if (stdPath.length != 0) return false;
+	char[128] builtinBuf;
+	if (doir.core.profile.builtinPath(evaluation, callee, builtinBuf).length != 0) return false;
+	if (doir.core.attributes.effectiveAbiOf(*store, callee) != ecrs.registry.invalidEntity)
+		return true;
+	if ((doir.core.types.flagsAt(evaluation, callee, doir.core.positions.end) & doir.core.components.ast.Flags.RuntimeVariadic) != 0)
+		return true;
+	if (const calleeType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, callee)) {
+		ecrs.registry.EntityId fnSig = doir.core.types.through(*store, calleeType.type);
+		if (const ptrInfo = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, fnSig))
+			if (ptrInfo.kind == doir.core.components.types.PointerKind.functionPointer)
+				fnSig = doir.core.types.through(*store, ptrInfo.pointee);
+		if ((doir.core.types.flagsAt(evaluation, fnSig, doir.core.positions.end) & doir.core.components.ast.Flags.RuntimeVariadic) != 0)
+			return true;
+	}
+	if (const resultType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement))
+		if (typeNeedsAbiLowering(evaluation, resultType.type)) return true;
+	if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement)) {
+		const arguments = fp.dynarray.slice(inputs.related);
+		if (arguments.length > regLimit) return true;
+		foreach (argument; arguments)
+			if (const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, argument))
+				if (typeNeedsAbiLowering(evaluation, typed.type)) return true;
+	}
+	return false;
+}
+
+private bool rootNeedsAbiLowering(ref doir.core.evaluation.Evaluation evaluation, const(doir.core.regalloc.RegisterProfile)* profile, ecrs.registry.EntityId loweredRoot) {
+	immutable regLimit = registerArgLimitOf(profile);
+	if (signatureNeedsAbiLowering(evaluation, loweredRoot, regLimit)) return true;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, loweredRoot);
+	if (block is null) return false;
+	foreach (statement; fp.dynarray.slice(block.related))
+		if (callStmtNeedsAbiLowering(evaluation, statement, regLimit)) return true;
+	return false;
+}
+
+private doir.passes.PassOutcome passLowerAbi(ref doir.passes.PassContext context, ref bool changed) @trusted {
+	auto pipeline = cast(EmitPipeline*) context.driver;
+	if (pipeline is null || pipeline.state is null) return doir.passes.PassOutcome.done;
+	if (!pipeline.inlined || pipeline.state.runtimeLines == 0 || pipeline.abiLowered)
+		return doir.passes.PassOutcome.done;
+	auto evaluation = context.evaluation;
+	immutable hook = doir.core.emit.findTargetHook(*evaluation, context.target, "lower_abi");
+	if (hook == ecrs.registry.invalidEntity) {
+		pipeline.abiLowered = true;
+		return doir.passes.PassOutcome.done;
+	}
+	auto comptime = context.comptime !is null ? context.comptime : pipeline.state.comptime;
+	if (comptime is null) {
+		doir.core.evaluation.pending(*evaluation, context.edgeSite, "target `compiler_impl.lower_abi` requires a comptime host");
+		return doir.passes.PassOutcome.pending;
+	}
+	immutable scalarPassthrough = hasScalarAbiPassthrough(*evaluation, context.target);
+	doir.core.regalloc.RegisterProfile resolvedProfile;
+	const(doir.core.regalloc.RegisterProfile)* profilePtr = null;
+	if (scalarPassthrough && doir.core.emit.resolveAbiProfile(pipeline.state.core, context.target, ecrs.registry.invalidEntity, context.targetIndex, resolvedProfile))
+		profilePtr = &resolvedProfile;
+	immutable savedTimeout = comptime.timeout;
+	if (savedTimeout <= 0.0) comptime.timeout = 30.0;
+	scope(exit) comptime.timeout = savedTimeout;
+	foreach (loweredRoot; context.loweredRoots) {
+		const rootFlags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*evaluation.store, loweredRoot);
+		if (rootFlags !is null && (rootFlags.flags & doir.core.components.ast.Flags.AbiLowered) != 0) continue;
+		if (scalarPassthrough && profilePtr !is null && !rootNeedsAbiLowering(*evaluation, profilePtr, loweredRoot)) {
+			auto mutableFlags = ecrs.context.ensureComponent!(doir.core.components.ast.Flags)(*evaluation.store, loweredRoot);
+			if (mutableFlags !is null) mutableFlags.flags |= doir.core.components.ast.Flags.AbiLowered;
+			continue;
+		}
+		immutable outcome = runLowerAbiRoot(*comptime, context, hook, loweredRoot, changed);
+		if (outcome != doir.passes.PassOutcome.done) return outcome;
+	}
+	pipeline.abiLowered = true;
+	return doir.passes.PassOutcome.done;
+}
+
+private doir.passes.PassOutcome runLowerAbiRoot(ref doir.comptime.Host comptime, ref doir.passes.PassContext context, ecrs.registry.EntityId hook, ecrs.registry.EntityId loweredRoot, ref bool changed) {
+	auto evaluation = context.evaluation;
+	immutable beforeMutations = evaluation.storeMutations;
+	size_t beforeErrors = 0;
+	foreach (ref item; fp.dynarray.slice(evaluation.diagnostics))
+		if (item.kind == diagnose.Kind.error) ++beforeErrors;
+	immutable savedRewrite = evaluation.rewriteRoot;
+	immutable savedTarget = evaluation.activeTarget;
+	evaluation.rewriteRoot = loweredRoot;
+	evaluation.activeTarget = cast(uint) context.targetIndex;
+	scope(exit) {
+		evaluation.rewriteRoot = savedRewrite;
+		evaluation.activeTarget = savedTarget;
+	}
+	doir.core.components.semantics.Comptime[1] passed = [doir.core.components.semantics.Comptime([loweredRoot], 0, doir.core.components.semantics.ComptimeKind.entity)];
+	doir.core.components.semantics.Comptime result;
+	immutable ran = doir.comptime.evaluate(comptime, *evaluation, context.edgeSite, hook, passed[], result, doir.comptime.FailurePolicy.reportErrors);
+	size_t afterErrors = 0;
+	foreach (ref item; fp.dynarray.slice(evaluation.diagnostics))
+		if (item.kind == diagnose.Kind.error) ++afterErrors;
+	if (ran == doir.core.host.HookResult.failed || afterErrors > beforeErrors)
+		return doir.passes.PassOutcome.failed;
+	if (ran == doir.core.host.HookResult.pending) return doir.passes.PassOutcome.pending;
+	if (evaluation.storeMutations > beforeMutations) {
+		changed = true;
+		if (evaluation.verifyPasses) {
+			doir.core.verify.VerifyOptions opts;
+			opts.site = context.edgeSite;
+			opts.passName = "lower_abi";
+			opts.targetIndex = cast(uint) context.targetIndex;
+			if (!doir.core.verify.verifyScope(*evaluation, loweredRoot, opts))
+				return doir.passes.PassOutcome.failed;
+		}
+	}
+	return doir.passes.PassOutcome.done;
+}
+
 private doir.passes.PassOutcome passAssignRegisters(ref doir.passes.PassContext context, ref bool) @trusted {
 	auto pipeline = cast(EmitPipeline*) context.driver;
 	if (pipeline is null || pipeline.state is null) return doir.passes.PassOutcome.done;
@@ -875,20 +1073,52 @@ private doir.passes.PassOutcome passAssignRegisters(ref doir.passes.PassContext 
 			return doir.passes.PassOutcome.failed;
 		}
 		if (!allocated.ok) return doir.passes.PassOutcome.failed;
-		if (!mirrorSourcePhysicalRegs(*context.evaluation, allocated.allocation, context.targetIndex))
+		doir.core.regalloc.RegisterProfile callerProfile;
+		immutable callerAbi = doir.core.attributes.effectiveAbiOf(*context.evaluation.store, functionKey.routine);
+		if (!doir.core.emit.resolveAbiProfile(pipeline.state.core, functionKey.target, callerAbi, functionKey.targetIndex, callerProfile)) {
+			context.evaluation.refused = true;
 			return doir.passes.PassOutcome.failed;
+		}
+		if (!mirrorSourcePhysicalRegs(*context.evaluation, allocated.allocation, callerProfile, context.targetIndex))
+			return doir.passes.PassOutcome.failed;
+		const slot = doir.core.emit.ensureSlot(pipeline.state.core, *context.evaluation, functionKey);
+		if (slot !is null && slot.symbol != ecrs.registry.invalidEntity) {
+			if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.FrameLayout)(*context.evaluation.store, slot.symbol, context.targetIndex, doir.core.regalloc.frameLayoutOf(allocated.allocation))) {
+				context.evaluation.refused = true;
+				return doir.passes.PassOutcome.failed;
+			}
+			if (slot.symbol != functionKey.routine) {
+				immutable effPers = doir.core.attributes.effectiveExceptionPersonalityOf(*context.evaluation.store, functionKey.routine);
+				if (effPers != ecrs.registry.invalidEntity) {
+					if (!ecrs.context.setComponent!(doir.core.components.types.ExceptionPersonality)(*context.evaluation.store, slot.symbol, doir.core.components.types.ExceptionPersonality([effPers]))) {
+						context.evaluation.refused = true;
+						return doir.passes.PassOutcome.failed;
+					}
+				}
+			}
+		}
 	}
 	pipeline.registersAssigned = true;
 	return doir.passes.PassOutcome.done;
 }
 
-private bool mirrorSourcePhysicalRegs(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.regalloc.AllocationResult allocation, size_t targetIndex) {
-	uint calleeSavedCount = 0;
-	foreach (reg; 0 .. doir.core.regalloc.maxPhysicalRegs) {
-		if ((allocation.usedCalleeSavedMask[reg / 64] & (1UL << (reg % 64))) != 0)
-			++calleeSavedCount;
+private uint calleeSavedSlotBytes(ref const doir.core.regalloc.RegisterProfile profile, uint reg) {
+	if (profile.vectorSpillSlotBytes > 8) {
+		foreach (fltReg; profile.floatRegs)
+			if (fltReg == reg) return profile.vectorSpillSlotBytes;
+		foreach (vecReg; profile.vectorRegs)
+			if (vecReg == reg) return profile.vectorSpillSlotBytes;
 	}
-	immutable int frameBase = cast(int) (calleeSavedCount * 8 + allocation.stackFrameBytes);
+	return 8;
+}
+
+private bool mirrorSourcePhysicalRegs(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.regalloc.AllocationResult allocation, ref const doir.core.regalloc.RegisterProfile profile, size_t targetIndex) {
+	uint savedBytes = 0;
+	foreach (uint reg; 0 .. doir.core.regalloc.maxPhysicalRegs) {
+		if ((allocation.usedCalleeSavedMask[reg / 64] & (1UL << (reg % 64))) != 0)
+			savedBytes += calleeSavedSlotBytes(profile, reg);
+	}
+	immutable int frameBase = cast(int) (savedBytes + allocation.stackFrameBytes);
 	auto store = evaluation.store;
 	foreach (ref item; fp.dynarray.slice(allocation.assignments)) {
 		const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*store, item.entity);
@@ -897,6 +1127,15 @@ private bool mirrorSourcePhysicalRegs(ref doir.core.evaluation.Evaluation evalua
 		if (mirrored.kind == doir.core.components.lowering.PhysicalReg.Kind.spill)
 			mirrored.value = cast(uint) (cast(int) mirrored.value - frameBase);
 		if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, prov.source, targetIndex, mirrored)) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	foreach (ref slot; fp.dynarray.slice(allocation.stackAllocations)) {
+		const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*store, slot.statement);
+		if (prov is null || prov.source == ecrs.registry.invalidEntity || prov.source == slot.statement) continue;
+		immutable long disp = cast(long) slot.offset - cast(long) frameBase;
+		if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.StackOffset)(*store, prov.source, targetIndex, doir.core.components.lowering.StackOffset(disp))) {
 			evaluation.refused = true;
 			return false;
 		}
@@ -964,16 +1203,23 @@ private bool mirrorSourcePhysicalRegsFromEcrs(ref doir.core.evaluation.Evaluatio
 
 private bool mirrorOnePhysicalReg(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, int frameBase, size_t targetIndex) {
 	auto store = evaluation.store;
-	const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, entity, targetIndex);
-	if (phys is null) return true;
 	const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*store, entity);
 	if (prov is null || prov.source == ecrs.registry.invalidEntity || prov.source == entity) return true;
-	doir.core.components.lowering.PhysicalReg mirrored = *phys;
-	if (mirrored.kind == doir.core.components.lowering.PhysicalReg.Kind.spill)
-		mirrored.value = cast(uint) (cast(int) mirrored.value - frameBase);
-	if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, prov.source, targetIndex, mirrored)) {
-		evaluation.refused = true;
-		return false;
+	if (const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, entity, targetIndex)) {
+		doir.core.components.lowering.PhysicalReg mirrored = *phys;
+		if (mirrored.kind == doir.core.components.lowering.PhysicalReg.Kind.spill)
+			mirrored.value = cast(uint) (cast(int) mirrored.value - frameBase);
+		if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, prov.source, targetIndex, mirrored)) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	if (const stackOff = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.StackOffset)(*store, entity, targetIndex)) {
+		immutable long disp = stackOff.offset - cast(long) frameBase;
+		if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.StackOffset)(*store, prov.source, targetIndex, doir.core.components.lowering.StackOffset(disp))) {
+			evaluation.refused = true;
+			return false;
+		}
 	}
 	return true;
 }
@@ -1043,7 +1289,7 @@ private doir.passes.PassOutcome passPlaceSections(ref doir.passes.PassContext co
 private doir.passes.PassOutcome passWriteObject(ref doir.passes.PassContext context, ref bool) @trusted {
 	auto pipeline = cast(EmitPipeline*) context.driver;
 	if (pipeline is null || pipeline.state is null || pipeline.emission is null) return doir.passes.PassOutcome.done;
-	if (!pipeline.inlined || pipeline.state.runtimeLines == 0 || pipeline.objectWritten) return doir.passes.PassOutcome.done;
+	if (!pipeline.inlined || pipeline.state.runtimeLines == 0 || pipeline.objectWritten || pipeline.state.skipWriteObject) return doir.passes.PassOutcome.done;
 	if (!pipeline.sectionsPlaced || pipeline.placed is null) {
 		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `write_object` requires `place_sections` to run first", "add `place_sections` before `write_object` in the lowering schedule");
 		return doir.passes.PassOutcome.failed;
@@ -1131,6 +1377,28 @@ private LoweredResult computeLowerFunction(ref doir.query.QueryEngine engine, Fu
 	return result;
 }
 
+private struct CalleeAbiResolverContext {
+	EmitState* state = null;
+	const(doir.core.lowering.LoweredFunction)* lowered = null;
+	ecrs.registry.EntityId target = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId callerAbi = ecrs.registry.invalidEntity;
+	size_t targetIndex = 0;
+}
+
+private bool resolveCalleeAbiProfileCallback(void* rawContext, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ref doir.core.regalloc.RegisterProfile calleeProfile) @trusted {
+	auto context = cast(CalleeAbiResolverContext*) rawContext;
+	if (context is null || context.state is null || context.lowered is null) return false;
+	immutable calleeAbi = doir.core.emit.effectiveAbiOfCall(*evaluation.store, *context.lowered, statement);
+	if (calleeAbi == context.callerAbi) return false;
+	return doir.core.emit.resolveAbiProfile(context.state.core, context.target, calleeAbi, context.targetIndex, calleeProfile);
+}
+
+private bool resolveStatementClobbersCallback(void* rawContext, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ref ulong[doir.core.regalloc.maskWordCount] outMask) @trusted {
+	auto context = cast(CalleeAbiResolverContext*) rawContext;
+	if (context is null || context.lowered is null) return false;
+	return doir.core.emit.resolveStatementEmitterClobbers(evaluation, *context.lowered, context.target, statement, outMask);
+}
+
 private AllocatedResult computeAllocateRegisters(ref doir.query.QueryEngine engine, FunctionKey key) {
 	auto semantics = cast(doir.semantics.Semantics*) engine.semantics;
 	auto evaluation = &semantics.evaluation;
@@ -1140,13 +1408,16 @@ private AllocatedResult computeAllocateRegisters(ref doir.query.QueryEngine engi
 	if (lowered is null || lowered.outcome != doir.core.lowering.Lowered.done) return result;
 	if (!doir.query.read(engine, key.target)) return result;
 
+	immutable callerAbi = doir.core.attributes.effectiveAbiOf(*evaluation.store, key.routine);
+	if (callerAbi != ecrs.registry.invalidEntity && !doir.query.read(engine, callerAbi)) return result;
 	doir.core.regalloc.RegisterProfile profile;
-	if (!doir.core.emit.resolveProfile(state.core, key.target, key.targetIndex, profile)) {
+	if (!doir.core.emit.resolveAbiProfile(state.core, key.target, callerAbi, key.targetIndex, profile)) {
 		doir.query.fail(engine);
 		return result;
 	}
+	auto resolverCtx = CalleeAbiResolverContext(state, &lowered.lowered, key.target, callerAbi, key.targetIndex);
 	immutable reported = fp.dynarray.size(evaluation.diagnostics);
-	immutable ok = doir.core.regalloc.allocate(*evaluation, lowered.lowered, profile, result.allocation, doir.core.regalloc.ComponentWrite.collectOnly);
+	immutable ok = doir.core.regalloc.allocate(*evaluation, lowered.lowered, profile, result.allocation, doir.core.regalloc.ComponentWrite.collectOnly, &resolveCalleeAbiProfileCallback, &resolverCtx, &resolveStatementClobbersCallback, &resolverCtx);
 	transferDiagnostics(engine, *evaluation, reported);
 	if (evaluation.refused) {
 		evaluation.refused = false;
@@ -1284,7 +1555,7 @@ private PlacedResult computePlaceSections(ref doir.query.QueryEngine engine, Pla
 	immutable useExportEntry = !state.emitProgramRoot && state.exportedEntries.length > 0;
 	immutable entrySymbol = useExportEntry ? state.exportedEntries[0] : key.program;
 	auto placeRelocContext = TargetRelocDispatchContext(state, evaluation, emission, key.target, key.program);
-	immutable ok = doir.core.emission.placeSections(*evaluation, *emission, key.target, entrySymbol, fp.dynarray.slice(items), fp.dynarray.slice(imports), result.placed, fp.dynarray.slice(callTargets), &placeTargetRelocationCallback, &placeRelocContext);
+	immutable ok = doir.core.emission.placeSections(*evaluation, *emission, key.target, entrySymbol, fp.dynarray.slice(items), fp.dynarray.slice(imports), result.placed, fp.dynarray.slice(callTargets), &placeTargetRelocationCallback, &placeRelocContext, &mangleSymbolCallback, &placeRelocContext);
 	result.outcome = ok ? doir.core.lowering.Lowered.done : doir.core.lowering.Lowered.failed;
 	transferDiagnostics(engine, *evaluation, reported);
 	if (evaluation.refused) {
@@ -1377,18 +1648,68 @@ private bool enqueueRoutineKey(ecrs.registry.EntityId routine, FunctionKey rootK
 	return fp.dynarray.pushBack(worklist, entryKey);
 }
 
+// bounded: doir.core.limits.maxChain
+private bool enqueueNamespaceRoutines(ref const ecrs.context.Context store, ecrs.registry.EntityId blockEntity, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist, size_t depth = 0) {
+	if (depth >= doir.core.limits.maxChain) return true;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, blockEntity);
+	if (block is null) return true;
+	foreach (child; fp.dynarray.slice(block.related)) {
+		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, child);
+		if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0) {
+			if (!enqueueNamespaceRoutines(store, child, rootKey, worklist, depth + 1)) return false;
+			continue;
+		}
+		if (doir.core.evaluation.hasBody(store, child)) {
+			if (!enqueueRoutineKey(child, rootKey, worklist)) return false;
+		}
+	}
+	return true;
+}
+
+// bounded: `doir.core.limits.maxNesting`, nested namespace depth when locating an alias target function
+private bool enqueueAliasTargetInBlock(ref const ecrs.context.Context store, ecrs.registry.EntityId blockEntity, doir.core.strings.StringId targetName, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist, size_t depth) {
+	if (depth >= doir.core.limits.maxNesting) return true;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, blockEntity);
+	if (block is null) return true;
+	foreach (child; fp.dynarray.slice(block.related)) {
+		immutable target = doir.core.types.through(store, child);
+		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, target);
+		if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0) {
+			if (!enqueueAliasTargetInBlock(store, target, targetName, rootKey, worklist, depth + 1)) return false;
+			continue;
+		}
+		if (!doir.core.evaluation.hasBody(store, target)) continue;
+		const symName = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(store, target);
+		const plainName = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, target);
+		immutable matched = (symName !is null && symName.value == targetName) || (symName is null && plainName !is null && plainName.value == targetName);
+		if (matched && !enqueueRoutineKey(target, rootKey, worklist)) return false;
+	}
+	return true;
+}
+
 private bool seedWorklist(ref const EmitState state, ref const doir.core.evaluation.Evaluation evaluation, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist) {
 	if (state.emitProgramRoot && !fp.dynarray.pushBack(worklist, rootKey)) return false;
 	foreach (exported; state.exportedEntries)
 		if (!enqueueRoutineKey(exported, rootKey, worklist)) return false;
-	// Keep `.init_array` / `.fini_array` constructors and destructors reachable (`O-Linker`).
+	// Keep `.init_array`/`.fini_array` hooks, custom-section declarations, `mark_used` items, and alias targets reachable (`O-Linker`).
 	immutable metaId = ecrs.registry.componentId!(doir.core.components.types.LinkerMetadata)();
 	auto metaStorage = metaId == fp.pointer.notFound ? null : ecrs.context.getStorage(*evaluation.store, metaId);
 	if (metaStorage !is null) {
 		foreach (owner; ecrs.storage.slotOwnersOf(*metaStorage)) {
-			if (owner == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*evaluation.store, owner)) continue;
+			if (owner == ecrs.registry.invalidEntity) continue;
 			const meta = ecrs.context.getComponent!(doir.core.components.types.LinkerMetadata)(*evaluation.store, owner);
-			if (meta.initializationPriority != 0 && !enqueueRoutineKey(owner, rootKey, worklist)) return false;
+			if (meta.aliasTarget != doir.core.strings.unnamed
+				&& !enqueueAliasTargetInBlock(*evaluation.store, evaluation.program, meta.aliasTarget, rootKey, worklist, 0))
+				return false;
+			immutable hasInitOrSec = meta.initializationPriority != 0 || meta.sectionName != doir.core.strings.unnamed || meta.isUsed != 0;
+			if (!hasInitOrSec) continue;
+			const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*evaluation.store, owner);
+			if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0) {
+				if (!enqueueNamespaceRoutines(*evaluation.store, owner, rootKey, worklist)) return false;
+				continue;
+			}
+			if (doir.core.evaluation.hasBody(*evaluation.store, owner) && !enqueueRoutineKey(owner, rootKey, worklist))
+				return false;
 		}
 	}
 	return true;
@@ -1471,18 +1792,37 @@ private doir.core.lowering.Lowered collectReachable(ref doir.query.QueryEngine e
 		}
 		if (!enqueueFunctionAddresses(evaluation, lowered.lowered.root, current.target, current.targetIndex, worklist, imports))
 			return refuseEmit(evaluation);
+		if (lowered.lowered.hasUnwind && !enqueueDefaultUnwindRuntime(evaluation, current.routine, current.target, imports))
+			return refuseEmit(evaluation);
 		if (!enqueueExceptionPersonality(evaluation, current.routine, current.target, current.targetIndex, worklist, imports))
 			return refuseEmit(evaluation);
 	}
 	return doir.core.lowering.Lowered.done;
 }
 
+private bool enqueueDefaultUnwindRuntime(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine, ecrs.registry.EntityId target, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports) {
+	auto store = evaluation.store;
+	if (routine != ecrs.registry.invalidEntity && doir.core.attributes.effectiveExceptionPersonalityOf(*store, routine) == ecrs.registry.invalidEntity) {
+		immutable personalitySym = doir.core.emit.findTargetDecl(evaluation, target, "unwind_personality");
+		if (personalitySym != ecrs.registry.invalidEntity) {
+			if (!ecrs.context.setComponent!(doir.core.components.types.ExceptionPersonality)(*store, routine, doir.core.components.types.ExceptionPersonality([personalitySym])))
+				return false;
+		}
+	}
+	immutable resumeSym = doir.core.emit.findTargetDecl(evaluation, target, "unwind_resume_symbol");
+	if (resumeSym != ecrs.registry.invalidEntity) {
+		foreach (existing; fp.dynarray.slice(imports))
+			if (existing == resumeSym) return true;
+		if (!fp.dynarray.pushBack(imports, resumeSym)) return false;
+	}
+	return true;
+}
+
 private bool enqueueExceptionPersonality(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine, ecrs.registry.EntityId target, size_t targetIndex, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports) {
 	if (routine == ecrs.registry.invalidEntity) return true;
 	auto store = evaluation.store;
-	const personality = ecrs.context.findComponent!(doir.core.components.types.ExceptionPersonality)(*store, routine);
-	if (personality is null || personality.personalityFunction == ecrs.registry.invalidEntity) return true;
-	immutable targetFn = doir.core.types.through(*store, personality.personalityFunction);
+	immutable targetFn = doir.core.attributes.effectiveExceptionPersonalityOf(*store, routine);
+	if (targetFn == ecrs.registry.invalidEntity) return true;
 	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*store, targetFn)) {
 		foreach (existing; fp.dynarray.slice(imports))
 			if (existing == targetFn) return true;
@@ -1631,6 +1971,113 @@ private bool jitTargetRelocationCallback(void* rawContext, size_t sectionHandle,
 		== doir.core.emission.TargetRelocationOutcome.resolved;
 }
 
+private ecrs.registry.EntityId resolveManglerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId mangler) {
+	auto store = evaluation.store;
+	immutable resolved = doir.core.types.demandThrough(evaluation, mangler);
+	if (resolved == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, resolved);
+	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0) {
+		const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, resolved);
+		if (block is null || evaluation.strings is null) return ecrs.registry.invalidEntity;
+		foreach (child; fp.dynarray.slice(block.related)) {
+			const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, child);
+			if (named !is null && doir.core.strings.text(*evaluation.strings, named.value) == "mangle")
+				return doir.core.types.demandThrough(evaluation, child);
+		}
+		return ecrs.registry.invalidEntity;
+	}
+	return resolved;
+}
+
+private bool extractMangledName(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.components.semantics.Comptime value, ref fp.string.String outName) @trusted {
+	if (value.kind == doir.core.components.semantics.ComptimeKind.bytes && evaluation.strings !is null) {
+		const text = doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) value.bits));
+		if (text.length == 0) return false;
+		const copied = fp.string.clone(text);
+		if (copied.isNull) {
+			evaluation.refused = true;
+			return false;
+		}
+		outName = fp.string.String(cast(char*) copied.get.ptr);
+		return true;
+	}
+	if (value.kind == doir.core.components.semantics.ComptimeKind.pointer && value.bits != 0) {
+		fp.string.String buffer;
+		scope(exit) fp.string.free(buffer);
+		foreach (index; 0 .. 4096) {
+			ulong byteVal;
+			byteVal = 0;
+			if (!doir.core.std.memory.checkedLoadScalar(evaluation.comptimeMemory, cast(const(ubyte)*) cast(size_t) (value.bits + index), 1, byteVal))
+				return false;
+			if (byteVal == 0) break;
+			immutable char[1] character = [cast(char) byteVal];
+			if (!fp.string.concatenate(buffer, character[])) {
+				evaluation.refused = true;
+				return false;
+			}
+		}
+		if (fp.string.size(buffer) == 0) return false;
+		outName = buffer;
+		buffer = fp.string.String.init;
+		return true;
+	}
+	if (value.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
+		const liveBytes = doir.core.std.memory.findStaticBytes(evaluation.comptimeMemory, value.entity);
+		const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, value.entity);
+		const raw = liveBytes.length != 0 ? liveBytes : (slot !is null ? fp.dynarray.slice(slot.bytes) : null);
+		if (value.bits >= raw.length) return false;
+		size_t end = cast(size_t) value.bits;
+		while (end < raw.length && raw[end] != 0) ++end;
+		if (end == value.bits) return false;
+		const copied = fp.string.clone(cast(const(char)[]) raw[cast(size_t) value.bits .. end]);
+		if (copied.isNull) {
+			evaluation.refused = true;
+			return false;
+		}
+		outName = fp.string.String(cast(char*) copied.get.ptr);
+		return true;
+	}
+	return false;
+}
+
+private doir.core.emission.SymbolMangleOutcome mangleSymbolCallback(void* rawContext, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId mangler, ecrs.registry.EntityId entity, ref fp.string.String outName) @trusted {
+	auto context = cast(TargetRelocDispatchContext*) rawContext;
+	if (context is null || context.state is null) return doir.core.emission.SymbolMangleOutcome.unchanged;
+	immutable manglerFn = resolveManglerFunction(evaluation, mangler);
+	if (manglerFn == ecrs.registry.invalidEntity
+		|| !doir.core.evaluation.ensureBodyHydrated(evaluation, manglerFn)
+		|| !doir.core.evaluation.hasBody(*evaluation.store, manglerFn)) {
+		cast(void) failEmit(evaluation, entity, "SYM-Mangle: symbol mangler must be a comptime function `(entity) -> byte_pointer` or a namespace exporting `mangle`", "pass a defined mangler function or namespace to `std.symbols.set_mangler`");
+		return doir.core.emission.SymbolMangleOutcome.failed;
+	}
+	immutable savedReadOnly = evaluation.readOnlyIr;
+	evaluation.readOnlyIr = true;
+	scope(exit) evaluation.readOnlyIr = savedReadOnly;
+	doir.core.components.semantics.Comptime[1] passed = [
+		doir.core.components.semantics.Comptime([entity], 0, doir.core.components.semantics.ComptimeKind.entity),
+	];
+	doir.core.components.semantics.Comptime result;
+	doir.core.host.HookResult outcome = doir.core.host.HookResult.pending;
+	if (context.state.comptime !is null) {
+		outcome = doir.comptime.evaluate(*context.state.comptime, evaluation, entity, manglerFn, passed[], result, doir.comptime.FailurePolicy.reportErrors);
+	} else {
+		doir.core.comptime.ComptimeRunner fallback;
+		scope(exit) doir.core.comptime.free(fallback);
+		outcome = doir.core.comptime.evaluate(fallback, evaluation, entity, manglerFn, passed[], result, doir.core.comptime.FailurePolicy.reportErrors);
+	}
+	if (outcome != doir.core.host.HookResult.done) {
+		if (outcome == doir.core.host.HookResult.pending)
+			cast(void) failEmit(evaluation, entity, "SYM-Mangle: symbol mangler function could not be evaluated at comptime", "ensure the mangler uses only comptime-supported operations and returns a `byte_pointer`");
+		return doir.core.emission.SymbolMangleOutcome.failed;
+	}
+	if (!extractMangledName(evaluation, result, outName)) {
+		if (!evaluation.refused)
+			cast(void) failEmit(evaluation, entity, "SYM-Mangle: symbol mangler must return a non-empty `byte_pointer`", "return a non-empty string built with `compiler.builder.string_concat` or a string literal");
+		return doir.core.emission.SymbolMangleOutcome.failed;
+	}
+	return doir.core.emission.SymbolMangleOutcome.mangled;
+}
+
 private doir.core.lowering.Lowered runWriteObject(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ecrs.registry.EntityId target) {
 	immutable writer = doir.core.emit.findTargetHook(evaluation, target, "write_object");
 	if (writer == ecrs.registry.invalidEntity)
@@ -1640,7 +2087,10 @@ private doir.core.lowering.Lowered runWriteObject(ref EmitState state, ref doir.
 		immutable savedTimeout = state.comptime.timeout;
 		if (savedTimeout <= 0.0) state.comptime.timeout = 30.0;
 		scope(exit) state.comptime.timeout = savedTimeout;
-		final switch (doir.comptime.evaluate(*state.comptime, evaluation, program, writer, null, ignored, doir.comptime.FailurePolicy.reportErrors)) {
+		version(DoirPhaseProfile) { static import bc.thread; static import fp.io; immutable tw0 = bc.thread.monotonicNanoseconds(); }
+		immutable outcome = doir.comptime.evaluate(*state.comptime, evaluation, program, writer, null, ignored, doir.comptime.FailurePolicy.reportErrors);
+		version(DoirPhaseProfile) cast(void) fp.io.print(fp.io.Console.error, "[PROF] write_object (comptime.evaluate): ", (bc.thread.monotonicNanoseconds() - tw0) / 1_000_000, "ms\n");
+		final switch (outcome) {
 			case doir.core.host.HookResult.done:
 				return doir.core.lowering.Lowered.done;
 			case doir.core.host.HookResult.pending:
@@ -1689,7 +2139,9 @@ private size_t countPlaceLabels(ref doir.core.evaluation.Evaluation evaluation, 
 	if (block is null) return 0;
 	size_t count = 0;
 	foreach (statement; fp.dynarray.slice(block.related)) {
-		immutable callee = doir.core.types.through(*evaluation.store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*evaluation.store, statement).callee);
+		const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, statement);
+		if (call is null) continue;
+		immutable callee = doir.core.types.through(*evaluation.store, call.callee);
 		char[256] pathBuf;
 		if (doir.core.folding.stdPath(evaluation, callee, pathBuf) == "place_label") ++count;
 	}
