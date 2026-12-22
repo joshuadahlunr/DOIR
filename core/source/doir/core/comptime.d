@@ -480,6 +480,10 @@ private extern(C) bool dispatchStatementHook(
 		evaluation.typeContext = savedTypeContext;
 	}
 
+	// The deadline bounds this run (`IL-Steps`), however many compiler calls it makes, so a call's steps count only against that call.
+	immutable savedSteps = evaluation.steps;
+	evaluation.steps = 0;
+	scope(exit) evaluation.steps = savedSteps;
 	doir.core.components.semantics.Comptime folded;
 	final switch (doir.core.folding.foldCallWith(*evaluation, realSite, callTarget, arguments[0 .. argCount], folded)) {
 		case doir.core.folding.Folding.folded:
