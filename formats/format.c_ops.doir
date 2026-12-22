@@ -1370,7 +1370,8 @@ c_ops : namespace = {
 		is_u1 : machine.u1 = c_types.is_u1_type(res_ty)
 		p0 : compiler.byte_pointer = "\tv_"
 		p1 : compiler.byte_pointer = " = ("
-		p2 : compiler.byte_pointer = ")(("
+		p2 : compiler.byte_pointer = ")("
+		p_cast : compiler.byte_pointer = "("
 		p3 : compiler.byte_pointer = ")("
 		p4 : compiler.byte_pointer = ") "
 		p5 : compiler.byte_pointer = " ("
@@ -1389,6 +1390,16 @@ c_ops : namespace = {
 		}
 		sk_p : block = { _ : _ = compiler.block_result(nothing) ; }
 		_ : void = std.if(is_u1, u1_p, sk_p)
+		// C promotes operands narrower than `int` to signed `int`, where 65535 * 65535 overflows; the unsigned factor keeps the arithmetic unsigned.
+		int_bits : compiler.pointer_sized = 32
+		is_narrow : machine.u1 = std.integer.is_less(sbits, int_bits)
+		narrow_b : block = {
+			unsigned_factor : compiler.byte_pointer = "1u * "
+			_ : compiler.byte = compiler.emit_bytes(out, unsigned_factor)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(is_narrow, narrow_b, sk_p)
+		_ : compiler.byte = compiler.emit_bytes(out, p_cast)
 		_ : void = c_types.emit_uint_type(out, sbits)
 		_ : compiler.byte = compiler.emit_bytes(out, p3)
 		_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)

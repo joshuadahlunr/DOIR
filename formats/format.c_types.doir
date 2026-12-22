@@ -11,6 +11,14 @@ c_types : namespace = {
 	id_c_slot : compiler.pointer_sized = compiler.attributes.id_of_type(c_slot_attr_e)
 	id_c_op : compiler.pointer_sized = compiler.attributes.id_of_type(c_op_attr_e)
 
+	// Tags `target` with its packed slot number, which `c_ops` reads back in constant time.
+	// An attribute is visible only to reads later in the source than its write, so this stands before every reader instead of in `format.c.doir`.
+	set_c_slot : (target: compiler.entity, packed: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		_ : compiler.pointer_sized = compiler.attributes.set(target, id_c_slot, packed)
+		_ : _ = compiler.return(nothing)
+	}
+
 	// Chooses between two words by boolean flag.
 	pick_word : (flag: machine.u1, when_true: compiler.pointer_sized, when_false: compiler.pointer_sized) -> compiler.pointer_sized = {
 		t_blk : block = { _ : _ = compiler.block_result(when_true) ; }
