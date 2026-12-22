@@ -119,6 +119,9 @@ struct StackEntry {
 /// Checked memory tracker for one comptime evaluation (`MEM-Comptime`, `IL-Memory`).
 struct ComptimeMemory {
 	fp.dynarray.DynamicArray!Region regions; /// All live and retired regions for bounds and UAF detection.
+	fp.dynarray.DynamicArray!size_t liveByBase; /// Indices of the live `regions`, ordered by base address; live regions never overlap.
+	size_t retiredLow = size_t.max; /// Lowest address any retired region started at.
+	size_t retiredHigh = 0; /// Highest address any retired region ended at.
 	fp.dynarray.DynamicArray!StackEntry stackEntries; /// Active stack entries in LIFO order.
 	ulong liveBytes = 0; /// Total currently live comptime heap + stack bytes.
 	ulong memoryLimit = doir.core.limits.maxComptimeMemory; /// `IL-Memory` cap (default 64 MiB).
@@ -234,6 +237,7 @@ void free(ref ComptimeMemory memory) @trusted {
 		}
 	}
 	fp.dynarray.free(memory.regions);
+	fp.dynarray.free(memory.liveByBase);
 	fp.dynarray.free(memory.stackEntries);
 	memory = ComptimeMemory.init;
 }
@@ -257,7 +261,7 @@ void resetFault(ref ComptimeMemory memory) {
 	memory.faultDetail = null;
 }
 
-/// Checks structural invariants of `memory`: `liveBytes` equals the sum of live heap and stack region sizes and stays within `memoryLimit`.
+/// Checks structural invariants of `memory`: `liveBytes` equals the sum of live heap and stack region sizes and stays within `memoryLimit`, and `liveByBase` lists exactly the live regions in address order.
 ///
 /// Params:
 ///   memory = Comptime memory tracker to validate.
@@ -271,9 +275,17 @@ void resetFault(ref ComptimeMemory memory) {
 /// ---
 bool validateInvariants(ref const ComptimeMemory memory) {
 	ulong accounted = 0;
+	size_t liveCount = 0;
 	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		if (region.live) ++liveCount;
 		if (region.live && (region.kind == RegionKind.heap || region.kind == RegionKind.stack))
 			accounted += region.size;
+	}
+	const ordered = fp.dynarray.slice(memory.liveByBase);
+	if (ordered.length != liveCount) return false;
+	foreach (i, index; ordered) {
+		if (index >= fp.dynarray.size(memory.regions) || !memory.regions[index].live) return false;
+		if (i > 0 && memory.regions[ordered[i - 1]].base > memory.regions[index].base) return false;
 	}
 	return accounted == memory.liveBytes && memory.liveBytes <= memory.memoryLimit;
 }
@@ -476,7 +488,7 @@ ubyte* heapAllocate(ref ComptimeMemory memory, size_t byteCount, size_t alignmen
 		return null;
 	}
 	Region region = Region(raw, byteCount, alignment, 0, ecrs.registry.invalidEntity, RegionKind.heap, true, true);
-	if (!fp.dynarray.pushBack(memory.regions, region)) {
+	if (!addRegion(memory, region)) {
 		runtimeFree(raw);
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused comptime region record");
 		return null;
@@ -538,7 +550,7 @@ ubyte* heapReallocate(ref ComptimeMemory memory, ubyte* pointer, size_t newSize,
 			return null;
 		}
 	}
-	if (!fp.dynarray.pushBack(memory.regions, replacement)) {
+	if (!addRegion(memory, replacement)) {
 		runtimeFree(fresh);
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused comptime region record");
 		return null;
@@ -616,7 +628,7 @@ ubyte* registerStatic(ref ComptimeMemory memory, ecrs.registry.EntityId slotEnti
 	immutable kind = locality == StaticLocality.threadLocal ? RegionKind.staticThreadLocal
 		: (access == AccessMode.readOnly ? RegionKind.staticReadOnly : RegionKind.staticWritable);
 	Region region = Region(storage, effectiveSize, effectiveAlign, 0, slotEntity, kind, true, true, locality);
-	if (!fp.dynarray.pushBack(memory.regions, region)) {
+	if (!addRegion(memory, region)) {
 		runtimeFree(storage);
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused static region record");
 		return null;
@@ -728,7 +740,7 @@ ulong registerSymbolicTarget(ref ComptimeMemory memory, ecrs.registry.EntityId t
 	immutable size_t windowStart = baseTag + (slotIdx + 1) * windowStride;
 	immutable size_t anchor = windowStart + (windowStride / 2);
 	Region region = Region(cast(ubyte*) windowStart, windowStride, 1, 0, targetEntity, RegionKind.symbolicTarget, true, false, locality, anchor);
-	if (!fp.dynarray.pushBack(memory.regions, region)) {
+	if (!addRegion(memory, region)) {
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused symbolic target record");
 		return 0;
 	}
@@ -763,7 +775,7 @@ bool registerFunctionAddress(ref ComptimeMemory memory, ecrs.registry.EntityId f
 			return true;
 	}
 	Region region = Region(cast(ubyte*) targetAddress, 1, 1, 0, fnEntity, RegionKind.symbolicTarget, true, false, StaticLocality.global, targetAddress);
-	if (!fp.dynarray.pushBack(memory.regions, region)) {
+	if (!addRegion(memory, region)) {
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused function address record");
 		return false;
 	}
@@ -847,31 +859,17 @@ ResolvedPointerTarget resolvePointerTarget(ref const ComptimeMemory memory, ulon
 	if ((address & doir.core.components.semantics.comptimeBytesMask) == doir.core.components.semantics.comptimeBytesTag)
 		return ResolvedPointerTarget(PointerTargetKind.escaping, ecrs.registry.invalidEntity, 0);
 	immutable pointerValue = cast(size_t) address;
+	immutable below = liveRegionBelow(memory, pointerValue);
+	if (below != fp.pointer.notFound) {
+		immutable resolved = resolveWithinRegion(memory.regions[below], pointerValue);
+		if (resolved.kind != PointerTargetKind.unknown) return resolved;
+	}
+	// Most words that match no live region are plain integers, far from any retired one.
+	if (pointerValue < memory.retiredLow || pointerValue > memory.retiredHigh) return ResolvedPointerTarget.init;
 	foreach_reverse (ref region; fp.dynarray.slice(memory.regions)) {
-		if (region.kind == RegionKind.symbolicTarget) {
-			if (!region.live) continue;
-			immutable start = cast(size_t) region.base;
-			if (region.size == 1) {
-				if (pointerValue == region.anchorAddress) {
-					immutable kind = region.locality == StaticLocality.threadLocal ? PointerTargetKind.threadLocal : PointerTargetKind.relocatable;
-					return ResolvedPointerTarget(kind, region.staticEntity, 0);
-				}
-				continue;
-			}
-			if (pointerValue >= start && pointerValue < start + region.size) {
-				immutable kind = region.locality == StaticLocality.threadLocal ? PointerTargetKind.threadLocal : PointerTargetKind.relocatable;
-				return ResolvedPointerTarget(kind, region.staticEntity, cast(long) pointerValue - cast(long) region.anchorAddress);
-			}
-			continue;
-		}
-		immutable base = cast(size_t) region.base;
-		immutable span = region.size == 0 ? 1 : region.size;
-		if (pointerValue < base || pointerValue > base + span) continue;
-		if (region.kind == RegionKind.heap || region.kind == RegionKind.stack || region.kind == RegionKind.stringLiteral)
-			return ResolvedPointerTarget(PointerTargetKind.escaping, ecrs.registry.invalidEntity, 0);
-		if (region.kind == RegionKind.staticThreadLocal)
-			return ResolvedPointerTarget(PointerTargetKind.threadLocal, region.staticEntity, cast(long) (pointerValue - base));
-		return ResolvedPointerTarget(PointerTargetKind.relocatable, region.staticEntity, cast(long) (pointerValue - base));
+		if (region.live) continue;
+		immutable resolved = resolveWithinRegion(region, pointerValue);
+		if (resolved.kind != PointerTargetKind.unknown) return resolved;
 	}
 	return ResolvedPointerTarget.init;
 }
@@ -931,7 +929,7 @@ ubyte* registerString(ref ComptimeMemory memory, const(char)[] text) @trusted {
 	if (text.length > 0) fp.lifecycle.copy(storage[0 .. text.length], cast(const(ubyte)[]) text);
 	storage[text.length] = 0;
 	Region region = Region(storage, byteCount, 1, 0, ecrs.registry.invalidEntity, RegionKind.stringLiteral, true, true);
-	if (!fp.dynarray.pushBack(memory.regions, region)) {
+	if (!addRegion(memory, region)) {
 		runtimeFree(storage);
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused string region record");
 		return null;
@@ -1393,13 +1391,14 @@ private ubyte* pushStackRegion(ref ComptimeMemory memory, size_t byteCount, size
 	}
 	immutable regionIndex = fp.dynarray.size(memory.regions);
 	Region region = Region(raw, byteCount, alignment, memory.currentFrame, ecrs.registry.invalidEntity, RegionKind.stack, true, true);
-	if (!fp.dynarray.pushBack(memory.regions, region)) {
+	if (!addRegion(memory, region)) {
 		runtimeFree(raw);
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused stack region record");
 		return null;
 	}
 	StackEntry entry = StackEntry(regionIndex, memory.currentFrame, byteCount, dynamic);
 	if (!fp.dynarray.pushBack(memory.stackEntries, entry)) {
+		unlistLive(memory, regionIndex);
 		cast(void) fp.dynarray.removeLast(memory.regions, 1);
 		runtimeFree(raw);
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused stack entry");
@@ -1413,7 +1412,7 @@ private ubyte* pushStackRegion(ref ComptimeMemory memory, size_t byteCount, size
 private void retireStackEntry(ref ComptimeMemory memory, StackEntry entry) @trusted {
 	auto region = &memory.regions[entry.regionIndex];
 	if (!region.live) return;
-	region.live = false;
+	noteRetired(memory, entry.regionIndex);
 	fp.dynarray.free(region.relocations);
 	if (memory.liveBytes >= region.size) memory.liveBytes -= region.size;
 	if (region.owned && region.base !is null) {
@@ -1424,7 +1423,7 @@ private void retireStackEntry(ref ComptimeMemory memory, StackEntry entry) @trus
 
 private void retireHeapRegion(ref ComptimeMemory memory, size_t regionIndex) @trusted {
 	auto region = &memory.regions[regionIndex];
-	region.live = false;
+	noteRetired(memory, regionIndex);
 	fp.dynarray.free(region.relocations);
 	if (memory.liveBytes >= region.size) memory.liveBytes -= region.size;
 	if (region.owned && region.base !is null) {
@@ -1433,12 +1432,65 @@ private void retireHeapRegion(ref ComptimeMemory memory, size_t regionIndex) @tr
 	}
 }
 
+// Appends the live `region` to `memory.regions` and `memory.liveByBase`; returns false, leaving both as they were, when an allocation is refused.
+private bool addRegion(ref ComptimeMemory memory, Region region) @trusted {
+	assert(region.live, "a new region is live");
+
+	immutable index = fp.dynarray.size(memory.regions);
+	immutable position = liveUpperBound(memory, cast(size_t) region.base);
+	if (!fp.dynarray.pushBack(memory.regions, region)) return false;
+	if (!fp.dynarray.insert(memory.liveByBase, position, index)) {
+		cast(void) fp.dynarray.removeLast(memory.regions, 1);
+		return false;
+	}
+	return true;
+}
+
+// Position in `memory.liveByBase` just past the last region whose base is at or below `address`.
+private size_t liveUpperBound(ref const ComptimeMemory memory, size_t address) @trusted {
+	const ordered = fp.dynarray.slice(memory.liveByBase);
+	size_t low = 0;
+	size_t high = ordered.length;
+	while (low < high) {
+		immutable middle = low + (high - low) / 2;
+		if (cast(size_t) memory.regions[ordered[middle]].base <= address) low = middle + 1;
+		else high = middle;
+	}
+	return low;
+}
+
+// Index of the live region starting closest at or below `address`, or `fp.pointer.notFound`; since live regions never overlap, only it can contain `address`.
+private size_t liveRegionBelow(ref const ComptimeMemory memory, size_t address) @trusted {
+	immutable position = liveUpperBound(memory, address);
+	return position == 0 ? fp.pointer.notFound : memory.liveByBase[position - 1];
+}
+
+// Removes the region at `regionIndex` from `memory.liveByBase`.
+private void unlistLive(ref ComptimeMemory memory, size_t regionIndex) @trusted {
+	size_t position = liveUpperBound(memory, cast(size_t) memory.regions[regionIndex].base);
+	while (position > 0 && memory.liveByBase[position - 1] != regionIndex) --position;
+	assert(position > 0, "a live region is listed by its base");
+	cast(void) fp.dynarray.removeAt(memory.liveByBase, position - 1);
+}
+
+// Marks the live region at `regionIndex` retired and widens the range of retired addresses over it.
+private void noteRetired(ref ComptimeMemory memory, size_t regionIndex) @trusted {
+	auto region = &memory.regions[regionIndex];
+	assert(region.live, "only a live region is retired");
+
+	unlistLive(memory, regionIndex);
+	region.live = false;
+	immutable base = cast(size_t) region.base;
+	immutable end = base + (region.size == 0 ? 1 : region.size);
+	if (base < memory.retiredLow) memory.retiredLow = base;
+	if (end > memory.retiredHigh) memory.retiredHigh = end;
+}
+
 private size_t findHeapBase(ref ComptimeMemory memory, const(ubyte)* pointer) @trusted {
 	immutable address = cast(size_t) pointer;
-	foreach (i, ref region; fp.dynarray.slice(memory.regions)) {
-		if (region.live && region.kind == RegionKind.heap && cast(size_t) region.base == address)
-			return i;
-	}
+	immutable index = liveRegionBelow(memory, address);
+	if (index != fp.pointer.notFound && memory.regions[index].kind == RegionKind.heap && cast(size_t) memory.regions[index].base == address)
+		return index;
 	foreach_reverse (ref region; fp.dynarray.slice(memory.regions)) {
 		if (!region.live && region.kind == RegionKind.heap && cast(size_t) region.base == address) {
 			recordFault(memory, MemoryFault.useAfterFree, "MEM-Heap: pointer was already freed");
@@ -1447,6 +1499,23 @@ private size_t findHeapBase(ref ComptimeMemory memory, const(ubyte)* pointer) @t
 	}
 	recordFault(memory, MemoryFault.invalidFree, "MEM-Heap: pointer is not a live comptime heap allocation base");
 	return fp.pointer.notFound;
+}
+
+// Classifies `pointerValue` against `region` alone; `unknown` when it lies outside.
+private ResolvedPointerTarget resolveWithinRegion(ref const Region region, size_t pointerValue) @trusted {
+	immutable base = cast(size_t) region.base;
+	if (region.kind == RegionKind.symbolicTarget) {
+		// A window's targets are named by their offset from its anchor; a function's one-byte region is its anchor.
+		if (pointerValue < base || pointerValue >= base + region.size) return ResolvedPointerTarget.init;
+		immutable kind = region.locality == StaticLocality.threadLocal ? PointerTargetKind.threadLocal : PointerTargetKind.relocatable;
+		return ResolvedPointerTarget(kind, region.staticEntity, cast(long) pointerValue - cast(long) region.anchorAddress);
+	}
+	immutable span = region.size == 0 ? 1 : region.size;
+	if (pointerValue < base || pointerValue > base + span) return ResolvedPointerTarget.init;
+	if (region.kind == RegionKind.heap || region.kind == RegionKind.stack || region.kind == RegionKind.stringLiteral)
+		return ResolvedPointerTarget(PointerTargetKind.escaping, ecrs.registry.invalidEntity, 0);
+	immutable kind = region.kind == RegionKind.staticThreadLocal ? PointerTargetKind.threadLocal : PointerTargetKind.relocatable;
+	return ResolvedPointerTarget(kind, region.staticEntity, cast(long) (pointerValue - base));
 }
 
 private bool isStaticDestination(RegionKind kind) {
@@ -1500,14 +1569,10 @@ private bool transferBlockRelocations(ref ComptimeMemory memory, size_t destRegi
 	immutable destStatic = isStaticDestination(memory.regions[destRegionIndex].kind);
 	size_t srcRegionIndex = fp.pointer.notFound;
 	immutable srcAddr = cast(size_t) source;
-	foreach (i, ref region; fp.dynarray.slice(memory.regions)) {
-		if (!region.live || region.kind == RegionKind.symbolicTarget) continue;
-		immutable base = cast(size_t) region.base;
-		if (srcAddr >= base && srcAddr + byteCount <= base + region.size) {
-			srcRegionIndex = i;
-			break;
-		}
-	}
+	immutable below = liveRegionBelow(memory, srcAddr);
+	if (below != fp.pointer.notFound && memory.regions[below].kind != RegionKind.symbolicTarget
+		&& srcAddr + byteCount <= cast(size_t) memory.regions[below].base + memory.regions[below].size)
+		srcRegionIndex = below;
 	fp.dynarray.DynamicArray!ComptimeRelocation pending;
 	scope(exit) fp.dynarray.free(pending);
 	if (srcRegionIndex != fp.pointer.notFound) {
@@ -1577,23 +1642,21 @@ private bool validateRangeWithRegion(ref ComptimeMemory memory, const(ubyte)* po
 		return false;
 	}
 	immutable end = address + byteCount;
-	foreach (i, ref region; fp.dynarray.slice(memory.regions)) {
-		if (!region.live) continue;
-		immutable base = cast(size_t) region.base;
+	immutable below = liveRegionBelow(memory, address);
+	if (below != fp.pointer.notFound) {
+		const region = &memory.regions[below];
+		immutable regionEnd = cast(size_t) region.base + region.size;
 		if (region.kind == RegionKind.symbolicTarget) {
-			immutable symEnd = region.size == 1 ? region.anchorAddress + 1 : base + region.size;
-			if (address >= base && address < symEnd) {
+			if (address < regionEnd) {
 				recordFault(memory, MemoryFault.externComptimeAccess, "I-Extern: cannot read or write external global or function address at comptime");
 				return false;
 			}
-			continue;
-		}
-		if (address >= base && end <= base + region.size) {
+		} else if (end <= regionEnd) {
 			if (access == AccessMode.readWrite && (region.kind == RegionKind.staticReadOnly || region.kind == RegionKind.stringLiteral)) {
 				recordFault(memory, MemoryFault.writeToReadOnly, region.kind == RegionKind.stringLiteral ? "MEM-String: cannot write through a string literal pointer" : "MEM-Access: cannot write through a read-only static pointer");
 				return false;
 			}
-			matchedRegion = i;
+			matchedRegion = below;
 			return true;
 		}
 	}
@@ -1772,4 +1835,47 @@ private bool validateRangeWithRegion(ref ComptimeMemory memory, const(ubyte)* po
 	assert(checkedStore(memory, slotB, grown, ptrWidth), "checkedStore transfers relocation into slotB");
 	assert(findStaticRelocations(memory, 20).length == 1, "slotB received transferred relocation");
 	assert(heapFree(memory, grown), "frees grown heap buffer");
+}
+
+@system unittest {
+	// The address index answers as a scan of every live region does, through random allocation, release and refusal.
+	static size_t scan(ref const ComptimeMemory memory, size_t address) {
+		foreach (i, ref region; fp.dynarray.slice(memory.regions))
+			if (region.live && address >= cast(size_t) region.base && address < cast(size_t) region.base + region.size) return i;
+		return fp.pointer.notFound;
+	}
+	auto random = fp.algorithms.createRandom(20_261_222);
+	ComptimeMemory memory;
+	scope(exit) free(memory);
+	assert(registerSymbolicTarget(memory, 7) != 0, "symbolic window registers");
+	ubyte*[24] blocks;
+	enterFrame(memory);
+	foreach (step; 0 .. 600) {
+		immutable slot = cast(size_t) fp.algorithms.nextRandom(random) % blocks.length;
+		if (blocks[slot] is null) {
+			immutable refuse = fp.algorithms.nextRandom(random) % 8 == 0;
+			immutable before = fp.dynarray.size(memory.regions);
+			const previous = fp.testing.limitAllocations(refuse ? 0 : size_t.max);
+			blocks[slot] = heapAllocate(memory, 1 + cast(size_t) fp.algorithms.nextRandom(random) % 64, 8);
+			fp.testing.restoreAllocator(previous);
+			if (blocks[slot] is null) assert(fp.dynarray.size(memory.regions) == before, "a refused allocation adds no region");
+		} else {
+			assert(heapFree(memory, blocks[slot]), "live block is freed");
+			blocks[slot] = null;
+		}
+		if (step % 50 == 0) assert(stackAllocate(memory, 16, 8) !is null, "stack block allocates");
+		assert(validateInvariants(memory), "the index lists the live regions in address order");
+		foreach (block; blocks) {
+			if (block is null) continue;
+			immutable address = cast(size_t) block;
+			assert(liveRegionBelow(memory, address) == scan(memory, address), "the index finds the region a scan finds");
+			assert(resolvePointerTarget(memory, address).kind == PointerTargetKind.escaping, "a live heap pointer resolves as escaping");
+		}
+	}
+	exitFrame(memory);
+	resetFault(memory);
+	ubyte* retired = heapAllocate(memory, 8, 8);
+	assert(heapFree(memory, retired), "block is freed");
+	assert(resolvePointerTarget(memory, cast(size_t) retired).kind == PointerTargetKind.escaping, "a retired heap pointer still resolves as escaping");
+	assert(resolvePointerTarget(memory, 12_345).kind == PointerTargetKind.unknown, "a plain integer is no pointer");
 }

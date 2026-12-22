@@ -20,7 +20,7 @@
 		},
 		"libecrs": {
 			"repository": "git+https://github.com/doir-lang/libECRS.git",
-			"version": "2e423ee84ef681b9341f8fe4fee31dc89897f1be"
+			"version": "22326cf0231f1100422d94c5aa26b96a3087d80f"
 		},
 		"bc-threads": {
 			"repository": "git+https://github.com/doir-lang/bc-threads.git",
@@ -36,7 +36,7 @@
 		},
 		"libparse": {
 			"repository": "git+https://github.com/doir-lang/libparse.git",
-			"version": "e2a8deaf2098f020c17bdd1ae9c0cf32535d3eb6"
+			"version": "4d9b674456e04ceddbc9c9549901678109d5a2de"
 		},
 		"mizu": {
 			"path": "mizu"
